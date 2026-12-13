@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "badwire-divert"
-description = "WinDivert FFI, capture and send loops, process tracker and timers. Windows only."
+description = "Packet and process backend traits with simulated implementations; on Windows, WinDivert FFI, capture and send loops, process tracker and timers."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
