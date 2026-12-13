@@ -148,6 +148,10 @@ impl SimBackend {
     /// Adds a packet to the script. Packets are delivered in `deliver_at`
     /// order, and those due at the same instant in the order they were
     /// added. A packet added after a shutdown is never delivered.
+    ///
+    /// A shutdown keeps the packets the driver had captured by then, those
+    /// whose `captured_at` is not later than the shutdown, even if they are
+    /// delivered later. It forgets the rest: they are no longer diverted.
     pub fn push(&self, packet: SimPacket) {
         let mut state = lock(&self.state);
         if !state.shut_down {
@@ -221,8 +225,10 @@ impl PacketBackend for SimBackend {
         let mut state = lock(&self.state);
         if !state.shut_down {
             state.shut_down = true;
-            // Packets that would arrive later are no longer diverted.
-            state.script.discard_after(now);
+            // Packets the driver has not captured yet are no longer
+            // diverted. Those it has captured stay, however late they are
+            // delivered.
+            state.script.retain(|packet| packet.meta.captured_at <= now);
         }
         Ok(())
     }
@@ -372,6 +378,26 @@ mod tests {
         assert_eq!(backend.pending(), 0);
         backend.send(&batch).unwrap();
         assert_eq!(backend.sent().len(), 1);
+    }
+
+    #[test]
+    fn shutdown_keeps_a_packet_captured_before_it_and_delivered_after() {
+        let clock = VirtualClock::new();
+        let captured_before = packet(1, 4, 5).delivered_at(Nanos::new(80));
+        let captured_after = packet(2, 4, 60).delivered_at(Nanos::new(70));
+        let backend = SimBackend::from_packets(clock.clone(), [captured_after, captured_before]);
+        let mut batch = spares(2, 64);
+
+        clock.advance_to(Nanos::new(50));
+        backend.shutdown().unwrap();
+        assert_eq!(backend.pending(), 1);
+        assert_eq!(backend.next_delivery(), Some(Nanos::new(80)));
+        assert_eq!(backend.recv(&mut batch), Ok(Recv::Idle), "not closed: one is on its way");
+
+        clock.advance_to(Nanos::new(80));
+        assert_eq!(backend.recv(&mut batch), Ok(Recv::Ready(1)));
+        assert_eq!(batch[0].bytes(), [1; 4]);
+        assert_eq!(backend.recv(&mut batch), Ok(Recv::Closed));
     }
 
     #[test]

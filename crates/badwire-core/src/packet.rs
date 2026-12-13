@@ -88,9 +88,14 @@ pub struct PacketMeta {
     /// A value owned by the backend. The engine never reads it; it copies
     /// it with the rest of the metadata, also onto duplicated and forged
     /// packets. A backend that needs more than the fields above to reinject
-    /// a packet (a frame-level backend needs the link header and adapter,
-    /// for example) keeps that in a table of its own and stores the key
-    /// here. The WinDivert backend sets it to zero.
+    /// a packet keeps it here: a few flags of its own, or the key to a
+    /// table it keeps (a frame-level backend needs the adapter and the
+    /// link addresses, for example).
+    ///
+    /// The token must not name something that exists once per packet. The
+    /// engine drops packets, duplicates them and forges new ones, and the
+    /// backend is told of none of it, so it could never free such a thing
+    /// at the right time.
     pub backend_token: u64,
 }
 
@@ -167,7 +172,7 @@ impl core::error::Error for PacketError {}
 // to keep the parsed layout; this draft keeps none.
 // TODO(interface-questions Q7): nothing records that a module changed the
 // bytes, which reinjection needs to know to recompute checksums.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Packet {
     /// The pooled buffer. Its length is the capacity.
     buf: Box<[u8]>,
@@ -310,6 +315,21 @@ impl Packet {
     }
 }
 
+/// Shows the packet's length, capacity and metadata, and none of its bytes.
+///
+/// The buffer is left out on purpose. Beyond the packet's length it holds
+/// what earlier packets left there, and a packet's payload does not belong
+/// in a log (specification, section 10, Privacy).
+impl fmt::Debug for Packet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Packet")
+            .field("len", &self.len)
+            .field("capacity", &self.buf.len())
+            .field("meta", &self.meta)
+            .finish()
+    }
+}
+
 /// Two packets are equal when their bytes and metadata are. The capacity
 /// of their buffers does not count.
 impl PartialEq for Packet {
@@ -444,6 +464,29 @@ mod tests {
 
         roomy.meta_mut().direction = Direction::Outbound;
         assert_ne!(exact, roomy);
+    }
+
+    #[test]
+    fn set_len_to_the_same_length_changes_nothing() {
+        let mut packet = Packet::from_bytes(&[1, 2, 3], meta());
+        packet.set_len(3).unwrap();
+        assert_eq!(packet.bytes(), [1, 2, 3]);
+
+        let mut empty = Packet::default();
+        assert_eq!(empty.set_len(0), Ok(()));
+        assert_eq!(empty.set_len(1), Err(PacketError::TooLarge { len: 1, capacity: 0 }));
+    }
+
+    #[test]
+    fn debug_output_shows_no_bytes() {
+        // A spare that held a longer packet before: neither the current
+        // bytes nor the stale ones may reach a log.
+        let mut packet = Packet::with_capacity(8);
+        packet.set_bytes(&[0xAA; 8]).unwrap();
+        packet.set_bytes(&[0xBB]).unwrap();
+        let text = format!("{packet:?}");
+        assert!(text.starts_with("Packet { len: 1, capacity: 8, meta: PacketMeta {"), "{text}");
+        assert!(!text.contains("170") && !text.contains("187"), "{text}");
     }
 
     #[test]

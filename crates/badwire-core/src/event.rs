@@ -4,7 +4,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::{IpAddr, SocketAddr};
+use core::net::IpAddr;
 
 use crate::Nanos;
 
@@ -56,15 +56,22 @@ pub struct ProcessInfo {
 /// A transport endpoint or flow, as the process tracker's table keys it
 /// (specification, section 5, How ownership is resolved): protocol, local
 /// address and port, and the remote pair once known.
+///
+/// Addresses and ports are separate fields, not socket addresses: an IPv6
+/// socket address also carries a scope ID and flow information, and two
+/// endpoints must compare equal whether they came from a packet or from a
+/// socket event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Endpoint {
     /// The IP protocol number: 6 for TCP, 17 for UDP.
     pub protocol: u8,
-    /// The address and port on this machine.
-    pub local: SocketAddr,
+    /// The address on this machine.
+    pub local_addr: IpAddr,
+    /// The port on this machine.
+    pub local_port: u16,
     /// The address and port of the other end. `None` for a socket that is
     /// bound or listening and has no peer yet.
-    pub remote: Option<SocketAddr>,
+    pub remote: Option<(IpAddr, u16)>,
 }
 
 /// A side-band event fed into the engine with
@@ -79,6 +86,9 @@ pub struct Endpoint {
 // TODO(interface-questions Q16): the spec's list has no bind, listen or
 // connect event, but section 5 needs them before a flow's first packet.
 // This draft reports them as `FlowOpened` with no remote address.
+// TODO(interface-questions Q16): that `ProcessStarted` precedes the first
+// `FlowOpened` of its process, and that `DnsAnswer` comes from the host
+// with one lifetime for all its addresses, are proposals too.
 // TODO(interface-questions Q17): the engine cannot "query the owner-PID
 // table directly" (section 5, step 6); the request and its answer have no
 // place in the contract yet.
@@ -181,7 +191,7 @@ pub enum EventKind {
 
 #[cfg(test)]
 mod tests {
-    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use core::net::{IpAddr, Ipv4Addr};
 
     use super::{Endpoint, ProcessInfo, ProcessKey, SideEvent};
     use crate::Nanos;
@@ -191,7 +201,8 @@ mod tests {
         let process = ProcessKey { pid: 4312, created: 1 };
         let flow = Endpoint {
             protocol: 6,
-            local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000),
+            local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            local_port: 50_000,
             remote: None,
         };
         let info = ProcessInfo {

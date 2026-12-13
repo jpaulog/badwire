@@ -38,8 +38,8 @@ pub struct EndpointEvent {
     pub kind: EndpointEventKind,
     /// The ID of the process that did it.
     pub pid: u32,
-    /// The endpoint or flow. `remote` is `None` where the operation has no
-    /// peer, as for a bind or a listen.
+    /// The endpoint or flow. Its `remote` is `None` where the operation has
+    /// no peer, as for a bind or a listen.
     pub endpoint: Endpoint,
 }
 
@@ -86,22 +86,30 @@ pub struct EndpointOwner {
 /// ownership is resolved) asks of the system: a stream of socket and flow
 /// events (step 1), the owner tables as they stand (step 3), the identity
 /// of a process (step 4) and the owner of one endpoint (step 6). The
-/// tracker above this trait keeps the endpoint table and the identity
-/// cache, and turns what it learns into the engine's
+/// tracker above this trait resolves process IDs to identities, caches
+/// them, and turns what it learns into the engine's
 /// [`SideEvent`](badwire_core::SideEvent)s. That logic is the same over the
 /// Windows implementation and over [`SimProcessSource`], so it runs with no
 /// driver (specification, section 12).
+///
+/// An event names its process by ID only. The operating system reuses IDs,
+/// so between an event and the [`identify`](ProcessSource::identify) call
+/// that follows it the ID can come to name another process. Nothing in
+/// this trait lets the tracker notice.
 ///
 /// Nothing in the trait is a WinDivert type, so a source built on another
 /// event feed can implement it.
 ///
 /// [`SimProcessSource`]: crate::sim::SimProcessSource
+// TODO(interface-questions Q16): whether the tracker or the engine keeps
+// the endpoint table is open.
 // TODO(interface-questions Q23): raw events and queries here, with the
-// tracker above the trait; and three driver uses this trait does not
-// cover.
+// tracker above the trait; the reuse of a process ID between an event and
+// `identify`; and the driver uses and selectors this trait does not cover.
 pub trait ProcessSource: Send + Sync {
-    /// Receives events, appending them to `out` in the order they
-    /// happened, and returns how many it appended.
+    /// Receives events, appending them to `out` in the order the source
+    /// got them, and returns how many it appended. That is not always the
+    /// order in which they happened: each event's `at` says when it did.
     ///
     /// The call may block until an event arrives or the source is shut
     /// down; see [`Recv`].
@@ -141,7 +149,7 @@ pub trait ProcessSource: Send + Sync {
     /// A [`BackendError`] if the system refused.
     fn identify(&self, pid: u32) -> Result<Option<ProcessInfo>, BackendError>;
 
-    /// Stops the event stream. Events already read from the system can
+    /// Stops the event stream. Events that happened before the call can
     /// still be received, after which [`recv`](ProcessSource::recv) returns
     /// [`Recv::Closed`]; a blocked `recv` wakes up. The queries keep
     /// working. A second call does nothing.

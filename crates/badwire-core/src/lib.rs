@@ -25,6 +25,8 @@
 //! `Qn` is a question in `docs/findings/interface-questions.md`.
 
 // TODO(interface-questions Q9): `no_std` is a proposal.
+// TODO(interface-questions Q30): which of the drafted types are
+// `#[non_exhaustive]` is a proposal.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 

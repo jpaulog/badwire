@@ -128,10 +128,10 @@ impl<T> Timeline<T> {
         self.entries.pop_front().map(|(_, entry)| entry)
     }
 
-    /// Forgets every entry due after `now`.
-    fn discard_after(&mut self, now: Nanos) {
-        let keep = self.entries.partition_point(|(at, _)| *at <= now);
-        self.entries.truncate(keep);
+    /// Forgets every entry for which `keep` is false. The others keep
+    /// their order.
+    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.entries.retain(|(_, entry)| keep(entry));
     }
 
     /// How many entries are still to be delivered.
@@ -195,7 +195,8 @@ mod tests {
         assert_eq!(timeline.pop_due(Nanos::new(10)), None);
         assert_eq!(timeline.peek_due(Nanos::new(25)), Some(&"b"));
 
-        timeline.discard_after(Nanos::new(25));
+        timeline.retain(|entry| *entry != "c");
+        assert_eq!(timeline.len(), 1);
         assert_eq!(timeline.pop_due(Nanos::MAX), Some("b"));
         assert_eq!(timeline.pop_due(Nanos::MAX), None);
         assert_eq!(timeline.next_delivery(), None);

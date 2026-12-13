@@ -46,12 +46,19 @@ pub enum PcapError {
     PcapNg,
     /// The file's link type is not one whose records are bare IP packets.
     UnsupportedLinkType(u32),
-    /// A record is empty or longer than any IP packet.
+    /// A record is empty, longer than any IP packet, or longer than the
+    /// packet it says it was cut from.
     BadRecordLength {
         /// The record's position in the file, counted from zero.
         record: usize,
         /// The length the record claims, in bytes.
         len: u32,
+    },
+    /// A record's timestamp has a fraction of a second that is a second or
+    /// more.
+    BadTimestamp {
+        /// The record's position in the file, counted from zero.
+        record: usize,
     },
     /// A record holds only part of its packet, because the capture was
     /// taken with a snapshot length. It cannot be replayed.
@@ -73,6 +80,9 @@ impl fmt::Display for PcapError {
             }
             Self::BadRecordLength { record, len } => {
                 write!(f, "pcap record {record} has an impossible length of {len} bytes")
+            }
+            Self::BadTimestamp { record } => {
+                write!(f, "pcap record {record} has a timestamp fraction of a second or more")
             }
             Self::CutShort { record } => {
                 write!(f, "pcap record {record} holds only part of its packet")
@@ -121,12 +131,19 @@ impl Format {
         Some(if self.big_endian { u32::from_be_bytes(field) } else { u32::from_le_bytes(field) })
     }
 
-    /// A record timestamp in nanoseconds since the file's epoch.
-    fn timestamp(self, seconds: u32, fraction: u32) -> u64 {
-        let unit = if self.nanos { 1 } else { 1_000 };
-        u64::from(seconds)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(u64::from(fraction).saturating_mul(unit))
+    /// A record timestamp in nanoseconds since the file's epoch, or `None`
+    /// if the fraction is a whole second or more.
+    fn timestamp(self, seconds: u32, fraction: u32) -> Option<u64> {
+        let (per_second, unit) = if self.nanos { (1_000_000_000, 1) } else { (1_000_000, 1_000) };
+        if fraction >= per_second {
+            return None;
+        }
+        // At most 2^32 seconds and one more: far below `u64::MAX`.
+        Some(
+            u64::from(seconds)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::from(fraction).saturating_mul(unit)),
+        )
     }
 }
 
@@ -149,9 +166,9 @@ pub(super) fn parse(file: &[u8]) -> Result<Vec<PcapRecord>, PcapError> {
             _ => return Err(PcapError::BadMagic(magic)),
         },
     };
-    // The link type is the low 16 bits; the rest holds frame-check-sequence
-    // details that raw IP captures do not use.
-    let link_type = format.u32_at(header, 20).ok_or(PcapError::Truncated)? & 0xFFFF;
+    // The whole field is compared. Its high bits can describe a frame check
+    // sequence, which a raw IP capture does not have.
+    let link_type = format.u32_at(header, 20).ok_or(PcapError::Truncated)?;
     if !RAW_IP_LINK_TYPES.contains(&link_type) {
         return Err(PcapError::UnsupportedLinkType(link_type));
     }
@@ -175,11 +192,15 @@ pub(super) fn parse(file: &[u8]) -> Result<Vec<PcapRecord>, PcapError> {
         if original_len > captured_len {
             return Err(PcapError::CutShort { record });
         }
+        if original_len < captured_len {
+            return Err(PcapError::BadRecordLength { record, len: captured_len });
+        }
         let body = rest.get(RECORD_HEADER_LEN..).unwrap_or_default();
         let bytes = body.get(..len).ok_or(PcapError::Truncated)?;
         rest = body.get(len..).unwrap_or_default();
 
-        let timestamp = format.timestamp(seconds, fraction);
+        let timestamp =
+            format.timestamp(seconds, fraction).ok_or(PcapError::BadTimestamp { record })?;
         let first = *first_timestamp.get_or_insert(timestamp);
         let offset = timestamp.saturating_sub(first).max(previous_offset);
         previous_offset = offset;
@@ -192,6 +213,7 @@ pub(super) fn parse(file: &[u8]) -> Result<Vec<PcapRecord>, PcapError> {
 mod tests {
     use badwire_core::Nanos;
     use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
 
     use super::{PcapError, parse};
 
@@ -266,9 +288,54 @@ mod tests {
     }
 
     #[test]
-    fn the_link_type_ignores_the_high_bits() {
+    fn a_link_type_with_high_bits_set_is_not_raw_ip() {
         let records: [(u32, u32, &[u8]); 1] = [(0, 0, &[0x45])];
-        assert_eq!(parse(&file(MICROS, false, 0x1000_0065, &records)).unwrap().len(), 1);
+        let result = parse(&file(MICROS, false, 0x1000_0065, &records));
+        assert!(matches!(result, Err(PcapError::UnsupportedLinkType(0x1000_0065))));
+    }
+
+    #[test]
+    fn accepts_the_longest_ip_packet_and_nothing_longer() {
+        let longest = vec![0x60; 65_575];
+        let parsed = parse(&file(MICROS, false, 229, &[(0, 0, &longest)])).unwrap();
+        assert_eq!(parsed[0].bytes.len(), 65_575);
+
+        let too_long = vec![0x60; 65_576];
+        assert!(matches!(
+            parse(&file(MICROS, false, 229, &[(0, 0, &too_long)])),
+            Err(PcapError::BadRecordLength { record: 0, len: 65_576 })
+        ));
+    }
+
+    #[test]
+    fn rejects_a_record_longer_than_its_packet() {
+        let mut odd = file(MICROS, false, 101, &[]);
+        odd.extend_from_slice(&[0; 8]);
+        odd.extend_from_slice(&4_u32.to_le_bytes());
+        odd.extend_from_slice(&2_u32.to_le_bytes());
+        odd.extend_from_slice(&[0x45, 0, 0, 2]);
+        assert!(matches!(parse(&odd), Err(PcapError::BadRecordLength { record: 0, len: 4 })));
+    }
+
+    #[test]
+    fn rejects_a_fraction_of_a_second_or_more() {
+        let packet: &[u8] = &[0x45];
+        let last_micro = [(1, 999_999, packet)];
+        assert!(parse(&file(MICROS, false, 101, &last_micro)).is_ok());
+        let one_second_of_micros = [(0, 0, packet), (1, 1_000_000, packet)];
+        assert!(matches!(
+            parse(&file(MICROS, false, 101, &one_second_of_micros)),
+            Err(PcapError::BadTimestamp { record: 1 })
+        ));
+
+        // The same number is a valid count of nanoseconds.
+        let nanos = parse(&file(NANOS, false, 101, &one_second_of_micros)).unwrap();
+        assert_eq!(nanos[1].offset, Nanos::new(1_001_000_000));
+        let one_second_of_nanos = [(1, 1_000_000_000, packet)];
+        assert!(matches!(
+            parse(&file(NANOS, true, 101, &one_second_of_nanos)),
+            Err(PcapError::BadTimestamp { record: 0 })
+        ));
     }
 
     #[test]
@@ -334,31 +401,87 @@ mod tests {
         );
     }
 
-    proptest! {
-        /// Malformed input gives an error and never panics.
-        #[test]
-        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
-            let _ = parse(&bytes);
-        }
+    /// Records as a capture tool could write them: any time, a fraction
+    /// within the second, and a short body.
+    fn records() -> impl Strategy<Value = Vec<(u32, u32, Vec<u8>)>> {
+        let record = (any::<u32>(), 0_u32..1_000_000, prop::collection::vec(any::<u8>(), 1..48));
+        prop::collection::vec(record, 0..12)
+    }
 
-        /// The same, past the file header: arbitrary bytes where the
-        /// records should be.
+    proptest! {
+        // A fixed seed keeps tier 1 deterministic (specification, section
+        // 12). No regression files are written.
+        #![proptest_config(ProptestConfig {
+            cases: 1000,
+            rng_seed: RngSeed::Fixed(0x6261_6477_6972_6506),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// A well-formed file gives back every record's bytes, in order,
+        /// at offsets that never decrease.
         #[test]
-        fn arbitrary_records_never_panic(
+        fn well_formed_files_round_trip(
             swap in any::<bool>(),
             nanos in any::<bool>(),
-            tail in prop::collection::vec(any::<u8>(), 0..512),
+            records in records(),
         ) {
-            let mut bytes = file(if nanos { NANOS } else { MICROS }, swap, 101, &[]);
-            bytes.extend_from_slice(&tail);
-            if let Ok(records) = parse(&bytes) {
+            let borrowed: Vec<(u32, u32, &[u8])> = records
+                .iter()
+                .map(|(seconds, fraction, bytes)| (*seconds, *fraction, bytes.as_slice()))
+                .collect();
+            let bytes = file(if nanos { NANOS } else { MICROS }, swap, 101, &borrowed);
+            let parsed = parse(&bytes).unwrap();
+
+            prop_assert_eq!(parsed.len(), records.len());
+            let mut previous = Nanos::ZERO;
+            for (parsed, (_, _, expected)) in parsed.iter().zip(&records) {
+                prop_assert_eq!(&parsed.bytes, expected);
+                prop_assert!(parsed.offset >= previous);
+                previous = parsed.offset;
+            }
+            if let Some(first) = parsed.first() {
+                prop_assert_eq!(first.offset, Nanos::ZERO);
+            }
+        }
+
+        /// Malformed input gives an error and never panics: a well-formed
+        /// file is cut at any point and has any of its bytes overwritten.
+        /// Whatever still parses holds only whole, non-empty packets.
+        #[test]
+        fn damaged_files_never_panic(
+            swap in any::<bool>(),
+            nanos in any::<bool>(),
+            records in records(),
+            cut in any::<prop::sample::Index>(),
+            damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..6),
+        ) {
+            let borrowed: Vec<(u32, u32, &[u8])> = records
+                .iter()
+                .map(|(seconds, fraction, bytes)| (*seconds, *fraction, bytes.as_slice()))
+                .collect();
+            let mut bytes = file(if nanos { NANOS } else { MICROS }, swap, 101, &borrowed);
+            for (position, value) in damage {
+                let position = position.index(bytes.len());
+                bytes[position] = value;
+            }
+            bytes.truncate(cut.index(bytes.len() + 1));
+
+            if let Ok(parsed) = parse(&bytes) {
                 let mut previous = Nanos::ZERO;
-                for record in records {
+                for record in parsed {
                     prop_assert!(!record.bytes.is_empty());
+                    prop_assert!(record.bytes.len() <= bytes.len());
                     prop_assert!(record.offset >= previous);
                     previous = record.offset;
                 }
             }
+        }
+
+        /// Bytes that were never a capture file do not panic either.
+        #[test]
+        fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
+            let _ = parse(&bytes);
         }
     }
 }

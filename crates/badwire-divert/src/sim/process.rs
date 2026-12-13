@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use badwire_core::{Endpoint, Nanos, ProcessInfo};
+use badwire_core::{Endpoint, Nanos, ProcessInfo, ProcessKey};
 
 use super::{Timeline, VirtualClock, lock};
 use crate::{
@@ -66,6 +66,8 @@ struct State {
     /// Endpoints that were open before the script starts.
     existing: Vec<EndpointOwner>,
     processes: Vec<SimProcess>,
+    /// Processes `identify` has returned, whose exit the source reports.
+    watched: Vec<ProcessKey>,
     shut_down: bool,
 }
 
@@ -112,7 +114,7 @@ impl State {
 /// the owner tables are ahead of the event stream.
 ///
 /// The simulated system keeps its owner tables by these rules, and no
-/// others:
+/// others. They are a model for tests, not a description of Windows:
 ///
 /// - A bind, connect, listen, accept or flow-established event makes its
 ///   process the owner of exactly the endpoint in the event.
@@ -120,6 +122,10 @@ impl State {
 ///   event.
 /// - A process that exits keeps its endpoints until the script closes
 ///   them.
+/// - [`owner_of`](ProcessSource::owner_of) answers with the owner of the
+///   flow itself; failing that, of the socket bound to its local address
+///   and port; failing that, of a socket bound to that port on every
+///   local address of the same family.
 ///
 /// ```
 /// use badwire_core::{Endpoint, Nanos};
@@ -131,7 +137,12 @@ impl State {
 /// let source = SimProcessSource::new(clock.clone());
 ///
 /// // A bind at 1 ms that user mode hears of only at 4 ms.
-/// let endpoint = Endpoint { protocol: 17, local: "10.0.0.1:5000".parse()?, remote: None };
+/// let endpoint = Endpoint {
+///     protocol: 17,
+///     local_addr: "10.0.0.1".parse()?,
+///     local_port: 5000,
+///     remote: None,
+/// };
 /// let bind = ProcessEvent::Endpoint(EndpointEvent {
 ///     at: Nanos::from_millis(1),
 ///     kind: EndpointEventKind::Bind,
@@ -188,19 +199,17 @@ impl SimProcessSource {
         lock(&self.state).existing.push(owner);
     }
 
-    /// Adds a process to the process table. If it has an exit time, the
-    /// source delivers [`ProcessEvent::Exited`] for it at that time.
+    /// Adds a process to the process table.
+    ///
+    /// If it has an exit time, the source delivers
+    /// [`ProcessEvent::Exited`] for it at that time, but only if
+    /// [`identify`](ProcessSource::identify) returned the process while it
+    /// ran: a source watches only the processes it was asked about.
     ///
     /// A process ID may be used again by a later process whose lifetime
     /// does not overlap, as the operating system does.
     pub fn add_process(&self, process: SimProcess) {
-        let mut state = lock(&self.state);
-        if let Some(at) = process.exited_at
-            && !state.shut_down
-        {
-            state.script.insert(at, ProcessEvent::Exited { at, process: process.info.key });
-        }
-        state.processes.push(process);
+        lock(&self.state).processes.push(process);
     }
 
     /// The virtual time at which the next event is due, or `None` when the
@@ -251,15 +260,17 @@ impl ProcessSource for SimProcessSource {
         let same_socket = |owned: &Endpoint| {
             owned.protocol == endpoint.protocol
                 && owned.remote.is_none()
-                && owned.local.port() == endpoint.local.port()
+                && owned.local_port == endpoint.local_port
         };
         let owner = pid_of(&|owned| owned == endpoint)
-            .or_else(|| pid_of(&|owned| same_socket(owned) && owned.local == endpoint.local))
+            .or_else(|| {
+                pid_of(&|owned| same_socket(owned) && owned.local_addr == endpoint.local_addr)
+            })
             .or_else(|| {
                 pid_of(&|owned| {
                     same_socket(owned)
-                        && owned.local.ip().is_unspecified()
-                        && owned.local.is_ipv4() == endpoint.local.is_ipv4()
+                        && owned.local_addr.is_unspecified()
+                        && owned.local_addr.is_ipv4() == endpoint.local_addr.is_ipv4()
                 })
             });
         Ok(owner)
@@ -267,13 +278,26 @@ impl ProcessSource for SimProcessSource {
 
     fn identify(&self, pid: u32) -> Result<Option<ProcessInfo>, BackendError> {
         let now = self.clock.now();
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         let running = state
             .processes
             .iter()
             .filter(|process| process.info.key.pid == pid && process.runs_at(now))
             .max_by_key(|process| process.started_at);
-        Ok(running.map(|process| process.info.clone()))
+        let Some(process) = running else { return Ok(None) };
+        let info = process.info.clone();
+        let exited_at = process.exited_at;
+
+        // From now on the source watches the process and reports its exit.
+        if !state.watched.contains(&info.key) {
+            state.watched.push(info.key);
+            if let Some(at) = exited_at
+                && !state.shut_down
+            {
+                state.script.insert(at, ProcessEvent::Exited { at, process: info.key });
+            }
+        }
+        Ok(Some(info))
     }
 
     fn shutdown(&self) -> Result<(), BackendError> {
@@ -281,8 +305,9 @@ impl ProcessSource for SimProcessSource {
         let mut state = lock(&self.state);
         if !state.shut_down {
             state.shut_down = true;
-            // Events that would happen later are no longer read.
-            state.script.discard_after(now);
+            // Events that have not happened yet are no longer read. Those
+            // that have stay, however late they are delivered.
+            state.script.retain(|event| event.at() <= now);
         }
         Ok(())
     }
@@ -308,7 +333,9 @@ mod tests {
     }
 
     fn endpoint(protocol: u8, local: &str, remote: Option<&str>) -> Endpoint {
-        Endpoint { protocol, local: addr(local), remote: remote.map(addr) }
+        let local = addr(local);
+        let remote = remote.map(addr).map(|remote| (remote.ip(), remote.port()));
+        Endpoint { protocol, local_addr: local.ip(), local_port: local.port(), remote }
     }
 
     fn event(at: u64, kind: EndpointEventKind, pid: u32, endpoint: Endpoint) -> ProcessEvent {
@@ -503,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_exit_is_delivered_as_an_event() {
+    fn the_exit_of_an_identified_process_is_delivered_as_an_event() {
         let clock = VirtualClock::new();
         let source = SimProcessSource::new(clock.clone());
         let info = process(55, 9, "/usr/bin/probe");
@@ -512,12 +539,80 @@ mod tests {
             started_at: Nanos::ZERO,
             exited_at: Some(Nanos::new(700)),
         });
+        assert_eq!(source.next_delivery(), None, "nobody asked about the process yet");
+
+        // Asking twice must not report the exit twice.
+        assert_eq!(source.identify(55), Ok(Some(info.clone())));
+        assert_eq!(source.identify(55), Ok(Some(info.clone())));
+        assert_eq!(source.pending(), 1);
         assert_eq!(source.next_delivery(), Some(Nanos::new(700)));
 
         clock.advance_to(Nanos::new(700));
         let exited = ProcessEvent::Exited { at: Nanos::new(700), process: info.key };
         assert_eq!(drain(&source), [exited]);
         assert_eq!(exited.at(), Nanos::new(700));
+    }
+
+    #[test]
+    fn the_exit_of_a_process_nobody_identified_is_not_reported() {
+        let clock = VirtualClock::new();
+        let source = SimProcessSource::new(clock.clone());
+        source.add_process(SimProcess {
+            info: process(56, 1, "C:\\quiet.exe"),
+            started_at: Nanos::ZERO,
+            exited_at: Some(Nanos::new(100)),
+        });
+
+        clock.advance_to(Nanos::new(500));
+        assert!(drain(&source).is_empty());
+        assert_eq!(source.identify(56), Ok(None), "too late: it has exited");
+        assert_eq!(source.next_delivery(), None);
+    }
+
+    #[test]
+    fn shutdown_keeps_an_event_that_happened_before_it_and_is_delivered_after() {
+        let clock = VirtualClock::new();
+        let source = SimProcessSource::new(clock.clone());
+        let socket = endpoint(UDP, "10.0.0.1:5000", None);
+        let happened = event(10, EndpointEventKind::Bind, 1, socket);
+        source.push(SimProcessEvent::new(happened).delivered_at(Nanos::new(90)));
+
+        clock.advance_to(Nanos::new(50));
+        source.shutdown().unwrap();
+        assert_eq!(source.pending(), 1);
+        let mut events = Vec::new();
+        assert_eq!(source.recv(&mut events), Ok(Recv::Idle));
+
+        clock.advance_to(Nanos::new(90));
+        assert_eq!(drain(&source), [happened]);
+        assert_eq!(source.recv(&mut events), Ok(Recv::Closed));
+    }
+
+    #[test]
+    fn after_shutdown_the_script_still_feeds_the_queries_only() {
+        let clock = VirtualClock::new();
+        let source = SimProcessSource::new(clock.clone());
+        source.shutdown().unwrap();
+
+        // A socket event scripted now is never delivered, but the system
+        // still knows the owner.
+        let socket = endpoint(TCP, "10.0.0.1:8080", None);
+        source.push(SimProcessEvent::new(event(0, EndpointEventKind::Listen, 12, socket)));
+        assert_eq!(source.pending(), 0);
+        assert_eq!(source.owner_of(&socket), Ok(Some(12)));
+
+        // A process added now can be identified, and its exit is not
+        // reported, because the event stream has stopped.
+        let info = process(12, 3, "C:\\late.exe");
+        source.add_process(SimProcess {
+            info: info.clone(),
+            started_at: Nanos::ZERO,
+            exited_at: Some(Nanos::new(40)),
+        });
+        assert_eq!(source.identify(12), Ok(Some(info)));
+        assert_eq!(source.pending(), 0);
+        let mut events = Vec::new();
+        assert_eq!(source.recv(&mut events), Ok(Recv::Closed));
     }
 
     #[test]
@@ -533,7 +628,7 @@ mod tests {
         clock.advance_to(Nanos::new(50));
         source.shutdown().unwrap();
         source.shutdown().unwrap();
-        assert_eq!(source.pending(), 1);
+        assert_eq!(source.pending(), 1, "the close at 90 has not happened and is not read");
 
         let mut events = Vec::new();
         assert_eq!(source.recv(&mut events), Ok(Recv::Ready(1)));

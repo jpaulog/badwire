@@ -60,7 +60,9 @@ pub enum Verdict {
     Pass,
     /// Discard the packet.
     Drop,
-    /// The engine holds the packet and lets it continue at the given time.
+    /// The engine holds the packet until the given time.
+    // TODO(interface-questions Q13): what happens to the packet at that
+    // time, the next module or the wire, is not in the spec.
     HoldUntil(Nanos),
     /// The module keeps the packet and releases it from on_timer.
     // TODO(interface-questions Q10): the module takes the packet out of
@@ -87,7 +89,8 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// A context for a call made at `now`.
+    /// A context for a call made at `now`. The engine makes one for each
+    /// call into a module; a module's own tests make one the same way.
     #[must_use]
     pub fn new(now: Nanos) -> Self {
         Self { now, wake_at: None, _engine: PhantomData }

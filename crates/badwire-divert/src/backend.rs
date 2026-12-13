@@ -69,7 +69,9 @@ impl core::error::Error for BackendError {}
 /// One backend is shared by the capture thread, which calls
 /// [`recv`](PacketBackend::recv), the engine thread, which calls
 /// [`send`](PacketBackend::send), and whoever stops capture, so every
-/// method takes `&self`.
+/// method takes `&self`. Only one thread calls `recv` at a time, and only
+/// one calls `send`; an implementation may rely on that and need not make
+/// two concurrent `recv` calls work.
 ///
 /// A backend stops diverting when it is dropped: traffic then flows
 /// normally. That is the first fail-open rule of the specification's
@@ -100,6 +102,15 @@ pub trait PacketBackend: Send + Sync {
     /// `batch[0]`. If a later packet does not fit its spare, the call
     /// returns the packets before it and reports the error on the next
     /// call. No packet is lost either way.
+    ///
+    /// The packet that did not fit blocks every packet behind it until it
+    /// is received, so the caller must answer the error by offering a
+    /// spare of at least `needed` bytes. A caller that cannot must shut the
+    /// backend down, so that traffic flows again; retrying with the same
+    /// spare would hold up all diverted traffic for good. A spare of 65,575
+    /// bytes holds any IP packet.
+    // TODO(interface-questions Q5): the host needs a spare of the largest
+    // size at hand at all times, or capture stalls.
     // TODO(interface-questions Q21): the caller supplies the buffers, and
     // the backend copies each packet into one.
     fn recv(&self, batch: &mut [Packet]) -> Result<Recv, BackendError>;

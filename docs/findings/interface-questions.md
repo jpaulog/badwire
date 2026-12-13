@@ -9,12 +9,14 @@ Task M0-06 drafted the engine and backend interfaces as compiling Rust. This fil
 - Each open choice in the code carries `TODO(interface-questions Qn)`. Search for `Qn` to find where a question touches the code.
 - Where the spec prints a signature (`Engine`, `Module`, `Verdict`), the draft keeps it exactly, even where this file proposes a change. Where the spec only names a type, the draft implements the proposed answer.
 - Nothing here is decided. Every proposed answer waits for your review, and no spec text was changed.
+- The task asked for "a pass-through engine stub". The draft has no separate stub: `badwire_core::Engine` itself behaves as an engine with no rules, which §5 defines ("A packet no rule claims is reinjected at once, unmodified").
+- `docs/findings/capture-backend-options.md`, cited in Q8 and Q19, is not on main yet. It is on branch `m0-02-capture-backend-options`.
 
 The drafted types and traits are interface changes under `AGENTS.md` ("Needs human review"): the Engine API, `Module` and `Verdict`, `PacketBackend` and `ProcessSource`.
 
 ## What needs a decision first
 
-Seven proposals change or add to a signature the spec prints, or to a trait M1 freezes. They are the expensive ones to change later.
+Ten proposals change or add to a signature the spec prints, or to a trait M1 freezes. They are the expensive ones to change later.
 
 | Question | Proposal | Changes |
 | --- | --- | --- |
@@ -25,6 +27,9 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 | Q13 | A packet a module releases continues at the next module | Meaning of `on_timer`'s `out` (§13) |
 | Q17 | `Outbox` carries requests to the host, for the owner lookup | `Outbox` (§2), §5 step 6 |
 | Q19 | `PacketBackend::set_capture` takes a backend-neutral scope | `PacketBackend` |
+| Q27 | `Engine` gains a method that returns a statistics snapshot | Engine API (§2) |
+| Q28 | `Outbox` carries a note on each packet for the capture taps | `Outbox` (§2), with Q4 |
+| Q29 | The engine detects overload itself; a command releases held packets and keeps the rules | `EngineConfig`, `Command` (§2), §10 |
 
 ## All questions
 
@@ -45,7 +50,7 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 | Q13 | Do released packets go to the next module or to the wire? | To the next module; forged replies to the wire | No: nothing decides it yet |
 | Q14 | `Ctx`, `Value`, `ParamError`, `ModuleStats` are named, not defined | Small types owned by `badwire-core` | Yes, as placeholders |
 | Q15 | What are `Command`, `Reply`, `EngineError`, `EngineConfig`? What does pause do? | Typed enums; a batch command for transactions; pause passes everything | Partly: three commands only |
-| Q16 | `notify` has no bind or listen event; who keeps the endpoint table? | Five events; the engine keeps the table | Yes |
+| Q16 | `notify` has no bind or listen event; who keeps the endpoint table? | Five events; the engine keeps the table | Partly: the events only, no table |
 | Q17 | The engine "queries the owner-PID table", but does no I/O | A request in `Outbox`, answered through `notify` | No: not drafted |
 | Q18 | Which events does the engine emit? | Typed events with engine time; the host adds the rest | Partly: one event |
 | Q19 | How is a backend told what to capture? | `set_capture` with a backend-neutral scope | No: not drafted |
@@ -56,6 +61,10 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 | Q24 | Through what does host code read time and wait? | A `Clock` trait in M1; process events before packets at one instant | Partly: only `VirtualClock` |
 | Q25 | Which capture files does `SimBackend` read? | Classic pcap of raw IP now; Ethernet and pcapng in M2 | Yes |
 | Q26 | May `badwire-divert` depend on `badwire-core`? | Yes | Yes |
+| Q27 | How do statistics leave the engine? | A snapshot method on `Engine` | No: not drafted |
+| Q28 | What do the capture taps need from the engine? | Dropped packets and a per-packet note, through `Outbox` | No: not drafted |
+| Q29 | How does the engine learn it is behind, or that the system suspends? | Lag from the capture time; a command that releases without removing rules | No: not drafted |
+| Q30 | Which drafted types may grow without breaking their users? | The enums that will gain variants | Yes |
 
 ---
 
@@ -93,7 +102,7 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 
 ### Q3. Which time is `now`, and which is the capture time?
 
-**Spec text.** §2: every `Engine` method takes `now: Nanos`. §3: "The capture timestamp in `WINDIVERT_ADDRESS` is the packet's arrival time for the engine. Delay is measured from capture, not from when user mode ran." §5 step 6: the engine "orders it against tracker events by capture timestamp".
+**Spec text.** §2: `ingest`, `notify`, `poll` and `apply` take `now: Nanos`. §3: "The capture timestamp in `WINDIVERT_ADDRESS` is the packet's arrival time for the engine. Delay is measured from capture, not from when user mode ran." §5 step 6: the engine "orders it against tracker events by capture timestamp".
 
 **The problem.** The spec does not say whether `now` in `ingest` is the capture time or the time of the call, whether `now` may go backwards, or what happens when a capture time is later than `now`.
 
@@ -145,13 +154,15 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 
 **Alternatives.** One size with a far higher cap; or buffers cut to each packet's length, which means an allocator on the packet path.
 
-**Consequences.** `recv` fills the spares it is given in order, so it cannot pick a buffer by packet size. With size classes the capture loop offers small spares, and on `BufferTooSmall` offers a large one; the drafted contract keeps the packet for that retry. If that proves clumsy in M1, `recv` needs a different way to get buffers (Q21).
+**Consequences.**
+- `recv` fills the spares it is given in order, so it cannot pick a buffer by packet size. With size classes the capture loop offers small spares, and on `BufferTooSmall` offers a large one; the drafted contract keeps the packet for that retry. If that proves clumsy in M1, `recv` needs a different way to get buffers (Q21).
+- A packet that does not fit blocks every packet behind it. If the host has no large spare left, capture stalls and all diverted traffic stops, which is the opposite of fail-open (§10). The trait's documentation therefore requires the host to offer a large enough spare or to shut the backend down. M1 must keep one largest-size spare in reserve at all times, or let the backend pass such a packet through by itself.
 
 ### Q6. Where does "parsed once" keep its result?
 
 **Spec text.** §2, Packet path step 2: "Each packet is parsed once". §2, Threads: the capture thread "parses headers". §11: "one hash lookup per packet after a flow's first packet".
 
-**The problem.** `badwire_packet::IpPacket` borrows the buffer it parses, so it cannot be stored in a `Packet` beside that buffer. If every module parses again, the packet is parsed once per module.
+**The problem.** `badwire_packet::IpPacket<T>` is a view over a buffer `T` and parses when it is built. A module that is handed `&mut Packet` and builds a view over its bytes parses again, so the packet is parsed once per module. A view over borrowed bytes cannot be stored in the `Packet` that owns them.
 
 **The draft.** `Packet` holds bytes and metadata only. Neither `badwire-core` nor `badwire-divert` depends on `badwire-packet` yet.
 
@@ -161,7 +172,9 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 - `Packet` stores the layout once, when the packet is classified.
 - A diverted packet that does not parse passes unmodified and is counted. The spec does not say what happens to it.
 
-**Alternatives.** Parse in each module. It is simple and costs some tens of nanoseconds per module per packet.
+**Alternatives.**
+- Parse in each module. It is simple and costs some tens of nanoseconds per module per packet **(estimate, not measured)**.
+- `Packet` is itself an `IpPacket` that owns the buffer. `IpPacket<T>` allows an owning `T`. The engine's central type is then defined by `badwire-packet`, and a spare, or a packet that does not parse, needs a second representation.
 
 **Consequences.** A small addition to `badwire-packet`'s public interface and one more field in `Packet`. Any module that changes header lengths must refresh the layout.
 
@@ -203,9 +216,13 @@ Seven proposals change or add to a signature the spec prints, or to a trait M1 f
 
 Left out: `IPv6`, which the bytes say; `Sniffed`, since the Data handle never sniffs; `Impostor`.
 
-**Why the token.** A frame-level backend such as WinpkFilter needs the adapter and the link header to reinject, and an IP-only buffer has no room for the link header. With the token, such a backend keeps what it needs in its own table and finds it again, also for a forged packet that copied the metadata of its trigger. `direction` tells it which way to address the frame.
+**Why the token.** A frame-level backend such as WinpkFilter needs the adapter and the link addresses to reinject, and an IP-only buffer has no room for a link header. With the token, such a backend keeps what it needs in its own table and finds it again, also for a forged packet that copied the metadata of its trigger. `direction` tells it which way to address the frame.
 
-**Proposed answer.** Keep these fields. Do not expose `Impostor`: the engine has no rule that treats packets injected by another tool differently.
+**A limit on the token.** The engine drops, duplicates and forges packets, and tells the backend of none of it. A token must therefore never name something that exists once per packet, or the backend could not free it at the right time. It may hold flags, or the key of something long-lived such as an adapter and a pair of link addresses. The field's documentation says so.
+
+**A conflict with §3.** §3 says the captured address is "reused on send". The draft does not keep the WinDivert address: the backend rebuilds it from these fields. What the rebuild loses is the `Impostor` flag, which marks a packet another WinDivert user injected. I recall that WinDivert uses it to stop reinjection loops **(from memory, not verified)**. If so, the WinDivert backend must carry that flag in the token and put it back on send.
+
+**Proposed answer.** Keep these fields. Do not expose `Impostor` to the engine, which has no rule that treats packets injected by another tool differently; the WinDivert backend keeps it in the token. Change §3 to say that the backend restores the address from the packet's metadata.
 
 **Alternatives.**
 - An opaque byte array for the whole address. The engine could not read direction or interface, which rules need.
@@ -308,6 +325,7 @@ Left out: `IPv6`, which the bytes say; `Sniffed`, since the Data handle never sn
 - `ParamError` carries no path. The engine adds it for the `data.path` of §7.
 - `ModuleStats` is one fixed struct with the counters of §8, in packets and bytes for each direction.
 - `Ctx` lends the PRNG stream, the per-scope state and a spare buffer (Q4) in M1.
+- `Ctx::new` and `Ctx::requested_wake` are public in the draft, so that a module's own unit tests can build a context and read back what the module asked for. They freeze with the rest.
 
 **Alternatives.** `serde_json::Value` for `Value`. It brings a JSON type into the engine and leaves unit parsing to each module.
 
@@ -334,6 +352,7 @@ All four are `#[non_exhaustive]`.
 - Statistics are not a command: §2 publishes them as snapshots.
 - Pause: every packet passes unmodified, as if no rule claimed it; held packets are released in order; rules, their state and their `ttl` stay. This one needs your call, because the spec gives no hint.
 - `EngineConfig` holds `classify_grace` (§5), the held-packet cap and the overload policy (§10), and the reserve of Q4.
+- In the draft, `StopAll` with `discard` leaves alone the packets that only wait for the next poll. They are not held by any module. M1 decides whether "held" includes them.
 
 **Consequences.** M1's minimal API (`rule.add`, `rule.remove`) adds the first rule commands and the first error.
 
@@ -346,14 +365,24 @@ All four are `#[non_exhaustive]`.
 2. Step 2 gives the endpoint table to the tracker, and step 6 has the engine order packets against the events.
 3. WinDivert reports a process only when it touches a socket. Nothing says what raises `process_start`.
 4. The form of `user` ("Account name or SID") and the unit of the creation time are open.
+5. §5 fills the name-to-address set from "DNS answers seen on the wire" and from active resolution. Nothing says whether the engine parses the answers in diverted packets itself or the host tells it.
+6. For a loopback flow, `up` means "from the connection's initiator to its listener" (§5), and the `side` selector tells source from destination. An event that only says "flow opened" loses who initiated.
 
-**The draft.** `SideEvent` has `FlowOpened`, `FlowClosed`, `ProcessStarted`, `ProcessExited` and `DnsAnswer`, each with the time it happened. A bind or listen is a `FlowOpened` whose endpoint has no remote address. A process is named by `ProcessKey` (PID and creation time), and `ProcessInfo` has the fields of the `proc` table in §5.
+**The draft.**
+- `SideEvent` has `FlowOpened`, `FlowClosed`, `ProcessStarted`, `ProcessExited` and `DnsAnswer`, each with the time it happened.
+- A bind or listen is a `FlowOpened` whose endpoint has no remote address.
+- A process is named by `ProcessKey` (PID and creation time). `ProcessInfo` has the fields of the `proc` table in §5 except `name`, which is the last component of `path`, and `start_time`, which is `created` in the key.
+- `Endpoint` holds addresses and ports as separate fields, not socket addresses. An IPv6 socket address also carries a scope ID and flow information, which would make two endpoints for one flow compare unequal.
+- The draft has no endpoint table anywhere. The simulated process source keeps its own model of the system's tables.
 
 **Proposed answer.**
 1. Keep the five events.
 2. The engine keeps the endpoint-to-owner table. It has to: ordering events against packets must be deterministic and testable in tier 1. The tracker in `badwire-divert` keeps the PID-to-identity cache and turns raw events into `SideEvent`s.
 3. `process_start` means "first seen by the tracker": at the process's first socket call, or in the seed snapshot. That is enough for traffic rules. A `process_start` hook then fires later than the real start; real creation events would be one more `ProcessSource` event later.
-4. Decide the form of `user` in M5. The creation time stays opaque to the engine.
+4. Decide the form of `user` in M5. The creation time stays opaque to the engine, but Lua exposes it as `start_time`, so its unit must be fixed by M6.
+5. `DnsAnswer` comes from the host, for active resolution, and carries one lifetime for all its addresses. The engine parses the answers in the packets it sees itself, with `badwire-packet`.
+6. Add the kind of operation to `FlowOpened` (bind, listen, connect, accept, established), so that the engine knows the initiator of a loopback flow. The draft does not have it yet.
+7. The host feeds `ProcessStarted` before the first `FlowOpened` that names the process. The draft documents this as a rule; it is a proposal like the rest.
 
 **Consequences.** M5 builds on this. `parent` in `ProcessInfo` is a `ProcessKey`, so the source must look up the parent's creation time, and gets nothing if the parent has exited.
 
@@ -369,6 +398,7 @@ All four are `#[non_exhaustive]`.
 - `Outbox` gains a list of requests to the host, with one kind for now: resolve the owner of this endpoint.
 - The host runs `owner_of` and `identify` on the tracker thread, never on the engine thread, and answers through `notify`: a `FlowOpened`, or a new "owner unknown" event.
 - The engine holds the packet for a second, bounded wait and then passes it, counting `unclassified_passed`.
+- The same list serves Lua classifiers. §5 has `badwire.classify` run "once per new flow", and §6 runs classifiers in the control state on the control thread, while the engine classifies flows. So the engine must ask for a verdict and receive it later, in the same way.
 
 **Alternatives.** Give the engine a callback into the host. That puts I/O inside an engine call and ends determinism.
 
@@ -417,7 +447,9 @@ All four are `#[non_exhaustive]`.
 
 **The draft.** One object with `&self` methods, `Send + Sync`. `recv` may block. It returns `Recv::Ready(n)`, `Recv::Idle` (nothing now, call again) or `Recv::Closed` (shut down and drained). `shutdown` can be called from any thread and wakes a blocked `recv`. Dropping the backend ends diversion. `SimBackend` never blocks and returns `Idle` when nothing is due at the virtual time.
 
-**Proposed answer.** Keep it. A WinDivert handle is used from several threads in just this way.
+**Proposed answer.** Keep it. A WinDivert handle is used from several threads in just this way. The trait's documentation adds one rule: only one thread calls `recv` at a time, and only one calls `send`.
+
+**A weak point.** A packet that does not fit its spare "stays with the backend" until the next call (Q21). A real backend must keep it somewhere between two `recv(&self)` calls. With one receiving thread that needs no lock, but the compiler cannot check the one-thread rule on a `&self` method. Split halves with `&mut self` would let it.
 
 **Alternatives.**
 - Split the backend into an owned receiving half and an owned sending half. Neither needs `Sync`. It costs two more types and a third handle for shutdown.
@@ -431,7 +463,7 @@ All four are `#[non_exhaustive]`.
 
 **The draft.** `recv(&self, batch: &mut [Packet])`. The caller passes spare packets, as `WinDivertRecvEx` is passed a buffer. The backend copies each captured packet into one spare and sets its metadata. A packet that does not fit stays with the backend, and the call reports `BufferTooSmall`.
 
-**Proposed answer.** Keep it. The cost is one copy per packet: 1,500 bytes at 100,000 packets per second is 150 MB per second, far below what a memory copy can do **(estimate, not measured)**.
+**Proposed answer.** Keep it. The cost is one copy per packet on receive: 1,500 bytes at 100,000 packets per second is 150 MB per second, far below what a memory copy can do **(estimate, not measured)**. `send(&[Packet])` costs a second copy for a driver that wants a batch in one contiguous buffer, as I recall `WinDivertSendEx` does **(from memory, not verified)**.
 
 **Alternatives.**
 - The backend takes buffers from a pool object. That freezes a pool type in the trait (Q4).
@@ -474,6 +506,12 @@ Events carry a PID, not an identity. The tracker above the trait keeps the cache
 - **The Forward handle (§3).** Gateway mode is the same `PacketBackend` with forwarded traffic switched on in the capture scope (Q19), and `PacketMeta::forwarded` on its packets.
 - **The Reflect handle (§3).** It serves `doctor` and uninstall, is WinDivert-specific, and belongs to neither trait.
 
+It also leaves out two selectors of §5: `window_title`, which needs a query for a window's process, and `job`, which needs membership of a Job object. The proposal is that the service resolves both to process IDs and feeds them in as target-group members, so that they need nothing from `ProcessSource`.
+
+**A race the trait does not close.** An event names its process by ID only, and the tracker calls `identify` afterwards. If the process exits and its ID is reused in between, `identify` describes the wrong process. §12 lists PID reuse among the races to test. Closing it needs either the creation time in the event, which WinDivert does not give, or a check in the tracker that the process `identify` returns started before the event. For that check the creation time must be comparable with the engine clock, which the opaque `created` of Q16 is not. Decide in M5; it may change `ProcessInfo`.
+
+**The simulated source is a model.** `SimProcessSource` decides how its owner tables react to each event and in what order `owner_of` falls back from a flow to a socket to a wildcard socket. Its documentation lists the rules. Tier 1 tests will treat them as correct, so M5 must check them against Windows.
+
 **Alternatives.** `ProcessSource` delivers finished `SideEvent`s. The trait is smaller, but the cache, PID reuse and seeding would then live in each implementation, out of reach of the simulated tests.
 
 **Consequences.** The trait is frozen in M1 and first implemented for Windows in M5. Four milestones lie between, so expect M5 to ask for a change; a freeze of `ProcessSource` in M1 is weaker than it looks.
@@ -488,6 +526,7 @@ Events carry a PID, not an identity. The tracker above the trait keeps the cache
 
 **Proposed answer.**
 - M1 defines a small clock trait in `badwire-divert` with "now" and "wait until this deadline or a wake-up", an implementation on the high-resolution timer and one on `VirtualClock`, and freezes it with `PacketBackend`.
+- §2 calls the ring that feeds the engine "single-producer", and then has the tracker feed `notify()` "through the same ring", which makes two producers. Either the ring takes several producers, or there are two rings and the engine thread merges them. The merge order is the rule below.
 - Where a process event and a packet are due at the same instant, the host takes the process event first. That is the order on a real machine, where a bind or connect precedes the first packet. A test that wants the other order sets the delivery times one nanosecond apart.
 
 **Consequences.** The M1 engine loop and the M3 simulated service both depend on it. Without it the host loop is written twice.
@@ -500,11 +539,12 @@ Events carry a PID, not an identity. The tracker above the trait keeps the cache
 - A reader of about 200 lines in `badwire-divert`, with no dependency: classic pcap, both byte orders, microsecond and nanosecond timestamps.
 - Only link types 101, 228 and 229, whose records are bare IP packets. That is what the engine works on.
 - Only whole packets. A record cut by a snapshot length is an error.
+- The reader is strict: a record longer than the packet it claims to come from, a fraction of a second that is a second or more, or a link-type field with any high bit set is an error.
 - The first record is delivered at time zero and the rest at their distance from it.
 - A pcap holds no direction or interface, so every packet gets a copy of the caller's `PacketMeta`.
 - "Synthetic flows" are a programmatic packet list. There is no flow generator.
 
-**Why no crate.** The task allowed a well-maintained, permissively licensed pcap crate. Classic pcap is a 24-byte header and 16 bytes before each record. A crate would bring more dependencies than the reader has lines to review. The picture changes when pcapng is needed.
+**Why no crate.** The instructions for this task allowed a well-maintained, permissively licensed pcap crate. Classic pcap is a 24-byte header and 16 bytes before each record. A crate would bring more dependencies than the reader has lines to review. The picture changes when pcapng is needed.
 
 **Proposed answer.** Keep this for M0. In M2, with the golden traces, add:
 - Ethernet captures, which is what Wireshark writes on a network adapter, by stripping the link header and skipping non-IP frames;
@@ -525,6 +565,62 @@ Events carry a PID, not an identity. The tracker above the trait keeps the cache
 **Alternatives.** A third crate for the shared types, so that the backends do not link the engine. The service links both in any case, so it buys nothing.
 
 **Consequences.** `cargo xtask check-deps` is unaffected.
+
+## Found in review
+
+The `reviewer` subagent found these four. They are short because nothing is drafted for them.
+
+### Q27. How do statistics leave the engine?
+
+**Spec text.** §2: "Statistics are published as immutable snapshots swapped atomically, so readers never lock the data path." §11: "Counters are thread-local and merged when a snapshot is taken." §6: the `bytes`, `packets` and `stat` triggers, and `badwire.stats{...}`, read them. The Engine API of §2 has no method that returns statistics.
+
+**The draft.** Nothing. `Module::stats` exists, as printed, and nothing calls it.
+
+**Proposed answer.** `Engine` gains a method that builds a snapshot (`fn snapshot(&self, now: Nanos) -> Stats`). The host calls it on the engine thread at an interval and publishes the result behind an atomically swapped pointer. The engine stays free of threads and atomics, and the snapshot type is the same in tests.
+
+**Alternatives.** The engine writes into shared atomics that readers read at any time. That puts shared state into `badwire-core`, and a reader can see half an update.
+
+**Consequences.** One more method on the Engine API, which M1 freezes, and M1 already needs `stats.snapshot`. Decide it with Q15.
+
+### Q28. What do the capture taps need from the engine?
+
+**Spec text.** §2, step 6: "Optional pcapng taps sit before step 3 and after step 5." §8: "Each packet carries a comment with the rule, the verdict and the owning process", and "A dropped packet appears on `pre` only, commented `dropped by <rule>/<module>`."
+
+**The problem.** The `pre` tap needs the rule, verdict and owner of a packet, which only the engine knows, and it needs them for dropped packets too. `Outbox` returns the packets to send and nothing about the others.
+
+**The draft.** Nothing.
+
+**Proposed answer.** The third `Outbox` list of Q4 carries each dropped packet with a short note (rule, module, verdict), and each sent packet carries the same note. The host writes both taps from what `poll` returns, so the `pre` tap is written after the engine decided, not before. Notes are filled in only while a capture runs.
+
+**Alternatives.** The host writes the `pre` tap before `ingest` and joins the comment on later, which needs a packet identity that survives the engine.
+
+**Consequences.** It shapes the `Outbox` list of Q4, which M1 freezes, though captures arrive in M6. The note must not allocate per packet.
+
+### Q29. How does the engine learn it is behind, or that the system suspends?
+
+**Spec text.** §10: "Engine falls behind: Packets bypass the chain unmodified and `overload_bypass` counts them. `overload: drop` is the alternative", and "System suspends: Held packets are released before sleep; rules resume on wake".
+
+**The problem.** Nothing in the Engine API tells the engine that it is behind. No command releases held packets while keeping the rules: `StopAll` removes them.
+
+**The draft.** Nothing.
+
+**Proposed answer.**
+- The engine measures its own lag at `ingest` as `now` minus the packet's capture time, and bypasses the chain above a threshold in `EngineConfig`. No new parameter is needed. Q3's two times make it possible.
+- A new command releases every held packet in order and keeps rules and state, for suspend. Pause (Q15) may be the same command.
+
+**Alternatives.** The host decides that the engine is behind, from the depth of its ring, and says so with a flag on `ingest`. The host knows the ring; the engine knows the chain's cost. Both could be used.
+
+**Consequences.** `overload_bypass` is a fail-open rule of §10, so its trigger needs your review, and it must work in M1, where the first held packets appear.
+
+### Q30. Which drafted types may grow without breaking their users?
+
+**Spec text.** None. §13 freezes interfaces by milestone; all crates live in one workspace.
+
+**The draft.** `#[non_exhaustive]` is on the types that are sure to gain variants or fields: `SideEvent`, `Command`, `Reply`, `EngineError`, `EventKind`, `Value`, `ParamError`, `ModuleStats`, `EngineConfig`, `PacketError`, `BackendError`, `ProcessEvent` and `PcapError`. It is not on `Verdict`, which the spec prints in full; on `PacketMeta` and `ProcessInfo`, which backends and tests build field by field; or on `Recv`, `Direction`, `Checksums` and `EndpointEventKind`.
+
+**Proposed answer.** Keep the split. A new field in `PacketMeta` should make every backend fail to compile until it fills the field in.
+
+**Consequences.** A new `EndpointEventKind` or a new `PacketMeta` field after M1 is a breaking change that touches every backend, which is the intent.
 
 ---
 

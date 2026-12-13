@@ -20,6 +20,7 @@ use badwire_core::{Checksums, Direction, Engine, EngineConfig, Nanos, Outbox, Pa
 use badwire_divert::sim::{SentPacket, SimBackend, SimPacket, VirtualClock};
 use badwire_divert::{BackendError, PacketBackend, Recv};
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 
 /// Capacity of every pooled buffer in these tests.
 const BUFFER_CAPACITY: usize = 2048;
@@ -287,6 +288,14 @@ fn capture_stops_at_shutdown_and_delivered_packets_still_come_back() {
 }
 
 proptest! {
+    // A fixed seed keeps tier 1 deterministic (specification, section 12).
+    // No regression files are written.
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x6261_6477_6972_6507),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
     /// Packets are conserved and keep their order for any arrival schedule
     /// (specification, section 12, property tests).
     #[test]

@@ -19,14 +19,19 @@ pub struct EngineConfig {}
 /// The engine: every packet decision, with no I/O and no clock.
 ///
 /// The host feeds it packets, side-band events and the current time, and
-/// drains its output. One thread owns it. Every call takes `now`, the
-/// current time on the engine clock, which must never be less than in an
-/// earlier call.
+/// drains its output. One thread owns it. [`ingest`](Engine::ingest),
+/// [`notify`](Engine::notify), [`poll`](Engine::poll) and
+/// [`apply`](Engine::apply) take `now`, the current time on the engine
+/// clock, which must never be less than in an earlier call.
 ///
 /// This draft has the API of the specification and the behaviour of an
 /// engine with no rules: "a packet no rule claims is reinjected at once,
 /// unmodified" (section 5, Rule model). Rules, flows, module chains, the
 /// PRNG streams and statistics arrive in M1.
+///
+/// Three things the specification asks of the engine have no place in this
+/// API yet: statistics snapshots, what the capture taps record about each
+/// packet, and bypassing the chain when the engine falls behind.
 ///
 /// ```
 /// use badwire_core::{Engine, EngineConfig, Nanos, Outbox, Packet, PacketMeta};
@@ -44,6 +49,11 @@ pub struct EngineConfig {}
 /// assert_eq!(outbox.packets()[0].bytes(), [0x45, 0x00]);
 /// assert_eq!(engine.next_deadline(), None);
 /// ```
+// TODO(interface-questions Q27): no method returns statistics.
+// TODO(interface-questions Q28): the capture taps need the rule and verdict
+// of every packet, dropped ones included.
+// TODO(interface-questions Q29): nothing tells the engine it is behind, and
+// no command releases held packets while keeping the rules.
 #[derive(Debug)]
 pub struct Engine {
     #[expect(dead_code, reason = "read from M1 on; kept so `new` has the spec's signature")]
@@ -51,8 +61,13 @@ pub struct Engine {
     #[expect(dead_code, reason = "read from M1 on; kept so `new` has the spec's signature")]
     seed: u64,
     /// Packets waiting for the next poll, oldest first, each with the time
-    /// from which it may be sent.
+    /// from which it may be sent. The times never decrease along the queue.
+    // TODO(interface-questions Q5): nothing bounds this queue yet; the
+    // held-packet memory cap of section 10 arrives with the first module
+    // that holds packets.
     due: VecDeque<(Nanos, Packet)>,
+    /// The latest `now` passed to `ingest`.
+    latest: Nanos,
 }
 
 impl Engine {
@@ -61,7 +76,7 @@ impl Engine {
     /// the same decisions.
     #[must_use]
     pub fn new(cfg: EngineConfig, seed: u64) -> Self {
-        Self { cfg, seed, due: VecDeque::new() }
+        Self { cfg, seed, due: VecDeque::new(), latest: Nanos::ZERO }
     }
 
     /// Feeds one captured packet. Never blocks.
@@ -76,7 +91,11 @@ impl Engine {
     // and the capture time is which.
     pub fn ingest(&mut self, mut pkt: Packet, meta: PacketMeta, now: Nanos) {
         *pkt.meta_mut() = meta;
-        self.due.push_back((now, pkt));
+        // A host that breaks the rule and passes an earlier `now` must not
+        // put a packet behind one that is due later, where `poll` and
+        // `next_deadline`, which look only at the front, would miss it.
+        self.latest = self.latest.max(now);
+        self.due.push_back((self.latest, pkt));
     }
 
     /// Feeds a side-band event: flow opened or closed, process started or
@@ -125,6 +144,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    use core::net::{IpAddr, Ipv4Addr};
+
     use super::{Engine, EngineConfig};
     use crate::{
         Command, Direction, Endpoint, Nanos, Outbox, Packet, PacketMeta, ProcessKey, Reply,
@@ -197,6 +218,24 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_steps_back_cannot_strand_a_packet() {
+        // The host must never pass an earlier `now`. If it does, order and
+        // deadlines still hold: the later call counts as the latest time.
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        ingest(&mut engine, 1, 900);
+        ingest(&mut engine, 2, 400);
+        assert_eq!(engine.next_deadline(), Some(Nanos::new(900)));
+
+        engine.poll(Nanos::new(899), &mut outbox);
+        assert!(outbox.is_empty());
+        engine.poll(Nanos::new(900), &mut outbox);
+        let first_bytes: Vec<u8> = outbox.packets().iter().map(|p| p.bytes()[0]).collect();
+        assert_eq!(first_bytes, [1, 2]);
+        assert_eq!(engine.next_deadline(), None);
+    }
+
+    #[test]
     fn ingest_stores_the_metadata_it_is_given() {
         let mut engine = engine();
         let mut outbox = Outbox::new();
@@ -227,7 +266,12 @@ mod tests {
         let mut outbox = Outbox::new();
         ingest(&mut engine, 1, 10);
         let process = ProcessKey { pid: 4, created: 0 };
-        let flow = Endpoint { protocol: 17, local: "127.0.0.1:53".parse().unwrap(), remote: None };
+        let flow = Endpoint {
+            protocol: 17,
+            local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            local_port: 53,
+            remote: None,
+        };
         engine.notify(SideEvent::FlowOpened { at: Nanos::new(5), flow, process }, Nanos::new(10));
         engine.notify(SideEvent::ProcessExited { at: Nanos::new(9), process }, Nanos::new(10));
 
