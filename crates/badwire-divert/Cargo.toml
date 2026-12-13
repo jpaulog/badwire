@@ -9,3 +9,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+# `Packet`, `PacketMeta`, `Nanos` and the process and endpoint types.
+# TODO(interface-questions Q26): the backends depend on the engine crate for
+# these types.
+badwire-core = { path = "../badwire-core" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
