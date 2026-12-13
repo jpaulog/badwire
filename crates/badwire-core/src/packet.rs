@@ -284,7 +284,9 @@ impl Packet {
     /// A module handed `&mut Packet` uses this to keep the packet when it
     /// returns [`Verdict::Queued`](crate::Verdict::Queued).
     // TODO(interface-questions Q10): the spec does not say how a module
-    // that only borrows the packet comes to own it.
+    // that only borrows the packet comes to own it, nor what the engine
+    // does with the empty packet if the module then returns another
+    // verdict.
     #[must_use]
     pub fn take(&mut self) -> Self {
         core::mem::take(self)

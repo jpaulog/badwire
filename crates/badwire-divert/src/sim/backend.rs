@@ -405,6 +405,26 @@ mod tests {
     }
 
     #[test]
+    fn after_shutdown_a_packet_that_does_not_fit_is_reported_and_not_closed_over() {
+        let clock = VirtualClock::new();
+        let backend = SimBackend::from_packets(clock.clone(), [packet(1, 100, 0)]);
+        backend.shutdown().unwrap();
+
+        // Draining with a spare that is too small never reaches `Closed`.
+        let mut small = spares(1, 64);
+        let too_small = Err(BackendError::BufferTooSmall { needed: 100, capacity: 64 });
+        assert_eq!(backend.recv(&mut small), too_small);
+        assert_eq!(backend.recv(&mut small), too_small);
+        assert_eq!(backend.pending(), 1);
+
+        // The spare the error asked for ends the drain.
+        let mut large = spares(1, 100);
+        assert_eq!(backend.recv(&mut large), Ok(Recv::Ready(1)));
+        assert_eq!(large[0].bytes(), [1; 100]);
+        assert_eq!(backend.recv(&mut large), Ok(Recv::Closed));
+    }
+
+    #[test]
     fn shutdown_keeps_a_due_packet_stamped_with_a_later_capture_time() {
         let clock = VirtualClock::new();
         let due = packet(1, 4, 90).delivered_at(Nanos::new(40));

@@ -21,6 +21,10 @@ use crate::{Nanos, Outbox, Packet};
 /// The trait and [`Verdict`] are the specification's, unchanged. The types
 /// they name without defining ([`Ctx`], [`Value`], [`ParamError`],
 /// [`ModuleStats`]) are placeholders.
+// TODO(interface-questions Q31): no method makes a module hand back the
+// packets it keeps after `Verdict::Queued`. Stop, rule removal, lease
+// expiry and suspend (sections 3 and 10) must release them, and with this
+// trait the engine can only drop the module and lose them.
 pub trait Module: Send {
     /// Decide what happens to one packet. `ctx` gives the time, this
     /// module's PRNG stream, per-scope state and counters.
@@ -67,6 +71,8 @@ pub enum Verdict {
     /// The module keeps the packet and releases it from on_timer.
     // TODO(interface-questions Q10): the module takes the packet out of
     // the `&mut Packet` it was given with `Packet::take`.
+    // TODO(interface-questions Q31): `on_timer` is the only way out for
+    // such a packet; nothing releases it on demand.
     Queued,
     /// Pass, and also send these packets: duplicates or forged replies.
     // TODO(interface-questions Q4): where the module gets the buffers for

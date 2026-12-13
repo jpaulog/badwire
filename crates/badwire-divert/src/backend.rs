@@ -109,6 +109,14 @@ pub trait PacketBackend: Send + Sync {
     /// backend down, so that traffic flows again; retrying with the same
     /// spare would hold up all diverted traffic for good. A spare of 65,575
     /// bytes holds any IP packet.
+    ///
+    /// The rule is the same after [`shutdown`](PacketBackend::shutdown): a
+    /// captured packet that does not fit is reported with this error on
+    /// every call, and [`Recv::Closed`] is not returned while it waits. A
+    /// caller that drains a backend must therefore not loop until `Closed`
+    /// without answering the error. If it cannot offer a large enough
+    /// spare, it stops draining and drops the backend, and the packets
+    /// still inside are lost.
     // TODO(interface-questions Q5): the host needs a spare of the largest
     // size at hand at all times, or capture stalls.
     // TODO(interface-questions Q21): the caller supplies the buffers, and
@@ -132,6 +140,10 @@ pub trait PacketBackend: Send + Sync {
     /// already captured can still be received, after which
     /// [`recv`](PacketBackend::recv) returns [`Recv::Closed`]; a blocked
     /// `recv` wakes up. Sending still works. A second call does nothing.
+    ///
+    /// `Closed` comes only once every captured packet has been received.
+    /// One that does not fit the caller's spare still has to be received
+    /// first; see the errors of `recv`.
     ///
     /// # Errors
     ///

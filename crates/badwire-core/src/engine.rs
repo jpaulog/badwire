@@ -64,7 +64,7 @@ pub struct Engine {
     /// each with the time from which it may be sent. Only the front is ever
     /// looked at, so a packet is never sent before one ingested earlier.
     // TODO(interface-questions Q5): nothing bounds this queue yet; the
-    // held-packet memory cap of section 10 arrives with the first module
+    // held-packet memory cap of section 11 arrives with the first module
     // that holds packets.
     due: VecDeque<(Nanos, Packet)>,
 }

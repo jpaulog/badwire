@@ -27,8 +27,9 @@ pub struct ProcessKey {
 /// classifiers and event hooks read (specification, section 5).
 ///
 /// A field is `None` when the process source could not read it, for
-/// example for a protected process. A selector on an unknown field does not
-/// match.
+/// example for a protected process.
+// TODO(interface-questions Q16): how a selector, and an `exclude` selector
+// above all, treats a field that could not be read is not specified.
 // TODO(interface-questions Q16): the field list follows the `proc` table of
 // section 5; the form of `user` and of `created` is not specified.
 #[derive(Debug, Clone, PartialEq, Eq)]

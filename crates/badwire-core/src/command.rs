@@ -35,7 +35,9 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reply {
-    /// The change is in effect for every packet ingested from now on.
+    /// The command was applied.
+    // TODO(interface-questions Q31): what a change does to the packets
+    // held at that moment is specified for a stop and a lost client only.
     Done,
 }
 
