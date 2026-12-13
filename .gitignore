@@ -1,0 +1,14 @@
+# Build output and test results
+/target/
+junit.xml
+
+# Third-party driver binaries and probe results are never committed
+/spikes/driver-probe/variants/
+/spikes/driver-probe/results/
+
+# Machine-specific files
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

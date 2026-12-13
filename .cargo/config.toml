@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[alias]
+# `cargo xtask <command>` runs the workspace's own automation.
+xtask = "run --package xtask --quiet --"

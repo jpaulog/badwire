@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# Nothing is published until the name and registry checks in the specification
+# (section 14) are done.
+publish = false
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+unwrap_used = "warn"
+# Every unsafe block needs a SAFETY comment (unsafe code is allowed only in
+# badwire-divert; every other crate forbids it at its root).
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+debug = "line-tables-only"

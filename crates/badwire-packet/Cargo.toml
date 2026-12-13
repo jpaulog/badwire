@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "badwire-packet"
+description = "IPv4, IPv6, TCP, UDP, ICMP and DNS parsing, mutation and checksums."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

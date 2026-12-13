@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The toolchain every developer, agent and CI job uses. Bump it deliberately,
+# in its own commit, and re-run the commit gate.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

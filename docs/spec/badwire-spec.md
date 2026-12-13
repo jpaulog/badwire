@@ -1,0 +1,1215 @@
+# WinDivert network fault injector: technical specification
+
+Exported from the working document on 13 December 2026.
+
+## 1. Summary
+
+`badwire` is an open-source Windows tool that injects network faults into live traffic, device-wide or scoped to a single application: delay, jitter, loss, bandwidth limits, reordering, duplication, corruption, resets, DNS failures and full disconnects. It captures and reinjects packets through the WinDivert driver and runs as a background service. A CLI, a GUI, scenario files, embedded Lua and a JSON-RPC API all drive the same engine, so every feature is scriptable.
+
+This document is written to be handed to coding agents. Each section states behaviour precisely enough to implement and test; section 13 breaks the work into milestones with exit criteria.
+
+### Decisions already taken
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Packet capture | WinDivert 2.2.x, official signed binaries, loaded as a DLL | No kernel code to write or sign |
+| Language | Rust, one Cargo workspace | Single static binaries; the compiler catches a large class of agent mistakes |
+| Process model | Privileged service plus unprivileged clients; a portable single-process mode as well | Scripting and CI need a long-lived daemon; quick manual use needs one exe |
+| Engine design | Pure library with no I/O and an injected clock | Most logic is testable on any OS with no driver |
+| Scripting | CLI with JSON output, YAML scenarios, embedded Lua, JSON-RPC API, Python and PowerShell clients | Covers one-liners, CI pipelines and closed-loop tests |
+| Testing | Deterministic tests everywhere; driver tests on a local Hyper-V VM, driven over PowerShell Direct | Matches the available environment |
+| Name | badwire | No existing project was found under that name |
+| License | MIT or Apache-2.0, at the user's choice, for the project's own code | The usual Rust dual license; WinDivert keeps its own license |
+| Hosting and CI | GitHub with GitHub Actions | Deterministic tests on every push; driver tests on the local VM |
+| GUI toolkit | egui | One language and a single binary; accessibility is not a priority for this tool |
+
+### Goals
+
+- **Superset of clumsy.** Every clumsy function exists, with statistical models and connection-level faults that clumsy lacks.
+- **Nothing is GUI-only.** The GUI is a client of the same API the CLI uses.
+- **Reproducible.** A scenario plus a seed gives the same per-packet decisions on every run.
+- **Self-measuring.** The tool reports its own timing error and queue behaviour, so results can be trusted.
+- **Fail-open.** A crash, a lost client or an expired timer always restores normal networking.
+- **Narrow by default.** Rules target a process, host, port or flow; whole-machine impairment needs an explicit flag.
+
+### Non-goals
+
+- A custom kernel driver.
+- Platforms other than Windows 10 and 11 and Windows Server 2019 and later, on x64. ARM64 Windows is out of scope until a signed ARM64 WinDivert driver exists.
+- Decrypting TLS. Encrypted payloads can be delayed, dropped or corrupted but not read.
+- Layer 2 faults. WinDivert works on IP packets, so ARP, Ethernet and Wi-Fi frame faults are out of scope.
+- Impairing other machines, except traffic routed through this one (gateway mode, section 5).
+
+## 2. Architecture
+
+One engine library does all packet decisions; a privileged service hosts it and owns the driver; every client talks to the service over one API.
+
+```mermaid
+flowchart TD
+    CLI["badwire CLI<br/>one-liners, scenarios, exec, CI"]
+    GUI["badwire-gui<br/>dashboard, rules, timeline"]
+    LIB["Client libraries<br/>Rust, Python, PowerShell, .NET"]
+    CLI -->|"JSON-RPC 2.0 over a named pipe or TCP"| API
+    GUI --> API
+    LIB --> API
+
+    subgraph SVC["badwired: Windows service running as LocalSystem"]
+        API["API server<br/>auth, leases, audit"]
+        RUN["Scenario runner<br/>timeline, triggers"]
+        LUA["Lua control state<br/>hooks, classifiers"]
+        STATS["Stats and events<br/>counters, log, pcapng"]
+        TRK["Process tracker<br/>owner of each port and flow"]
+        subgraph PATH["Packet path"]
+            CAP["Capture<br/>RecvEx batches"] --> CLS["Classify<br/>flow and owner"]
+            CLS --> IMP["Impair<br/>module chain"]
+            IMP --> SCH["Schedule<br/>deadline heap"]
+            SCH --> RE["Reinject<br/>SendEx batches"]
+        end
+        API --> RUN
+        RUN -->|commands| IMP
+        LUA -->|commands| IMP
+        SCH -->|snapshots| STATS
+        TRK --> CLS
+    end
+
+    DRV["WinDivert driver (kernel)<br/>traffic no rule can match never leaves the kernel"]
+    DRV -->|"diverted packets"| CAP
+    DRV -->|"socket and flow events"| TRK
+    RE -->|"reinjected packets"| DRV
+```
+
+Clients send JSON-RPC to the service. Only the service opens WinDivert handles, and a packet reaches user mode only when the compiled filter matches it.
+
+### Processes
+
+| Binary | Runs as | Role |
+| --- | --- | --- |
+| `badwired.exe` | Windows service, LocalSystem | Owns the WinDivert handles, runs the engine, serves the control API |
+| `badwire.exe` | The calling user | CLI. With `--standalone` and elevation it hosts the engine in-process, with no service installed |
+| `badwire-gui.exe` | The calling user | GUI client of the same API |
+| `badwire-probe.exe` | The calling user | Traffic generator and measurement tool for tests and `badwire doctor` |
+
+### Workspace crates
+
+| Crate | Contents | Builds on |
+| --- | --- | --- |
+| `badwire-core` | Engine: rule matching, impairment modules, scheduler, PRNG streams, statistics | Any OS |
+| `badwire-packet` | IPv4, IPv6, TCP, UDP, ICMP and DNS parsing, mutation and checksums | Any OS |
+| `badwire-scenario` | Scenario schema, parser, validator, timeline compiler | Any OS |
+| `badwire-script` | Lua host and the script API | Any OS |
+| `badwire-proto` | JSON-RPC message types and generated JSON Schema | Any OS |
+| `badwire-divert` | WinDivert FFI, capture and send loops, process tracker, high-resolution timer | Windows |
+| `badwire-service` | `badwired`: service lifecycle, control plane, leases, persistence | Windows |
+| `badwire-cli` | `badwire` | Windows |
+| `badwire-gui` | `badwire-gui` | Windows |
+| `badwire-probe` | `badwire-probe` | Any OS |
+| `badwire-client` | Rust client library; Python and PowerShell clients live in `clients/` | Any OS |
+| `xtask` | Build, package, and VM test orchestration | Any OS |
+
+### Packet path
+
+1. **Capture.** A reader thread calls `WinDivertRecvEx` in batches on a NETWORK-layer handle. The handle's filter is compiled from the active rules, so traffic no rule can match never leaves the kernel.
+2. **Classify.** Each packet is parsed once, attached to a flow record, annotated with process and hostname where known, and matched against rules in priority order.
+3. **Impair.** The claiming rule's module chain runs. Each module returns pass, drop, hold until time T, mutate, or emit extra packets (duplicates, forged RST, ICMP or DNS replies).
+4. **Schedule.** Held packets enter a min-heap keyed by release time.
+5. **Reinject.** The engine thread wakes at each deadline and calls `WinDivertSendEx` in batches. Mutated packets get fresh checksums.
+6. **Account.** Counters, histograms, the flow table and the event log update. Optional pcapng taps sit before step 3 and after step 5.
+
+### Engine contract
+
+The engine performs no I/O and reads no clock. The host feeds it packets and time, and drains its output.
+
+```rust
+pub struct Engine { /* rules, flows, queues, rng streams, stats */ }
+
+impl Engine {
+    pub fn new(cfg: EngineConfig, seed: u64) -> Self;
+
+    /// Feed one captured packet. Never blocks.
+    pub fn ingest(&mut self, pkt: Packet, meta: PacketMeta, now: Nanos);
+
+    /// Feed a side-band event: flow opened or closed, process started or
+    /// exited, DNS answer observed.
+    pub fn notify(&mut self, ev: SideEvent, now: Nanos);
+
+    /// Earliest time at which poll() will have work, if any.
+    pub fn next_deadline(&self) -> Option<Nanos>;
+
+    /// Drain everything due at `now`: packets to send and events to log.
+    pub fn poll(&mut self, now: Nanos, out: &mut Outbox);
+
+    /// Apply one control-plane change, atomically, between packets.
+    pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError>;
+}
+```
+
+Rules for `badwire-core`:
+
+- No OS calls: no clocks, threads, sockets, files or global random source.
+- Time is a `u64` nanosecond count supplied by the caller. Production uses `QueryPerformanceCounter`; tests use a counter.
+- Randomness comes from per-rule, per-module ChaCha8 streams derived from the run seed. The same seed and packet order give the same decisions.
+- A control change takes effect between packets, never part-way through a module chain.
+- `Packet` owns its bytes in a pooled buffer; modules mutate in place and never allocate per packet on the hot path.
+
+### Threads in `badwired`
+
+| Thread | Work |
+| --- | --- |
+| Capture | `WinDivertRecvEx` batches; parses headers; pushes into a bounded single-producer ring |
+| Engine | Sole owner of `Engine`. Waits on the ring and a high-resolution timer set to `next_deadline()`; ingests, polls, sends |
+| Tracker | Reads SOCKET and FLOW layer events; feeds `notify()` through the same ring |
+| Control | Async runtime for the API, scenario runner and leases; sends `Command`s to the engine thread |
+| Tap writer | Writes pcapng and the event log from a lossy bounded queue, so disk stalls never delay packets |
+
+Statistics are published as immutable snapshots swapped atomically, so readers never lock the data path.
+
+## 3. WinDivert integration
+
+The service opens one WinDivert handle that diverts packets and two that only observe which process owns each connection. Facts in this section come from the [WinDivert 2.2 documentation](https://reqrypt.org/windivert-doc.html).
+
+### Handles
+
+| Handle | Layer | Flags | Filter | Purpose |
+| --- | --- | --- | --- | --- |
+| Data | `NETWORK` | none | Compiled from active rules | Capture and reinject packets to and from this machine |
+| Forward | `NETWORK_FORWARD` | none | Compiled from active rules | Gateway mode only: packets routed through this machine |
+| Socket | `SOCKET` | `SNIFF`, `RECV_ONLY` | `true` | Bind, connect, listen, accept and close events, each with a process ID |
+| Flow | `FLOW` | `SNIFF`, `RECV_ONLY` | `true` | Flow established and deleted events, each with a process ID |
+| Reflect | `REFLECT` | `SNIFF`, `RECV_ONLY` | `true` | Used by `badwire doctor` to list other WinDivert users |
+| Socket block | `SOCKET` | `RECV_ONLY` | Target process IDs | Only while a `socket_block` fault is active (section 4) |
+
+### Driver behaviour the design depends on
+
+- **Process IDs exist only at the FLOW, SOCKET and REFLECT layers.** The NETWORK layer has none, so per-application rules need the tracker described in section 5.
+- **Loopback packets are captured once, as outbound.** Inbound-only rules never see loopback traffic; section 5 defines direction for loopback.
+- **No reinjection loops.** An injected packet is offered only to lower-priority handles, and a packet is diverted once per priority level.
+- **Checksums may be unset.** With checksum offload, captured packets can carry arbitrary checksum values, flagged in the address. Injected packets must be correct or flagged.
+- **Inbound fragments arrive reassembled** unless the `FRAGMENTS` flag is set. The tool leaves it unset.
+- **The filter is not optimised by the driver.** Keep compiled filters short and selective.
+- **The driver installs itself on the first `WinDivertOpen` call**, which needs Administrator rights.
+
+### Binding
+
+`badwire-divert` declares its own FFI for the dozen functions it uses and loads `WinDivert.dll` at runtime. It does not depend on the published Rust crates.
+
+- Functions: `WinDivertOpen`, `RecvEx`, `SendEx`, `Shutdown`, `Close`, `SetParam`, `GetParam`, `HelperCalcChecksums`, `HelperCompileFilter`, `HelperEvalFilter`.
+- [windivert-sys](https://lib.rs/crates/windivert-sys) last shipped a beta (0.11.0-beta.0, December 2024), and the higher-level `windivert` wrapper describes itself as work in progress with breaking changes before 1.0.
+- All calls use overlapped I/O and batches of up to `WINDIVERT_BATCH_MAX` packets.
+- At open, set the queue length, queue time and queue size parameters to the maximums defined in `windivert.h`.
+
+### Driver filter compilation
+
+The Data handle's filter is the OR of every enabled rule's packet-level predicate, ANDed with the exemption list.
+
+- Packet-level predicates are protocol, addresses, ports, direction, interface and raw filter text. Process, hostname and schedule conditions are evaluated in user mode.
+- A rule with only process or hostname conditions contributes `true` for its protocols. Section 5 covers the cost.
+- Exemptions always exclude the control port and the protected ports (section 10).
+- When rules change, the service opens a new handle with the new filter, then shuts the old one down for receive, drains it and closes it. A handle is reopened only when the compiled filter text changes. Packets the engine still holds are sent through the new handle.
+- `badwire-core` has its own evaluator for the WinDivert filter language, so rules can be matched in tests with no driver. A VM test compares it with `WinDivertHelperEvalFilter` on random packets.
+
+### Capture and reinjection rules
+
+- The capture timestamp in `WINDIVERT_ADDRESS` is the packet's arrival time for the engine. Delay is measured from capture, not from when user mode ran.
+- The captured address is kept with the packet and reused on send. Direction, interface indexes and the loopback flag are never rebuilt.
+- Unmodified packets are sent as captured, with their checksum flags untouched.
+- Modified packets get checksums recomputed by `badwire-packet`, except in `corrupt` mode with `checksum: keep`.
+- Forged packets (RST, ICMP, DNS replies) copy interface indexes from the packet that triggered them.
+- On graceful stop, held packets are released at once in order. `--discard` drops them instead.
+
+### Large segments
+
+With large send offload or receive coalescing enabled, one captured packet can be far larger than the MTU. A single drop then removes tens of kilobytes.
+
+- Bandwidth accounting always uses real byte lengths.
+- `badwire doctor` reports offload state per adapter.
+- `engine.segment_large: true` splits oversized TCP segments to the flow's MSS before the module chain. Default off; milestone M8.
+- `badwire adapter offload disable <name>` turns offload off for a test adapter and restores it on stop. It is opt-in because it changes system settings.
+
+### Driver lifecycle and licensing
+
+- Ship the unmodified, signed `WinDivert.dll` and `WinDivert64.sys` next to `badwired.exe`. Pin their SHA-256 hashes and verify the Authenticode signature at start. An Administrator can turn the pin off in the service configuration to run their own WinDivert build.
+- `badwire service uninstall` removes the driver service only if the Reflect handle shows no other WinDivert user.
+- `badwire doctor` prints the loaded driver version from `WINDIVERT_PARAM_VERSION_MAJOR` and `MINOR`, and warns if another tool loaded a different one. On ARM64 Windows, where x64 kernel drivers cannot load, it and the installer stop with a clear message. It also reports the Windows Driver Policy mode and any Code Integrity event that names the WinDivert driver.
+- WinDivert is dual-licensed under LGPL v3 or GPL v2. The project uses it under the LGPL v3 option, ships its license text and loads it dynamically.
+
+The project's own code is dual-licensed `MIT OR Apache-2.0`. The repository carries `LICENSE-MIT` and `LICENSE-APACHE`, every source file has an SPDX header, and `cargo deny` rejects copyleft and unknown dependency licenses. WinDivert stays under its own license: the installer includes its license texts and a notice, and the matching WinDivert source is made available alongside each release.
+
+## 4. Impairment modules
+
+A rule applies an ordered chain of modules to every packet it claims. The catalog below covers every clumsy function (lag, drop, throttle, duplicate, out of order, tamper, TCP reset, bandwidth) and adds statistical models, connection-level faults, DNS, MTU and adapter control.
+
+### Behaviour common to all modules
+
+- **Order.** Modules run in the order written. CLI shorthand flags use a fixed order: `dns`, `loss`, `corrupt`, `duplicate`, `bandwidth`, `delay`, `reorder`, `reset`.
+- **Direction.** `direction: both | up | down`. `up` is outbound from this machine. `up:` and `down:` blocks give asymmetric parameters.
+- **Condition.** `when:` takes a filter expression evaluated per packet, for example `tcp.Syn and not tcp.Ack`.
+- **State scope.** `scope: rule | process | host | flow` decides whether state such as a token bucket or a loss-model state is shared or kept per process, remote host or flow.
+- **Randomness.** Every probability accepts `correlation`, with the meaning it has in Linux netem. Each module instance has its own PRNG stream.
+- **Units.** Durations `250us`, `150ms`, `1.5s`. Rates in decimal bits per second: `256kbit`, `5mbit`, `1gbit`. Sizes `1500b`, `64kB`, `1MiB`. Probabilities `2.5%` or `0.025`.
+- **Distributions.** Any duration can be `{dist, mean, stddev, min, max}`. `100ms±20ms` is shorthand for a mean with jitter in the module's distribution.
+- **Live change.** Every parameter can be changed while packets flow; scenarios can ramp numeric parameters over time.
+
+Parameter names and model definitions follow [tc-netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html) wherever netem has an equivalent, so existing netem settings carry over.
+
+### Timing
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `delay` | Holds each packet for a time drawn per packet | `time`, `jitter`, `distribution` (constant, uniform, normal, pareto, paretonormal, lognormal, or a table file; default normal), `correlation`, `keep_order` (default true: jitter never reorders a flow) |
+| `slot` | Releases held packets only at slot boundaries, like a bursty Wi-Fi, LTE or cable MAC | `min`, `max` or a distribution, `packets`, `bytes` per slot |
+| `stall` | Holds all packets for a period, then releases them in one burst | `every` or `probability`, `for`, `max_held`, `on_overflow: drop or release` |
+
+### Loss
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `loss` (random) | Drops each packet independently | `rate`, `correlation` |
+| `loss` (gilbert) | Gilbert-Elliott burst loss | `p`, `r`, `loss_bad`, `loss_good` |
+| `loss` (state) | Four-state Markov loss | `p13`, `p31`, `p32`, `p23`, `p14` |
+| `loss` (pattern) | Deterministic loss | `every: N`, `burst: M`, or an explicit bit string; `first: N` per flow |
+| `blackhole` | Drops everything silently, like a pulled cable. With `direction`, gives a half-open link | none |
+| `outage` | Repeating blackhole | `every`, `for`, `jitter` |
+
+### Rate and queueing
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `bandwidth` | Token bucket with a bounded queue | `rate`, `burst`, `queue` (packets, bytes or time), `aqm: tail, head, codel or red`, `ecn` (mark instead of drop), `overhead` bytes per packet |
+| `bandwidth` (trace) | Follows a recorded rate over time | `trace` (CSV of time and rate, or a packet-delivery trace), `loop` |
+| `pps` | Caps packets per second | `rate`, `burst`, `queue` |
+
+### Ordering and duplication
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `reorder` | Sends some packets ahead of earlier ones | `rate`, `correlation`, `gap`, or `swap_window: K` packets |
+| `duplicate` | Sends extra copies | `rate`, `count`, `correlation`, `spacing` between copies |
+
+### Corruption and rewriting
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `corrupt` | Flips bits | `rate`, `bits`, `region: payload, transport, ip or any`, `checksum: fix or keep`. `fix` delivers corrupt data to the application; `keep` makes the receiving stack discard the packet |
+| `truncate` | Cuts the payload and fixes length fields | `to` bytes, `rate` |
+| `rewrite` | Sets header fields | `ttl`, `dscp`, `ecn`, `df`, `tcp.window` (0 gives a zero-window stall), `tcp.mss` on SYN |
+| `payload` | Same-length find and replace in the payload | `find`, `replace` (hex or text), `rate` |
+
+### Connection faults
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `reset` | Forges a TCP RST | `to: local, remote or both`; trigger `rate`, `after_bytes`, `after`, or the scenario action `reset_now` |
+| `refuse` | Answers a SYN with RST, so connect fails at once | `rate` |
+| `connect_timeout` | Drops SYNs silently, so connect hangs until the stack gives up | `rate`, `first: N` |
+| `icmp` | Drops the packet and answers with a forged ICMP or ICMPv6 error | `type: host_unreachable, net_unreachable, port_unreachable, admin_prohibited or ttl_exceeded`, `rate` |
+| `idle_timeout` | Emulates NAT binding expiry: once a flow is idle for the period, its later packets are dropped | `after`, `action: drop or reset`, per-protocol overrides |
+| `lifetime` | Ends a flow by age or volume | `after`, `after_bytes`, `action: drop or reset` |
+| `socket_block` | Fails the target process's bind, connect, listen or accept calls before any packet exists. Needs a process match | `ops` |
+
+The error an application sees from `socket_block` is to be recorded in M5; the WinDivert documentation does not state it. Close events cannot be blocked, so the fault covers bind, connect, listen and accept only.
+
+### MTU
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `mtu` | Enforces a path MTU | `size`, `mode: drop` (silent, a PMTU blackhole), `icmp` (drop and send fragmentation-needed or packet-too-big) or `fragment` (IPv4 without DF) |
+
+### DNS
+
+| Module | Effect | Parameters |
+| --- | --- | --- |
+| `dns` | Acts on plaintext DNS over UDP and TCP port 53 | `names` (globs), `qtypes`, `action: drop, delay, nxdomain, servfail, refused, nodata, truncate` (sets TC to force TCP retry) or `answer` (given addresses), `ttl` |
+
+Encrypted DNS (DoH, DoT, DoQ) cannot be parsed. Block it with a host or port rule to force fallback.
+
+### Adapter control
+
+`adapter` is a scenario action, not a per-packet module. `adapter: {name, state: disabled | enabled}` and `wifi: disconnect` cause a real media disconnect, so Windows raises network-change notifications that a blackhole does not. It acts outside WinDivert and needs `--allow-adapter-control`.
+
+### Scripted
+
+`lua` runs a per-packet hook that can pass, drop, hold, duplicate or modify the packet. Section 6 defines the API.
+
+### Presets
+
+A preset is a named module chain in `presets/*.yaml`, applied with `badwire preset apply <name>`. Every shipped preset copies published values and cites them; none are invented.
+
+- **Sources, in order of preference:** throttling profiles in browser developer tools, WebPageTest connection profiles, Apple's Network Link Conditioner, then standards bodies and measurement reports from reputable publishers.
+- **Citation in the file:** each preset records its source, URL and retrieval date. `badwire preset show <name>` prints the values with the citation.
+- **Naming:** `<source>-<profile>`, so results are comparable with the tool the profile came from. Generic aliases such as `3g` and `lte` each point to one named preset.
+- **No source, no preset.** A profile with no citable source is not shipped. Tunnel and elevator outages ship as example scenarios instead.
+- **User presets** live in `%ProgramData%\badwire\presets` and may use any values.
+- **Timing:** the preset list and values are fixed in M6, when each source is opened and checked.
+
+### Definition of done for a module
+
+- [ ] Deterministic unit tests with the virtual clock
+- [ ] A statistical property test over at least 100,000 packets with a fixed seed
+- [ ] A golden-trace test (pcap in, pcap out)
+- [ ] A VM test with `badwire-probe` (section 12)
+- [ ] Schema, CLI flag, Lua binding and a reference page
+
+## 5. Targeting and rules
+
+A rule pairs a target with a module chain. A target can be the whole device, one adapter, one application, one remote host or one flow, and every targeting feature is scriptable from scenarios, the CLI, the API and Lua.
+
+### Target scopes
+
+| Scope | Selects | Selector keys |
+| --- | --- | --- |
+| Device | All IP traffic of this machine | `all: true`; needs `--all-traffic` |
+| Adapter | Traffic on one interface | `interface: {name, index, type: wifi, ethernet, vpn or loopback}` |
+| Application | Traffic owned by matching processes | `process: {...}` (below) |
+| Remote | Traffic to or from addresses, ports or hostnames | `remote: {addrs, cidrs, ports, hosts}`, `protocol` |
+| Flow | One connection | `flow: {protocol, local, remote}` |
+| Gateway | Traffic routed through this machine | `forwarded: {clients}` |
+
+Keys of different kinds combine with AND. Lists inside one key combine with OR. `not:` negates any block. `filter:` accepts raw WinDivert filter text as an escape hatch.
+
+### Rule model
+
+```yaml
+groups:
+  victims:
+    process:
+      any:
+        - path: 'C:\Program Files\Acme\updater.exe'
+        - name: acme-helper.exe
+      include_children: true
+
+rules:
+  - name: slow-updater
+    priority: 100
+    target:
+      group: victims
+      remote: {hosts: ['*.acme.example'], ports: [443]}
+      protocol: [tcp, udp]
+    chain:
+      - delay: {time: 200ms, jitter: 40ms}
+      - loss: {rate: 2%}
+    ttl: 10m
+```
+
+- Rules are checked in descending `priority`. The first match claims the packet.
+- `continue: true` lets lower rules also apply; their chains run in priority order.
+- A packet no rule claims is reinjected at once, unmodified.
+- Each rule has `enabled`, `ttl`, `tags` and its own `seed` offset.
+
+### Application targeting
+
+Faults can apply to one application while every other process on the device keeps a clean network.
+
+| Selector | Matches | Notes |
+| --- | --- | --- |
+| `pid` | One process instance | Paired with the process creation time, so a reused PID never matches |
+| `path` | Full image path; case-insensitive; globs and environment variables allowed | Also matches processes started later |
+| `name` | Image file name |  |
+| `cmdline` | Regular expression on the command line | Separates several `java.exe`, `python.exe` or `node.exe` instances |
+| `service` | Windows service name | Resolves to the hosting process; a shared `svchost.exe` matches every service in it |
+| `package` | MSIX or UWP package family name |  |
+| `user`, `session` | Account name or SID; session ID |  |
+| `window_title` | Regular expression on a top-level window title | Resolved to a PID when the rule loads; the GUI has a pick-window tool |
+| `include_children` | Descendants of any matched process, including ones started later |  |
+| `job` | Every process launched by `badwire exec` | Exact tree tracking through a Job object |
+| `exclude` | Any selector above, subtracted |  |
+| `side` | For loopback flows: `source`, `destination` or `either` (default) | Both ends are local processes |
+
+#### How ownership is resolved
+
+1. The tracker reads SOCKET and FLOW events. Each carries a process ID, protocol, local and remote address and port, and a timestamp.
+2. It maintains an endpoint table from protocol, local address and local port (and the remote pair once known) to the owning process. Bind and listen events register a local port before the first packet exists.
+3. When the first process rule is enabled, the table is seeded from the system's owner-PID tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) for IPv4 and IPv6, because the FLOW layer does not report flows older than its handle.
+4. A process ID is resolved once to an identity: image path, command line, parent, user, session, package and services. The identity is cached under PID plus creation time, and a process handle is held to detect exit.
+5. Each new flow is classified once against all process selectors. The verdict is cached in the flow record, so the per-packet cost is one hash lookup.
+6. If a packet arrives for a flow with no known owner while a process rule is enabled, the engine holds it for up to `classify_grace` (default 5 ms) and orders it against tracker events by capture timestamp. On timeout it queries the owner-PID table directly. If the owner is still unknown, the packet matches no process selector and passes; `unclassified_passed` counts these.
+
+#### Guarantees
+
+- Packets of non-matching processes are never dropped, modified or reordered. Their only cost is one user-mode round trip.
+- A process selector that matches nothing is not an error; the rule waits for a matching process.
+- When a matched process exits, its flows and state are released and a `process_exit` event is emitted.
+
+#### Capture cost
+
+The NETWORK layer cannot filter by process, so an application-only rule diverts all traffic of its protocols and passes non-target packets straight back. Adding `remote` ports or hosts narrows the driver filter. `capture: narrow` restricts the driver filter to the target's current local ports and reopens the handle as they change; it has lower overhead but can miss the first packets of a new flow. It is experimental and lands in M8.
+
+#### Limits to document for users
+
+- **DNS.** Lookups are usually sent by the DNS Client service, not by the application, so a per-application rule does not see them. Use the `dns` module with `names`. Attribution through the DNS Client ETW provider is planned for M8.
+- **Kernel traffic.** SMB and HTTP.sys listeners (IIS) are owned by the System process, PID 4.
+- **WSL2, Hyper-V guests and containers.** Their packets are forwarded traffic with no Windows process. Target them by address in gateway mode.
+- **VPN clients.** On the tunnel adapter, packets belong to the application. The encapsulated packets belong to the VPN process.
+- **Handed-over sockets.** WinDivert reports the process that executed each socket operation, so a connection opened by one process and then passed to another stays attributed to the opener. A test in M5 confirms this.
+
+#### Launching an application under the tool
+
+`badwire exec --scenario flaky.yaml -- myapp.exe --flag` creates the process suspended inside a Job object, registers the job as a temporary target group, resumes it, runs the scenario, removes the rules when the job ends and returns the child's exit code. The group exists before the application's first socket call, so no packet escapes.
+
+### Scriptable targeting
+
+Targets are data that scripts can change while rules stay in place.
+
+- **Target groups.** A group is a named, live set of selectors. Rules reference it with `target: {group: <name>}`.
+- **Live edits from every surface.** `badwire target add|rm|set|list|show`, the API methods `target.add`, `target.remove`, `target.set`, `target.list`, and `badwire.target(name)` in Lua.
+- **Member lifetime.** Each member can carry a `ttl`; expired members drop out without touching the rule.
+- **Immediate effect.** A membership change bumps a generation counter. Existing flows are re-classified on their next packet.
+- **Lua classifiers.** `badwire.classify(group, fn)` registers a function called once per new flow, and again when the group changes. It receives the flow and the owning process and returns true or false. The result is cached; it never runs per packet.
+- **Event hooks.** `process_start`, `process_exit`, `flow_open`, `flow_close` and `dns_answer` events are available to Lua and as scenario triggers, so a script can retarget as the system changes.
+- **Introspection.** `badwire ps` lists processes with live flows; `badwire flows --json` lists flows with owner, matched rule and group.
+
+```
+badwire apply --pid 4312 --loss 5%
+badwire apply --process "C:\Games\game.exe" --tree --delay 120ms+-30ms --for 5m
+badwire apply --service Spooler --blackhole
+badwire target add victims --name chrome.exe --cmdline "--type=utility" --ttl 10m
+badwire target rm victims --pid 4312
+badwire exec --scenario flaky.yaml -- myapp.exe --flag
+```
+
+```lua
+-- Impair only the renderer processes of one application, and only on port 443.
+badwire.classify("victims", function(flow, proc)
+  return proc.name == "acme.exe"
+     and proc.cmdline:find("--type=renderer", 1, true) ~= nil
+     and flow.remote_port == 443
+end)
+
+-- Add anything the launcher starts, for ten minutes.
+badwire.on("process_start", function(proc)
+  if proc.parent and proc.parent.name == "launcher.exe" then
+    badwire.target("victims"):add{ pid = proc.pid, ttl = "10m" }
+  end
+end)
+```
+
+Fields available to classifiers and hooks:
+
+| Object | Fields |
+| --- | --- |
+| `proc` | `pid`, `path`, `name`, `cmdline`, `parent`, `user`, `session`, `package`, `services`, `start_time` |
+| `flow` | `protocol`, `local_addr`, `local_port`, `remote_addr`, `remote_port`, `direction`, `host`, `interface`, `loopback`, `opened_at` |
+
+### Remote hosts by name
+
+`remote.hosts` takes hostname globs. Names map to addresses in three ways, in this order:
+
+1. DNS answers seen on the wire fill a name-to-address set that honours TTL.
+2. The server name in a TLS ClientHello tags the flow directly.
+3. `resolve: active` resolves the name when the rule loads and at each TTL expiry.
+
+Encrypted Client Hello hides the server name and encrypted DNS hides answers; active resolution covers both. Server names in QUIC Initial packets are planned for M8.
+
+### Direction and loopback
+
+`up` is outbound from this machine and `down` is inbound. A loopback packet is captured once, so for loopback flows `up` means from the connection's initiator to its listener.
+
+### Gateway mode
+
+With `gateway: true` the service opens the Forward handle. It then impairs traffic that Windows routes for other devices, for example phones on the Windows mobile hotspot or guests behind Internet Connection Sharing. Targets are client addresses; no process information exists for forwarded packets.
+
+## 6. Scenarios and scripting
+
+Scripting has three layers on one engine: declarative scenario files for timelines, Lua for logic that depends on what happens at run time, and the CLI and API (section 7) for driving both from outside.
+
+### Scenario files
+
+A scenario is a YAML 1.2 file (JSON is accepted) holding variables, target groups, rules, a timeline and expectations. Its JSON Schema is generated from the Rust types and published as `schema/scenario.schema.json` for editor completion.
+
+```yaml
+version: 1
+name: checkout-under-flaky-mobile
+seed: 42
+vars:
+  app: 'C:\Program Files\Shop\shop.exe'
+  loss: 3%
+scripts: [lua/logic.lua]
+
+groups:
+  shop:
+    process: {path: '${app}', include_children: true}
+
+rules:
+  - name: mobile
+    enabled: false
+    target: {group: shop}
+    chain:
+      - bandwidth: {up: {rate: 1mbit}, down: {rate: 8mbit}, queue: 100ms}
+      - delay: {time: 60ms, jitter: 15ms}
+      - loss: {rate: '${loss}'}
+
+timeline:
+  - at: 0s
+    do: [{enable: mobile}]
+  - at: 30s
+    name: degrade
+    ramp: {rule: mobile, set: chain.delay.time, to: 400ms, over: 20s}
+  - at: 60s
+    name: outage
+    for: 8s
+    do: [{add: {name: cut, target: {group: shop}, chain: [{blackhole: {}}]}}]
+  - after: outage
+    name: reconnect
+    wait: {event: flow_open, group: shop, timeout: 15s}
+    on_timeout: fail
+  - at: +10s
+    do: [{reset_now: {group: shop}}, {mark: forced reset}]
+  - at: +20s
+    do: [{stop: all}]
+
+expect:
+  - name: app survives
+    process_alive: {group: shop}
+  - name: reconnects within 15 s
+    step_completed: reconnect
+```
+
+#### Timeline steps
+
+| Field | Meaning |
+| --- | --- |
+| `at` | Start time from scenario start, or `+duration` after the previous step |
+| `after` | Start when the named step ends |
+| `wait` | Block until a trigger fires or `timeout` passes |
+| `do` | Actions applied atomically |
+| `for` | Undo this step's `add` and `enable` actions after the duration |
+| `ramp` | Interpolate one numeric parameter; `curve: linear, ease or step` |
+| `repeat` | `{times: N}` or `{until: duration}` around nested `steps` |
+| `parallel` | Nested tracks that run concurrently |
+| `choose` | Weighted random choice between branches, drawn from the scenario seed |
+| `on_timeout` | `fail` or `continue` |
+
+#### Actions
+
+`enable`, `disable`, `add`, `remove`, `set` (rule, parameter path, value), `preset`, `target_add`, `target_remove`, `reset_now`, `adapter`, `capture` (start or stop a pcapng), `mark` (a named marker in the event log and capture), `lua` (call a function), `emit` (custom event to API subscribers), `pause`, `stop`, and `exec`.
+
+`exec` runs a command on the client side, as the user who ran `badwire run`. The service never starts processes.
+
+#### Triggers
+
+`flow_open`, `flow_close`, `process_start`, `process_exit`, `dns_query`, `dns_answer`, `bytes` and `packets` (volume on a target), `idle` (no packets for a period), `stat` (a counter crossing a threshold), `signal` (raised by `badwire signal <name>` or the API, to synchronise with an external test harness) and `lua` (a predicate function).
+
+#### Expectations
+
+Expectations turn a scenario into a test. Each yields pass or fail in the report.
+
+- `process_alive`, `process_exit_code`
+- `step_completed`, `step_duration: {step, under}`
+- `flow_reopened: {group, within}`, `no_flow_to: {hosts}`
+- `stat: {rule, metric, above or below}`
+- `lua: <function>`
+
+`badwire run` writes a JSON report and, with `--junit`, a JUnit XML file. Exit codes are in section 7.
+
+#### Variables, matrices and includes
+
+- `vars` are overridden with `--set name=value`; `${env:NAME}` reads the client's environment.
+- `matrix: {loss: [0%, 1%, 5%], rtt: [20ms, 200ms]}` with `badwire run --matrix` runs every combination in turn and reports each cell.
+- `include: [presets/lte.yaml]` merges groups and rules from other files.
+- `badwire validate` checks a file against the schema and semantic rules. `badwire explain` prints the resolved timeline, groups and compiled driver filter without touching the network.
+
+#### Reproducibility
+
+The scenario seed feeds every random draw: module streams, `choose` and Lua's `badwire.random()`. Two runs with the same seed make the same decision for the nth packet of each rule. Packet arrival times still vary between runs, so wall-clock traces are similar, not identical.
+
+### Lua
+
+Lua 5.4 is embedded through [mlua](https://docs.rs/crate/mlua/latest) with its vendored build, so no Lua installation is needed.
+
+#### Sandbox
+
+- Loaded libraries: base, `string`, `table`, `math`, `utf8`. `io`, `os`, `debug` and `package` are absent, as are `dofile` and `loadfile`.
+- `require` resolves only pure-Lua files under the scenario's `lua/` directory.
+- Each callback has an instruction budget and the state has a memory limit. Exceeding either aborts the callback and emits a `script_error` event.
+- `on_script_error: pass | drop | stop` per rule decides what happens to the packet; the default is `pass`.
+- `math.random` is replaced by the engine's seeded stream. Time comes from `badwire.now()`.
+
+mlua's documentation says it does not provide absolute safety. Loading Lua into the service is therefore limited to Administrators by default; `lua.allow_users: true` in the service configuration extends it to `badwire-users`.
+
+#### Two Lua states
+
+| State | Runs on | Hosts |
+| --- | --- | --- |
+| Control | Control thread | Event hooks, timers, classifiers, timeline `lua` actions, expectations |
+| Packet | Engine thread | Per-packet `lua` modules only |
+
+The states share data through `badwire.shared`, a key-value store copied atomically between them. Control-state code can never stall the packet path.
+
+#### API
+
+| Call | Purpose |
+| --- | --- |
+| `badwire.rule(name)` | Handle with `:enable()`, `:disable()`, `:set(path, value)`, `:get(path)`, `:stats()`, `:remove()` |
+| `badwire.add_rule(tbl)` | Create a rule from a table with the scenario's rule shape |
+| `badwire.target(group)` | Handle with `:add{}`, `:remove{}`, `:set{}`, `:members()` |
+| `badwire.classify(group, fn)` | Per-flow classifier (section 5) |
+| `badwire.on(event, fn)` | Subscribe to any trigger event, plus `step` and `signal` |
+| `badwire.after(dur, fn)`, `badwire.every(dur, fn)` | Timers on the engine clock |
+| `badwire.flows{...}`, `badwire.procs{...}` | Query live flows and processes |
+| `badwire.stats{...}` | Counter and rate snapshot for a rule, group or flow |
+| `badwire.reset(selector)` | Forge a TCP reset now |
+| `badwire.signal.raise(name)`, `badwire.signal.wait(name, timeout)` | Synchronise with other scripts or an external harness |
+| `badwire.mark(text)`, `badwire.log(level, text)`, `badwire.emit(name, data)` | Markers, logs, custom events |
+| `badwire.expect(cond, name)`, `badwire.fail(reason)` | Test verdicts |
+| `badwire.shared` | Store shared between the two states |
+| `badwire.now()`, `badwire.random()` | Engine time and seeded randomness |
+
+#### Per-packet hook
+
+```lua
+-- scenario: chain: [{lua: {fn: shape}}]
+function shape(pkt, flow)
+  if pkt.tcp and pkt.tcp.payload_len > 1200 and badwire.random() < 0.3 then
+    return badwire.hold("80ms")
+  end
+  if pkt.udp and pkt.payload:byte(1) == 0x17 then
+    return badwire.drop()
+  end
+  return badwire.pass()
+end
+```
+
+Verdicts are `badwire.pass()`, `badwire.drop()`, `badwire.hold(duration)`, `badwire.dup(n)`, `badwire.modify{...}` and `badwire.reset()`. `pkt` exposes `len`, `dir`, `ip`, `tcp`, `udp`, `icmp` header fields and a lazily copied `payload` string.
+
+#### Closed-loop example
+
+```lua
+-- Raise loss by one point a second while the app still downloads above 500 kB/s.
+badwire.every("1s", function()
+  local s = badwire.stats{ group = "shop" }
+  if s.down.bytes_per_s > 500e3 then
+    local r = badwire.rule("mobile")
+    r:set("chain.loss.rate", math.min(r:get("chain.loss.rate") + 0.01, 0.5))
+  end
+end)
+```
+
+## 7. Control interfaces
+
+The CLI, the GUI and the client libraries all speak one JSON-RPC 2.0 protocol to the service. The CLI is the reference client, and every command has machine-readable output.
+
+### CLI
+
+| Command | Purpose |
+| --- | --- |
+| `apply [flags]` | Create an ad-hoc rule from flags. It lasts until `--for` expires, Ctrl+C, or `stop` |
+| `run <file>` | Run a scenario. `--set`, `--seed`, `--matrix`, `--report`, `--junit`, `--detach`, `--start-on signal` |
+| `exec --scenario <file> -- <cmd>` | Launch an application under a scenario (section 5) |
+| `rule add, list, show, set, enable, disable, rm` | Manage rules |
+| `target add, rm, set, list, show` | Manage target groups |
+| `preset list, show, apply` | Presets |
+| `signal <name>` | Raise a scenario signal |
+| `reset <selector>` | Forge a TCP reset now |
+| `status` | Service, driver, active rules, leases |
+| `stats [--watch]` | Counters and rates by rule, group or flow |
+| `flows`, `ps` | Live flows; processes with live flows |
+| `events [--follow]` | Event stream as NDJSON |
+| `capture start, stop, status` | pcapng capture |
+| `pause`, `resume`, `stop` | `stop` removes all rules and releases held packets |
+| `validate <file>`, `explain <file>` | Check and dry-run a scenario |
+| `doctor` | Environment checks: elevation, driver version and signature, Windows Driver Policy mode, other WinDivert users, timer resolution, adapter offload, security products |
+| `adapter list, offload` | Adapters and their offload settings |
+| `service install, uninstall, start, stop, status` | Service lifecycle |
+| `completions <shell>`, `version` | Shell completion; versions of CLI, service, API and driver |
+
+Global flags: `--json`, `--connect <pipe or tcp://host:port>`, `--token-file`, `--standalone`, `--quiet`.
+
+`apply` flags:
+
+- **Target:** `--pid`, `--process` (name or path), `--tree`, `--service`, `--group`, `--host`, `--remote`, `--port`, `--proto`, `--iface`, `--dir`, `--filter`, `--all-traffic`
+- **Faults:** `--delay`, `--jitter`, `--loss`, `--loss-model`, `--bw`, `--bw-up`, `--bw-down`, `--dup`, `--reorder`, `--corrupt`, `--stall`, `--reset`, `--blackhole`, `--mtu`, `--dns`, `--preset`
+- **Lifetime:** `--for`, `--detach`, `--seed`, `--name`
+
+`+-` is accepted wherever `±` is.
+
+#### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success; all expectations passed |
+| 1 | At least one expectation failed |
+| 2 | Invalid scenario, rule or arguments |
+| 3 | Environment error: service unreachable, driver missing, not elevated |
+| 4 | Aborted: stopped by another client, lease lost, or dead-man timer fired |
+
+`exec` returns the child's exit code when expectations pass. The JSON report always holds both the child's code and the verdict.
+
+### Control API
+
+- **Protocol.** JSON-RPC 2.0, one UTF-8 JSON object per line.
+- **Default transport.** Named pipe `\\.\pipe\badwire`. Its ACL admits Administrators and members of the local group `badwire-users`.
+- **Remote transport.** TCP, off by default, for driving a VM or lab machine from another host. It requires a bearer token from `%ProgramData%\badwire\token` and supports TLS.
+- **Handshake.** `hello` carries client name, API version and token; the reply carries server version, capabilities and a lease ID.
+- **Leases.** Rules belong to the connection that made them and are removed when it ends, unless created with `detach: true`.
+- **Transactions.** `rule.transaction` applies several changes between two packets.
+- **Errors.** JSON-RPC errors carry `code`, `message` and `data.path`, the path of the offending field.
+- **Schema.** `badwire-proto` generates JSON Schema for every method. Reference documentation and the client libraries are generated from it.
+
+| Namespace | Methods |
+| --- | --- |
+| `rule` | `add`, `update`, `remove`, `list`, `get`, `enable`, `disable`, `set_param`, `transaction` |
+| `target` | `add`, `remove`, `set`, `list`, `get` |
+| `scenario` | `load`, `start`, `pause`, `resume`, `stop`, `status`, `signal` |
+| `engine` | `status`, `pause`, `resume`, `stop_all` |
+| `stats` | `snapshot`, `subscribe` |
+| `flows`, `procs` | `list`; `flows.reset` |
+| `events` | `subscribe`, `unsubscribe` |
+| `capture` | `start`, `stop`, `status` |
+| `lua` | `load`, `eval` (control state only) |
+| `preset`, `adapter`, `doctor` | `list`, `apply`; `list`, `set_offload`; `run` |
+
+Server notifications: `event`, `stats`, `step`, `lease_expiring`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":"pytest","api":1}}
+{"jsonrpc":"2.0","id":1,"result":{"api":1,"server":"0.1.0","lease":"L-7f3a"}}
+{"jsonrpc":"2.0","id":2,"method":"rule.add","params":{"name":"lossy","target":{"process":{"pid":4312}},"chain":[{"loss":{"rate":0.05}}],"ttl":"60s"}}
+{"jsonrpc":"2.0","id":2,"result":{"rule":"lossy","generation":12}}
+{"jsonrpc":"2.0","method":"event","params":{"t":1834.120331,"type":"flow_open","rule":"lossy","pid":4312,"remote":"203.0.113.7:443"}}
+```
+
+### Client libraries
+
+| Library | Contents |
+| --- | --- |
+| Rust `badwire-client` | Typed client used by the CLI and GUI |
+| Python `badwire` | Sync and asyncio clients, context managers, a pytest plugin with a `badwire` fixture |
+| PowerShell `BadWire` | Cmdlets such as `Add-BadWireRule`, `Start-BadWireScenario`, `Stop-BadWire`; Pester helpers |
+| .NET `BadWire.Client` | Typed client for xUnit and NUnit tests; milestone M8 |
+
+```python
+from badwire import BadWire
+
+with BadWire() as wire:
+    with wire.rule(target={"process": {"name": "shop.exe"}},
+                 chain=[{"delay": {"time": "200ms"}}, {"loss": {"rate": "2%"}}]) as rule:
+        run_checkout_test()
+        assert rule.stats().dropped > 0
+```
+
+### Service configuration
+
+`%ProgramData%\badwire\config.yaml` holds the pipe ACL group, the TCP listener, protected ports, default and maximum rule lifetimes, memory limits and log locations. `badwire service install` writes defaults; the service reloads the file on change.
+
+## 8. Observability
+
+Every engine decision is counted and can be logged and captured, and the tool measures its own timing error so results can be trusted.
+
+### Metrics
+
+Metrics exist per rule, per module and per direction, with roll-ups per group, process and flow.
+
+| Metric | Kind | Meaning |
+| --- | --- | --- |
+| `matched`, `passed`, `dropped`, `held`, `duplicated`, `reordered`, `corrupted`, `forged`, `resets_sent` | Counters, in packets and bytes | What the chain did |
+| `packets_per_s`, `bytes_per_s` | Rates over 1 s and 10 s | Throughput before and after the chain |
+| `queue_depth`, `queue_bytes`, `held_packets` | Gauges | Current backlog |
+| `applied_delay` | Histogram | Delay the engine intended per packet |
+| `release_lateness` | Histogram | Actual release time minus scheduled time: the tool's own timing error |
+| `user_mode_latency` | Histogram | Capture to reinjection for packets that passed untouched |
+| `overload_bypass`, `unclassified_passed`, `script_errors`, `tap_dropped` | Counters | Health; any non-zero value is flagged in reports |
+
+Histograms use log-linear buckets from 1 microsecond to 60 seconds.
+
+### Flow table
+
+Each flow records protocol, addresses and ports, owning process, hostname, interface, TCP state, packets and bytes each way, open and last-seen times, the rule and group that matched, and per-fault counts.
+
+### Event log
+
+- NDJSON, one event per line, written to `%ProgramData%\badwire\logs\events-<run>.ndjson` and streamed to API subscribers.
+- Every event has `t` (seconds on the engine clock), `wall` (UTC), `type` and `run`.
+- Types: `rule_added`, `rule_changed`, `rule_removed`, `target_changed`, `step_started`, `step_ended`, `trigger_fired`, `flow_open`, `flow_close`, `process_start`, `process_exit`, `reset_sent`, `dns_action`, `mark`, `expectation`, `script_error`, `overload`, `lease_expired`, `panic_stop`.
+- `trace: {rule, sample: 1%}` adds per-packet verdicts (rule, module, verdict, delay) for a sampled share of packets.
+
+### Packet capture
+
+- Captures are pcapng files with two interfaces: `pre` holds packets as captured and `post` holds them as reinjected. Wireshark then shows both sides of every fault.
+- Each packet carries a comment with the rule, the verdict and the owning process.
+- A dropped packet appears on `pre` only, commented `dropped by <rule>/<module>`.
+- `mark` actions are written as a comment on the next packet and as an event.
+- Options: `--rule`, `--group`, `--snaplen`, `--max-size`, `--ring <files>`.
+
+### Run report
+
+`badwire run --report out.json` records the scenario and seed, versions of the tool, driver and Windows build, the timeline with actual step times, expectation results, per-rule totals, a timing-accuracy summary (`release_lateness` at p50, p99 and max) and any health warnings. `--junit` maps each expectation to a test case.
+
+### Other outputs
+
+- `badwire stats --watch` shows a live table in the terminal.
+- Service lifecycle and safety events (panic stop, dead-man timer, driver errors) go to the Windows Event Log.
+- A Prometheus text endpoint on loopback is opt-in and lands in M8.
+
+## 9. GUI
+
+The GUI is an unprivileged client of the control API, built in Rust with egui. It offers nothing the CLI cannot do.
+
+| Screen | Shows | Actions |
+| --- | --- | --- |
+| Dashboard | Master switch, active rules, live charts of throughput, applied delay and loss, health warnings | Panic stop, pause, one-click presets |
+| Applications | Processes with live flows: icon, name, path, PID, rates | Impair this application, pick a window with a crosshair, add to a group |
+| Rules | Rule list and editor: target builder, module chain with drag to reorder, live sliders | Enable, disable, duplicate, export |
+| Scenario | Timeline with tracks, playhead, step states and expectations | Load, start, pause, skip a step, raise a signal |
+| Flows | Filterable flow table with owner and matched rule | Reset a flow, impair a flow, copy as target |
+| Events and capture | Live event stream; capture controls | Start and stop capture, open the file in Wireshark |
+| Presets | Preset cards with their module chains | Apply to a target |
+| Settings | Local or remote service, protected ports, hotkey, theme |  |
+
+Required behaviour:
+
+- **Copy as CLI and Copy as YAML** on every rule and target form. This teaches scripting and proves parity.
+- **Tray icon** showing idle, active or paused, with panic stop. A configurable global hotkey triggers panic stop from any application.
+- **No private state.** The GUI stores window layout only. Rules and groups are saved as scenario files.
+- **Remote use.** The GUI can connect to a service in a VM over TCP.
+- **No service installed.** The GUI offers to install it, or starts `badwire --standalone` elevated and connects to its pipe.
+- **Live edits** are sent as `rule.set_param`, debounced to one call per 50 ms.
+- **Accessibility.** Full keyboard navigation and per-monitor DPI scaling are required. Screen-reader and high-contrast support are whatever egui provides and are not release requirements; the CLI covers every function.
+
+`badwire-gui` may depend on `badwire-client` and `badwire-proto` only. CI fails if it links `badwire-core` or `badwire-divert`.
+
+## 10. Safety and security
+
+The tool can cut a machine off its network, so it fails open, limits its own blast radius and treats its control surface as a privilege boundary.
+
+### Fail-open behaviour
+
+| Failure | Required behaviour |
+| --- | --- |
+| Service crashes or is killed | Its WinDivert handles close with the process and diversion stops. Packets held in user mode are lost, which the network sees as one short loss burst |
+| Client disconnects | Its lease ends, its non-detached rules are removed and their held packets are released |
+| Rule outlives its `ttl` | The rule is removed. Default `ttl` is 30 minutes; `--no-ttl` must be given explicitly |
+| Remote controller goes silent | TCP leases need a heartbeat every 2 s and expire after 10 s, because a blackholed controller cannot send `stop` |
+| Engine falls behind | Packets bypass the chain unmodified and `overload_bypass` counts them. `overload: drop` is the alternative |
+| Held-packet memory cap reached | New packets for the full queue are tail-dropped and counted |
+| Engine thread unresponsive for 2 s | A watchdog closes the Data handle and logs `panic_stop` |
+| System suspends | Held packets are released before sleep; rules resume on wake |
+| Reboot | No rule survives a restart of the service, by design. For a permanently impaired lab machine or gateway, the documentation gives a startup-task recipe that runs a detached scenario at boot |
+
+### Blast-radius limits
+
+- **Protected ports.** RDP (3389), SSH (22), WinRM (5985, 5986) and the tool's own control port are excluded in the driver filter itself. `--allow-protected` overrides this per rule.
+- **Device-wide rules** need `--all-traffic`.
+- **Disconnect-class faults** (`blackhole`, `outage`, adapter actions) on non-loopback traffic ask for confirmation in an interactive terminal unless `--yes` is given.
+- **Panic stop** is available as `badwire stop`, the tray icon, the global hotkey, `engine.stop_all`, and stopping the Windows service.
+
+### Privilege boundary
+
+`badwired` runs as LocalSystem and parses scenario files, API messages and Lua. All three are attack surface.
+
+- **Pipe access.** Administrators and members of `badwire-users` may connect. The group is empty after install. Membership lets a user disrupt, and see metadata of, all traffic on the machine; the documentation says so plainly.
+- **Administrator-only operations.** Payload capture, adapter control, gateway mode, the TCP listener, `lua.eval`, loading Lua scripts and editing service configuration.
+- **No process creation.** The service never starts programs and never loads native Lua modules. `exec` actions run in the client.
+- **File writes** stay inside `%ProgramData%\badwire`. Capture files are ACL'd to the requesting user.
+- **Install directory.** `%ProgramFiles%\badwire` is writable by Administrators only. `WinDivert.dll` is loaded by absolute path after hash and signature checks.
+- **TCP listener.** Off by default, bound to an explicit address, 256-bit random token compared in constant time, failed attempts rate-limited, TLS available.
+- **Input limits.** Maximum message size, scenario size, rule count, group members and Lua memory are all bounded and configurable.
+- **Parsers.** `badwire-packet`, `badwire-scenario` and `badwire-proto` contain no `unsafe` code and are fuzzed (section 12).
+- **Audit.** Every control change is logged with the client's identity: the user SID for pipe clients, the token ID and remote address for TCP clients.
+
+### Privacy
+
+- Captures hold headers only by default; `--payload` (Administrators) includes payload bytes.
+- Event logs contain hostnames and process paths. Default retention is 7 days.
+- The tool sends no telemetry and opens no outbound connections of its own.
+
+### Coexistence
+
+- Antivirus, EDR and anti-cheat products may flag WinDivert. `badwire doctor` lists installed security products and the documentation explains the warning. The tool never tries to evade detection.
+- Other WinDivert tools are listed through the Reflect handle. The Data handle's priority is configurable so the order relative to them is explicit.
+- VPN clients and third-party firewalls are part of the VM test matrix.
+
+### Authorised use
+
+The documentation states that the tool is for machines and networks the user is authorised to test, and that gateway mode affects other people's devices.
+
+## 11. Performance and timing
+
+The numbers below are design targets for the reference VM in section 12, not measurements. M1 records a baseline, and the table is revised once at the end of M2.
+
+### Targets
+
+| Property | Target | Measured by |
+| --- | --- | --- |
+| Traffic no rule can match | Never diverted; throughput within 2% of a run without the tool | iperf3 with a rule on another port |
+| Latency added to diverted but unimpaired packets | p50 at most 100 µs, p99 at most 1 ms | `user_mode_latency` |
+| Delay accuracy for delays of 5 ms or more | Mean error at most 0.5 ms; p99 `release_lateness` at most 2 ms | `badwire-probe` over loopback |
+| Loss accuracy, random model | Observed rate within 4 standard errors of the configured rate over 100,000 packets | `badwire-probe` |
+| Bandwidth accuracy | Within 3% of the configured rate over any 10 s window after the first second | `badwire-probe`, iperf3 |
+| Throughput through an impairing chain | At least 500 Mbit/s TCP and 100,000 packets/s UDP | iperf3, `badwire-probe` |
+| Per-packet Lua hook | At least 50,000 packets/s with a trivial hook | `badwire-probe` |
+| Concurrent flows | 100,000 | Synthetic flow generator |
+| Rules | 1,000, with one hash lookup per packet after a flow's first packet | Criterion benchmark |
+| Rule change | In effect when the API call returns | VM test |
+| Panic stop | Traffic normal within 100 ms | VM test |
+| Memory | Held packets capped at 256 MiB by default; idle service under 50 MiB | Soak test |
+
+### Timer
+
+- The engine thread waits on a waitable timer created with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, which [Microsoft documents](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) as supported from Windows 10 version 1803.
+- On older builds it falls back to `timeBeginPeriod(1)`.
+- `engine.spin: 200us` busy-waits for the last part of each deadline. It trades CPU for accuracy and is off by default.
+- Packets due within `engine.coalesce` (default 100 µs) of each other are sent in one `WinDivertSendEx` batch.
+- Capture and engine threads run above normal priority. `engine.priority: realtime` is opt-in.
+
+### Data-path rules
+
+- Per-flow verdict caching: rule matching and process classification run once per flow and again only when the rule or group generation changes.
+- Packet buffers come from a pool. The steady state allocates nothing per packet.
+- No locks on the data path. Counters are thread-local and merged when a snapshot is taken.
+- Receive and send always use batches.
+- Criterion benchmarks report nanoseconds per packet for each module. A regression of more than 10% fails the benchmark job.
+
+### Reporting the floor
+
+Virtual machines add timer jitter. `badwire doctor --bench` runs a 10-second self-test and prints this machine's measured `release_lateness`, so users know the smallest delay and jitter they can trust.
+
+## 12. Testing
+
+Tests run at two tiers: deterministic tests on any OS with no driver, and driver tests inside a local Windows VM started by one command. Agents run tier 1 on every change and tier 2 before a milestone closes.
+
+### Tier 1: deterministic, no driver
+
+| Kind | Covers | Tooling |
+| --- | --- | --- |
+| Unit | Each module on the virtual clock; scheduler; parsers; filter evaluator; timeline compiler | `cargo nextest` |
+| Property | Packets are conserved; flow order holds under `keep_order`; a token bucket never exceeds rate times time plus burst; nothing is released before its deadline; equal seeds give equal output | proptest |
+| Statistical | Delay distributions (Kolmogorov-Smirnov), loss-model stationary rate and mean burst length, correlation | Fixed seeds; tolerances derived from sample size |
+| Golden trace | pcap in, scenario and seed, pcap and event log out | Snapshot files |
+| Simulated service | The whole service, scenario runner, Lua and API over a fake packet backend and a fake process table | `SimBackend`, `SimProcessSource` |
+| Race | Packet arrives before its tracker event; PID reuse; process exit during classification | Scripted event orders on the virtual clock |
+| Protocol | Recorded JSON-RPC sessions replayed against the simulated service | Conformance suite |
+| Fuzz | `badwire-packet` parsers, filter language, scenario parser, JSON-RPC decoder, Lua API | cargo-fuzz with a committed corpus |
+| Benchmark | Nanoseconds per packet per module | Criterion |
+
+`badwire-divert` hides the driver behind two traits. `PacketBackend` has a WinDivert implementation and `SimBackend`, which replays pcaps or synthetic flows. `ProcessSource` has a Windows implementation and `SimProcessSource`. Everything above those traits runs on Linux, macOS and Windows.
+
+The gate on every commit is `cargo fmt --check`, `cargo clippy -D warnings`, `cargo nextest run` and `cargo deny check`.
+
+### Tier 2: Windows VM
+
+#### Reference VM
+
+- A Hyper-V Generation 2 guest on the Windows 11 development machine: Windows 11, current release, 4 virtual CPUs, 8 GB RAM, dynamic memory off.
+- Two virtual adapters: the Hyper-V Default Switch for internet access, and an internal switch with static addresses as the test network between host and VM.
+- Secure Boot on. Whether the official WinDivert driver loads here, including with the Windows Driver Policy enforcing, is the first thing M0 checks (T-DRV-1 and T-DRV-2).
+- A local administrator account for PowerShell Direct, which is the harness's control channel. OpenSSH Server is also enabled, as a target for the protected-port tests.
+- No build tools. Binaries are built on the host with a static C runtime and copied in.
+- A checkpoint named `clean` taken after setup, as a standard checkpoint of the running VM, so a restore returns a running machine in seconds.
+
+Windows 10 22H2 and a current Windows Server VM are secondary targets, run before each release. Windows 10 stays a target until its [Extended Security Updates program](https://www.microsoft.com/en-gb/windows/extended-security-updates) ends in October 2027. It is best-effort: a failure that appears only on Windows 10 is recorded and triaged, and does not block a milestone or a release.
+
+#### One command
+
+`cargo xtask vm-test --suite smoke|full|soak [--filter <id>]`:
+
+1. Restores the `clean` checkpoint with Restore-VMCheckpoint, using the VM name set in `xtask.toml`, then waits until PowerShell Direct answers.
+2. Builds release binaries on the host and copies them into the VM over PowerShell Direct.
+3. Installs the service and runs `badwire doctor --json`; an environment problem fails the run here.
+4. Runs `badwire-vmtests`, an elevated test binary that drives the service through `badwire-client` and measures with `badwire-probe`.
+5. Copies JUnit XML, run reports, event logs, pcapng files and Windows Event Log excerpts to `target/vm-results/<timestamp>/`.
+6. Prints a one-screen summary and exits non-zero on any failure.
+
+The harness controls the VM through PowerShell Direct, which runs over the Hyper-V VMBus and not over the network, so no fault under test can cut the harness off. If the VM stops answering for 60 seconds, the harness restores the checkpoint. Running the harness needs membership of the Hyper-V Administrators group on the host. The test account's password is read from Windows Credential Manager, never from a file in the repository.
+
+#### `badwire-probe`
+
+| Mode | Measures |
+| --- | --- |
+| `udp` | Sequence numbers and send timestamps in each payload: loss, burst lengths, duplicates, reordering, one-way delay distribution, inter-arrival times |
+| `tcp` | Throughput per second; application-level round-trip time; resets and where they occurred |
+| `connect` | Outcome and duration of each connect: success, refused, timed out, reset |
+| `dns` | Response code, answers and time for each query against a chosen resolver |
+| `mtu` | Largest payload delivered with DF set; whether ICMP errors arrive |
+| `echo` | Server side for all of the above |
+
+Sender and receiver run in the same VM for one-way delay, so both timestamps come from one clock. Tests across the internal switch use round-trip time. `--tag <text>` adds a marker to the command line so two instances can be told apart by process rules.
+
+#### VM test catalog
+
+| ID | Test | Passes when |
+| --- | --- | --- |
+| T-DRV-1 | Driver loads, reports its version, unloads on uninstall | `doctor` is clean before and after |
+| T-DRV-2 | Driver load on Windows 11 with the Windows Driver Policy in enforcement mode, for each official WinDivert variant | A variant loads; or the block is recorded and the fallback decision is taken before M1 |
+| T-FILT-1 | `badwire-core` filter evaluator against `WinDivertHelperEvalFilter` on one million random packet and filter pairs | Zero disagreements |
+| T-PASS-1 | Diverted traffic with an empty chain | No loss or reordering; latency target met |
+| T-DELAY-1 | Fixed delay of 5, 50 and 500 ms; each jitter distribution | Accuracy targets met; distribution test passes |
+| T-LOSS-1 | Random loss at 1%, 5% and 30% | Within 4 standard errors |
+| T-LOSS-2 | Gilbert-Elliott and four-state models | Stationary loss and mean burst length within tolerance |
+| T-BW-1 | Bandwidth at 256 kbit/s, 5 Mbit/s and 100 Mbit/s, TCP and UDP, each direction | Within 3% |
+| T-BW-2 | Queue limits and AQM modes | Drops begin at the limit; queueing delay matches `queue` |
+| T-ORD-1 | Reorder, duplicate, stall, slot | Measured rates and burst shapes match settings |
+| T-CORR-1 | Corrupt with `checksum: fix` and `keep` | `fix`: altered payload delivered. `keep`: nothing delivered |
+| T-CONN-1 | `reset`, `refuse`, `connect_timeout`, `icmp`, `lifetime` | `badwire-probe connect` reports the expected outcome and timing |
+| T-IDLE-1 | `idle_timeout` | A flow idle past the limit is dead; one with keepalives inside the limit survives |
+| T-MTU-1 | `mtu` in each mode | `drop`: large sends stall. `icmp`: the stack lowers its segment size and continues |
+| T-DNS-1 | Each `dns` action | Resolver sees the expected response code, answer or timeout |
+| T-APP-1 | Target by `pid`, `path`, `name`, `cmdline`, `service` with two `badwire-probe` instances | Only the target is impaired |
+| T-APP-2 | Isolation under 30% loss on the target | The other instance has zero loss and reordering and meets the pass-through latency target |
+| T-APP-3 | First-packet race: 1,000 short connections from the target under `connect_timeout` at 100% | No connection succeeds |
+| T-APP-4 | Child started after the rule is on; `exclude` | Child impaired; excluded process clean |
+| T-APP-5 | Rule enabled after a connection is established | The existing connection is impaired |
+| T-APP-6 | `badwire exec` | Impaired from the first packet; child's exit code returned; no rule left behind |
+| T-APP-7 | Loopback `side`; a listening server process as target | Only the selected side or server is impaired |
+| T-TGT-1 | `target add` and `rm` from CLI, API and Lua on a live flow; member `ttl`; Lua classifier | Change takes effect on the next packet; expiry removes the member |
+| T-SCN-1 | Timeline, ramps, triggers, signals, expectations, matrix | Steps start within 20 ms of schedule; exit codes and JUnit match |
+| T-LUA-1 | Sandbox, budgets, per-packet verdicts, shared store | Escapes fail; overruns abort; verdicts applied |
+| T-API-1 | Leases, transactions, remote TCP with token and TLS | Rules vanish with the lease; a bad token is refused |
+| T-SAFE-1 | Service killed during a blackhole | Connectivity returns within 1 s |
+| T-SAFE-2 | Device-wide blackhole with `--all-traffic` | An SSH session from the host to the VM survives |
+| T-SAFE-3 | Rule `ttl`, remote lease expiry, engine watchdog | Each restores normal traffic and logs why |
+| T-MATRIX | Core tests across IPv4 and IPv6, TCP and UDP, loopback and the internal-switch adapter, up and down | All cells pass |
+| T-OFFL-1 | Core tests with offload on and off | Bandwidth accuracy holds in both; loss granularity matches the documentation |
+| T-PERF-1 | Section 11 targets | Each target met or the table revised with a recorded reason |
+| T-SOAK-1 | One hour of a mixed scenario | Memory and handle counts flat; health counters zero |
+| T-COEX-1 | Defender in its default configuration; one VPN client | Behaviour recorded in the documentation |
+| T-GW-1 | Gateway mode with a second VM routed through the first | The second VM's traffic is impaired by client address |
+
+#### Flake policy
+
+Statistical tests use fixed seeds and tolerances computed from the sample size. A VM test may retry once, and every retry is logged. A test that needs a retry in more than 1% of runs is treated as a bug.
+
+### Hosted CI
+
+The repository is hosted on GitHub. Tier 1 runs in GitHub Actions on Linux and Windows runners. M0 includes a one-job experiment that tries to load WinDivert on a hosted Windows runner; if it loads, the smoke suite also runs there on every push. T-DRV-2 and the full suite stay on the local VM, because a hosted runner is a fresh image that is probably still in the driver policy's evaluation period.
+
+## 13. Milestones and agent workflow
+
+Ten milestones take the project from an empty repository to a release. Each closes only when its exit gate passes on the VM.
+
+```mermaid
+flowchart TD
+    M0["M0 Foundations"] --> M1["M1 Core data path"]
+    M1 --> M2["M2 Packet-level modules"]
+    M1 --> M3["M3 Service and API"]
+    M2 --> M4["M4 Connection, DNS and MTU faults"]
+    M2 --> M5["M5 Application targeting"]
+    M3 --> M4
+    M3 --> M5
+    M4 --> M6["M6 Scenarios and Lua"]
+    M5 --> M6
+    M6 --> M7["M7 GUI and client libraries"]
+    M6 --> M8["M8 Extended features"]
+    M7 --> M9["M9 Release"]
+    M8 --> M9
+```
+
+M2 and M3 can be built in parallel once M1 is done, as can M4 and M5, and M7 and M8.
+
+| Milestone | Delivers | Exit gate |
+| --- | --- | --- |
+| M0 Foundations | Cargo workspace and crates; commit gate; `AGENTS.md`; `badwire-packet`; `badwire-probe`; `SimBackend`; `xtask vm-setup` and `vm-test` | Tier 1 gate green; T-DRV-1; T-DRV-2 decided |
+| M1 Core data path | WinDivert FFI; capture and send loops; engine with `delay`, random `loss` and `blackhole`; high-resolution timer; `badwire apply --standalone`; minimal API (`hello`, `rule.add`, `rule.remove`, `stats.snapshot`) | T-PASS-1, T-DELAY-1 for fixed delay, T-LOSS-1; baseline performance recorded |
+| M2 Packet-level modules | Remaining timing, loss, rate, ordering, corruption and rewrite modules; `when` conditions; filter-language evaluator; seeded streams; golden traces | T-FILT-1, T-DELAY-1, T-LOSS-2, T-BW-1, T-BW-2, T-ORD-1, T-CORR-1, T-MATRIX, T-PERF-1; targets table revised |
+| M3 Service and API | `badwired`; full JSON-RPC API and schema; leases; rule priorities and transactions; metrics and events; `ttl`, protected ports, watchdog, panic stop; complete CLI | T-API-1, T-SAFE-1, T-SAFE-2, T-SAFE-3 |
+| M4 Connection, DNS and MTU faults | Flow table with TCP state; `reset`, `refuse`, `connect_timeout`, `icmp`, `idle_timeout`, `lifetime`, `mtu`, `dns`; hostname targets from DNS and TLS | T-CONN-1, T-IDLE-1, T-MTU-1, T-DNS-1 |
+| M5 Application targeting | Tracker on the SOCKET and FLOW layers; `ProcessSource`; every process selector; target groups with live edits from CLI and API; `badwire exec`; `socket_block`; `ps` and `flows` | T-APP-1 to T-APP-7; T-TGT-1 for CLI and API |
+| M6 Scenarios and Lua | Scenario schema, timeline, triggers, expectations, reports, matrix, presets; pcapng capture; both Lua states, the `badwire` API, classifiers and hooks | T-SCN-1, T-LUA-1; T-TGT-1 for Lua |
+| M7 GUI and client libraries | `badwire-gui`; Python package with pytest plugin; PowerShell module | GUI checklist walked on the VM; dependency lint; client conformance suite |
+| M8 Extended features | Gateway mode; `capture: narrow`; `segment_large`; DNS attribution through ETW; QUIC server names; bandwidth traces; Prometheus endpoint; .NET client | T-GW-1, T-OFFL-1; each feature's own tests |
+| M9 Release | Installer and winget manifest; code signing; documentation site with reference pages generated from the schemas | T-SOAK-1, T-COEX-1; full suite green on Windows 11 and Windows Server; Windows 10 run recorded, not blocking |
+
+The M0 tasks, each with a ready-to-paste prompt, a suggested model and an effort level, are in [M0 agent tasks](../tasks/m0-agent-tasks.md).
+
+### Interfaces to freeze first
+
+Each milestone starts with a short change that fixes its interfaces, so parallel work cannot drift. The module interface is fixed in M1:
+
+```rust
+pub trait Module: Send {
+    /// Decide what happens to one packet. `ctx` gives the time, this module's
+    /// PRNG stream, per-scope state and counters.
+    fn on_packet(&mut self, pkt: &mut Packet, ctx: &mut Ctx<'_>) -> Verdict;
+
+    /// Called when a deadline this module asked for is reached.
+    fn on_timer(&mut self, ctx: &mut Ctx<'_>, out: &mut Outbox) {}
+
+    /// Apply a live parameter change.
+    fn set_param(&mut self, path: &str, value: &Value) -> Result<(), ParamError>;
+
+    fn stats(&self) -> ModuleStats;
+}
+
+pub enum Verdict {
+    Pass,
+    Drop,
+    HoldUntil(Nanos),
+    /// The module keeps the packet and releases it from on_timer.
+    Queued,
+    /// Pass, and also send these packets: duplicates or forged replies.
+    Emit(SmallVec<[Packet; 2]>),
+}
+```
+
+Other frozen interfaces: `PacketBackend` and `ProcessSource` (M1), the rule and target schema (M3), `badwire-proto` message types (M3), the scenario schema (M6) and the Lua `badwire` table (M6).
+
+### Working with agents
+
+- **`AGENTS.md`** at the repository root holds the `badwire-core` rules, the commit gate, how to run the VM suite, naming conventions and the definition of done.
+- **The spec lives in the repository.** This document is copied to `docs/spec/`, one file per section. A change in behaviour changes the spec in the same commit.
+- **Task shape.** One task covers one crate or one module. It names the spec section, the trait or schema to implement, the test IDs to make pass and the files it may touch.
+- **Tests first.** Tier 1 tests for a task are written before its implementation, and its VM test ID is assigned.
+- **Running tests.** Agents run the tier 1 gate themselves. For tier 2 they run `cargo xtask vm-test --filter <id>` and read `target/vm-results/latest/summary.json`.
+- **Parallel work.** Inside a paired milestone, each agent works in its own git worktree and branch, one per crate.
+- **Review.** A second agent with a fresh context reviews each change against its spec section.
+
+### Steps a person does
+
+- [ ] Create the Hyper-V VM and internal switch, install Windows, create the test account and take the `clean` checkpoint
+- [ ] Review every interface change
+- [ ] Review all `unsafe` code in `badwire-divert`
+- [ ] Review the pipe ACL, token handling and the fail-open tests
+- [ ] Obtain the code-signing certificate and cut releases
+
+## 14. Risks and open questions
+
+The largest risk is external: Windows now refuses kernel drivers that are only cross-signed, and a report says this blocks WinDivert 2.2.2. M0 settles it before other work starts. After that, the main technical risks are the first-packet race in application targeting and timing accuracy inside a VM; both have a named test and a milestone where they are measured.
+
+### Risks
+
+| Risk | Effect | Mitigation |
+| --- | --- | --- |
+| The Windows Driver Policy blocks the WinDivert driver | No capture on Windows 11 24H2 and later or Windows Server 2025 once the policy enforces | T-DRV-2 is the go or no-go gate in M0; doctor reports the policy mode; fallbacks are a WinDivert build signed through the Windows Hardware Compatibility Program, then another backend behind PacketBackend |
+| First-packet race in application targeting | A target's first packet passes unimpaired | Bind and connect events register ports early; `classify_grace` hold; T-APP-3 in M5 |
+| Application-only rules divert all traffic of their protocols | Extra latency and CPU for non-target traffic | Fast pass path with cached verdicts; narrowing by port or host; `capture: narrow` in M8 |
+| Driver queue overflows under load | Silent loss inside the driver that the tool cannot count | Maximum queue parameters, batching, T-PERF-1, and `overload_bypass` as an early warning |
+| Timer jitter in virtual machines | Delay accuracy below target | `doctor --bench` reports the floor; `engine.spin`; targets revised at M2 |
+| Send and receive offload | One drop removes a large segment | `segment_large`; `adapter offload disable`; documented |
+| Security products flag WinDivert | Install blocked; users alarmed; anti-cheat systems may penalise a game account | Signed binaries, `doctor`, clear documentation; no evasion |
+| Another tool loads a different WinDivert version | The Data handle fails to open | `doctor` reports the loaded version and the owning process |
+| WinDivert stops being maintained | A future Windows build breaks capture | `PacketBackend` isolates the driver so another backend can replace it |
+| A LocalSystem service parses untrusted input | A parser bug becomes privilege escalation | No `unsafe` in parsers, fuzzing, pipe ACL, input limits |
+| Scope | The full feature list is large | Each milestone is usable alone: M1 matches clumsy's core from the command line; M3 is scriptable; M5 adds per-application faults |
+
+### Windows Driver Policy
+
+Since the April 2026 security update, Windows no longer trusts cross-signed kernel drivers by default. When the policy is enforcing, only drivers signed through the Windows Hardware Compatibility Program, or on Microsoft's allow list, can load ([Microsoft support article](https://support.microsoft.com/topic/ecd2a78c-750c-415d-93f2-e37302ce0443)).
+
+- **Scope.** Windows 11 24H2 and later, and Windows Server 2025.
+- **Evaluation first.** A device starts in evaluation mode, where affected drivers still load and are logged. It switches to enforcement after 250 hours of uptime and three restarts with no violation. A freshly restored test VM is therefore still in evaluation and would hide the problem.
+- **Reported effect on WinDivert.** A [report on the WinDivert tracker](https://github.com/basil00/WinDivert/issues/414) dated 2 December 2026 says WinDivert 2.2.2 variant A fails to load with error 1275 on such a system. It had no maintainer reply when read.
+- **Unknown.** Whether another official WinDivert variant loads, and whether WinDivert is on the allow list.
+- **No per-driver exception.** An administrator can only remove the whole policy, which lowers the machine's security. The tool never does this, and its documentation does not recommend it.
+
+Plan:
+
+1. T-DRV-2 in M0 loads each official WinDivert variant on Windows 11 with the policy enforcing. This is the go or no-go gate for building on WinDivert as shipped. The fallbacks are researched in M0 as well, in parallel with the test, so a decision can follow its result at once: the signing route and cost for a WinDivert build, and the candidate alternative backends.
+2. `badwire doctor` reports the policy mode and any Code Integrity event (3076 audited, 3077 blocked) that names the WinDivert driver.
+3. If every variant is blocked, the fallbacks in order are a WinDivert build signed through the Windows Hardware Compatibility Program, from upstream or submitted by this project, and then another capture backend behind `PacketBackend`.
+
+### Open questions
+
+- [ ] Project name: `badwire` is the chosen name. A web search found no project using it. Before publishing, confirm it is free on crates.io, PyPI, the PowerShell Gallery and GitHub, and check trademarks.
+- [ ] WinDivert redistribution: confirm the installer meets the LGPL v3 terms for the bundled DLL and driver (license texts, notice, matching source, user-replaceable library).
+- [ ] Which error does an application see from `socket_block`? The WinDivert documentation does not say; M5 measures it.
+
+## Sources
+
+- [WinDivert 2.2 documentation](https://reqrypt.org/windivert-doc.html): layers, flags, filter fields, checksums, loopback, priorities, installation and licensing
+- [windivert-sys on lib.rs](https://lib.rs/crates/windivert-sys): state of the Rust bindings
+- [tc-netem manual page](https://man7.org/linux/man-pages/man8/tc-netem.8.html): delay distributions, loss models, slot, reorder and correlation semantics
+- [CreateWaitableTimerExW on Microsoft Learn](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw): high-resolution waitable timer
+- [mlua on docs.rs](https://docs.rs/crate/mlua/latest): embedded Lua 5.4 with a vendored build
+- [clumsy](https://jagt.github.io/clumsy/): the feature baseline
+
+* [The Windows Driver Policy, Microsoft Support](https://support.microsoft.com/topic/ecd2a78c-750c-415d-93f2-e37302ce0443): which kernel drivers load, evaluation and enforcement, event IDs
+* [WinDivert issue 414](https://github.com/basil00/WinDivert/issues/414): report that WinDivert 2.2.2 is blocked under the policy
+* [Windows 10 Extended Security Updates, Microsoft](https://www.microsoft.com/en-gb/windows/extended-security-updates): end date of Windows 10 updates
