@@ -98,7 +98,7 @@ Clients send JSON-RPC to the service. Only the service opens WinDivert handles, 
 | `badwire-scenario` | Scenario schema, parser, validator, timeline compiler | Any OS |
 | `badwire-script` | Lua host and the script API | Any OS |
 | `badwire-proto` | JSON-RPC message types and generated JSON Schema | Any OS |
-| `badwire-divert` | WinDivert FFI, capture and send loops, process tracker, high-resolution timer | Windows |
+| `badwire-divert` | `PacketBackend` and `ProcessSource` traits with their simulated implementations (section 12); WinDivert FFI, capture and send loops, process tracker, high-resolution timer | Any OS for the traits and simulated implementations; Windows for the rest |
 | `badwire-service` | `badwired`: service lifecycle, control plane, leases, persistence | Windows |
 | `badwire-cli` | `badwire` | Windows |
 | `badwire-gui` | `badwire-gui` | Windows |
