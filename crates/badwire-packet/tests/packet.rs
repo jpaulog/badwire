@@ -443,6 +443,20 @@ fn icmpv4_all_zero_message_keeps_a_valid_checksum() {
     p.write_payload(0, &[0]).unwrap();
     assert_eq!(p.icmp_header().unwrap().checksum, 0xFFFF);
     assert_eq!(p.verify_checksums().transport, ChecksumState::Valid);
+
+    // A checksum that was already wrong stays wrong by the same amount,
+    // even when the incremental result is 0x0000.
+    let mut bytes =
+        build(&Spec { proto: Proto::Icmp, icmp_type: 8, payload: vec![0; 4], ..Spec::default() });
+    let mut p = IpPacket::parse(&mut bytes[..]).unwrap();
+    let field = p.transport_offset() + 2;
+    // Off by one: the incremental update of writing 0x0001 at payload
+    // offset 0 subtracts 1, landing on 0x0000 when the stored value is 1.
+    let wrong = 1u16;
+    p.as_mut_bytes()[field..field + 2].copy_from_slice(&wrong.to_be_bytes());
+    p.write_payload(0, &[0, 1]).unwrap();
+    assert_eq!(p.icmp_header().unwrap().checksum, 0);
+    assert_eq!(p.verify_checksums().transport, ChecksumState::Invalid);
 }
 
 #[test]
@@ -450,6 +464,15 @@ fn write_payload_refuses_later_fragments() {
     let mut later = build(&Spec { dont_fragment: false, ..Spec::default() });
     later[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
     let mut p = IpPacket::parse(&mut later[..]).unwrap();
+    assert_eq!(p.write_payload(0, b"x"), Err(Error::Fragment));
+    // A first fragment too short for its TCP header: its payload is the
+    // partial header, checksum field included.
+    let mut tiny = build(&Spec { dont_fragment: false, ..Spec::default() });
+    tiny[6] |= 0x20;
+    tiny.truncate(30);
+    tiny[2..4].copy_from_slice(&30u16.to_be_bytes());
+    let mut p = IpPacket::parse(&mut tiny[..]).unwrap();
+    assert_eq!(p.transport(), TransportKind::Opaque);
     assert_eq!(p.write_payload(0, b"x"), Err(Error::Fragment));
     // A first fragment's checksum covers the datagram; the incremental
     // update keeps it in step.

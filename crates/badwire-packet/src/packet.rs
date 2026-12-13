@@ -636,7 +636,8 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> IpPacket<T> {
     /// gives 0x0000. TCP, UDP and ICMPv6 data can never be all zeros, as
     /// their pseudo-header holds a non-zero protocol number, but an ICMPv4
     /// message can. A UDP result of zero is stored as 0xFFFF anyway; an
-    /// ICMPv4 result of zero is replaced by a full recomputation.
+    /// ICMPv4 result of zero becomes 0xFFFF only when the whole message is
+    /// zeros, so a checksum that was wrong before stays wrong.
     fn write_transport(&mut self, off: usize, new: &[u8]) -> Result<(), Error> {
         let field = self.transport_checksum_offset();
         let absent = self.udp_checksum_absent();
@@ -654,14 +655,20 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> IpPacket<T> {
         bytes::put(buf, off, new)?;
         if let Some((field, sum)) = updated {
             bytes::put_u16(buf, field, sum)?;
-            if kind == TransportKind::Icmpv4
-                && sum == 0
-                && let Some(full) = self.compute_transport_checksum()
-            {
-                bytes::put_u16(self.buf.as_mut(), field, full)?;
+            if kind == TransportKind::Icmpv4 && sum == 0 && self.icmpv4_message_is_zero(field) {
+                bytes::put_u16(self.buf.as_mut(), field, 0xFFFF)?;
             }
         }
         Ok(())
+    }
+
+    /// Whether a whole (unfragmented) ICMPv4 message is zeros apart from its
+    /// checksum field at `field`.
+    fn icmpv4_message_is_zero(&self, field: usize) -> bool {
+        let (start, end) = (self.layout.transport_offset, self.layout.payload_end);
+        self.layout.fragmentation == Fragmentation::None
+            && self.slice(start, field).iter().all(|&b| b == 0)
+            && self.slice(field + 2, end).iter().all(|&b| b == 0)
     }
 
     /// Sets the TCP window. The TCP checksum is updated incrementally.
@@ -711,12 +718,16 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> IpPacket<T> {
     /// # Errors
     ///
     /// - [`Error::OutOfRange`] if the bytes do not fit inside the payload.
-    /// - [`Error::Fragment`] for a fragment other than the first: its
-    ///   transport checksum is in the first fragment, so it cannot be kept
-    ///   correct. Use [`payload_mut`](Self::payload_mut) to change the bytes
-    ///   anyway.
+    /// - [`Error::Fragment`] for a fragment whose transport header was not
+    ///   parsed: a later fragment, whose transport checksum is in the first
+    ///   fragment, or a first fragment too short for its transport header,
+    ///   whose payload would overlap that header. Neither checksum can be
+    ///   kept correct. Use [`payload_mut`](Self::payload_mut) to change the
+    ///   bytes anyway.
     pub fn write_payload(&mut self, offset: usize, data: &[u8]) -> Result<(), Error> {
-        if self.layout.fragmentation == Fragmentation::Later {
+        if self.layout.fragmentation != Fragmentation::None
+            && self.layout.transport == TransportKind::Opaque
+        {
             return Err(Error::Fragment);
         }
         let payload_len = self.layout.payload_end.saturating_sub(self.layout.payload_offset);
