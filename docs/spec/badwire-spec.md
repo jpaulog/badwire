@@ -1023,6 +1023,13 @@ The harness controls the VM through PowerShell Direct, which runs over the Hyper
 
 Sender and receiver run in the same VM for one-way delay, so both timestamps come from one clock. Tests across the internal switch use round-trip time. `--tag <text>` adds a marker to the command line so two instances can be told apart by process rules.
 
+How the tool behaves (task M0-07):
+
+- **Command line.** `badwire-probe [--tag <text>] [--pretty] <mode> ...`. `udp` takes `--role send|recv`, so one `udp --help` documents both; `tcp` and `connect` are clients and `echo` is the server for both (TCP and UDP on one port, announced on stderr as `listening on <addr>`). `dns` and `mtu` print a JSON document with `status: not_implemented` and exit 2.
+- **Output.** One JSON document on stdout with an integer `schema_version` (1). Adding a field does not raise it; removing or renaming one, or changing its meaning, does. Each mode's `--help` lists every field. The exit code is 0 for a completed run whatever loss, reset or refusal it measured, 1 when the run could not be carried out, 2 for a usage error or a stub mode.
+- **Clock.** Timestamps come from a monotonic clock. The standard library gives two processes no shared monotonic reading, so each process anchors its monotonic clock to the wall clock once, at start-up, and never reads the wall clock again. Processes on one machine then agree to within a few microseconds and are immune to later wall-clock steps. One-way delay is valid only on one machine; across machines use the round-trip time of `tcp`.
+- **`udp` statistics.** The receiver learns the number of packets sent from an end-of-run datagram the sender repeats eight times (or from `--expect`), so loss at the tail of the run is counted. A packet that arrives late is received, not lost. Reordering follows RFC 4737 in counting a packet as reordered when a higher sequence number arrived before it; its extent is that highest number minus its own. Jitter is the RFC 3550 estimator. Percentiles are nearest-rank.
+
 #### VM test catalog
 
 | ID | Test | Passes when |
