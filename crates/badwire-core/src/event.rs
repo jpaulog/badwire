@@ -27,11 +27,12 @@ pub struct ProcessKey {
 /// classifiers and event hooks read (specification, section 5).
 ///
 /// A field is `None` when the process source could not read it, for
-/// example for a protected process.
-// TODO(interface-questions Q16): how a selector, and an `exclude` selector
-// above all, treats a field that could not be read is not specified.
+/// example for a protected process. A field that could not be read never
+/// causes impairment: a selector that includes does not match on it, and
+/// an `exclude` selector on it does exclude (specification, section 5).
 // TODO(interface-questions Q16): the field list follows the `proc` table of
-// section 5; the form of `user` and of `created` is not specified.
+// section 5; the form of `user` and the unit of `created` are fixed in M5
+// and M6.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
     /// Which process instance this describes.
@@ -62,8 +63,6 @@ pub struct ProcessInfo {
 /// socket address also carries a scope ID and flow information, and two
 /// endpoints must compare equal whether they came from a packet or from a
 /// socket event.
-// TODO(interface-questions Q16): separate address and port fields are a
-// choice of this draft; the spec names the parts and no type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Endpoint {
     /// The IP protocol number: 6 for TCP, 17 for UDP.
@@ -77,6 +76,27 @@ pub struct Endpoint {
     pub remote: Option<(IpAddr, u16)>,
 }
 
+/// What a process did to come to own an endpoint or flow
+/// (specification, section 5, How ownership is resolved).
+///
+/// For an endpoint found in the system's owner tables, and not reported by
+/// an event, the host gives the operation the table implies: `Listen` or
+/// `Bind` for one with no remote address, `Established` for a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlowOperation {
+    /// The process bound a local port.
+    Bind,
+    /// The process listens on a local port.
+    Listen,
+    /// The process connected: it is the initiator of the flow.
+    Connect,
+    /// The process accepted a connection: it is the listener of the flow.
+    Accept,
+    /// The system reported the flow as established, without saying which
+    /// end initiated it.
+    Established,
+}
+
 /// A side-band event fed into the engine with
 /// [`Engine::notify`](crate::Engine::notify): a flow opened or closed, a
 /// process started or exited, or a DNS answer observed (specification,
@@ -86,27 +106,29 @@ pub struct Endpoint {
 /// the driver or the process source stamped it. That can be earlier than
 /// the `now` passed to `notify`. The engine orders packets against these
 /// events by `at` and the packet's capture time (section 5, step 6).
-// TODO(interface-questions Q16): the spec's list has no bind, listen or
-// connect event, but section 5 needs them before a flow's first packet.
-// This draft reports them as `FlowOpened` with no remote address.
-// TODO(interface-questions Q16): that `ProcessStarted` precedes the first
-// `FlowOpened` of its process, and that `DnsAnswer` comes from the host
-// with one lifetime for all its addresses, are proposals too.
-// TODO(interface-questions Q17): the engine cannot "query the owner-PID
-// table directly" (section 5, step 6); the request and its answer have no
-// place in the contract yet.
+///
+/// The engine keeps the table from endpoint to owning process and fills it
+/// from these events (section 5, step 2). The type is not
+/// `#[non_exhaustive]`: the engine must handle every event, so a new one
+/// must fail to compile until it does.
+// TODO(interface-questions Q16): decided; the endpoint table itself
+// arrives with process rules in M5.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum SideEvent {
     /// A process now owns an endpoint or flow: it bound or listened on a
     /// local port (`flow.remote` is `None`), connected, accepted, or the
-    /// flow was established. Also used for flows found in the system's
-    /// owner tables when the first process rule is enabled.
+    /// flow was established. Also the answer to a
+    /// [`Request::Owner`](crate::Request::Owner), and used for flows found
+    /// in the system's owner tables when the first process rule is
+    /// enabled.
     FlowOpened {
         /// When it happened.
         at: Nanos,
         /// The endpoint or flow.
         flow: Endpoint,
+        /// What the process did. It tells the engine which end of a
+        /// loopback flow initiated it.
+        operation: FlowOperation,
         /// The owning process.
         process: ProcessKey,
     },
@@ -168,9 +190,9 @@ impl SideEvent {
 ///
 /// The host adds what the engine cannot know: the wall-clock time and the
 /// run identifier.
-// TODO(interface-questions Q18): only the one event section 5 says the
-// engine emits is drafted; the rest of section 8's list arrives with the
-// features that raise them.
+// TODO(interface-questions Q18): decided; only the one event section 5
+// says the engine emits is here. The rest of section 8's list arrives with
+// the features that raise them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     /// When the event happened, on the engine clock.
@@ -182,7 +204,6 @@ pub struct Event {
 /// What an [`Event`] reports. Variant names follow the event types of the
 /// specification, section 8.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum EventKind {
     /// `process_exit`: a process matched by a rule exited, and its flows
     /// and state were released (specification, section 5, Guarantees).
@@ -196,7 +217,7 @@ pub enum EventKind {
 mod tests {
     use core::net::{IpAddr, Ipv4Addr};
 
-    use super::{Endpoint, ProcessInfo, ProcessKey, SideEvent};
+    use super::{Endpoint, FlowOperation, ProcessInfo, ProcessKey, SideEvent};
     use crate::Nanos;
 
     #[test]
@@ -219,7 +240,12 @@ mod tests {
             services: Vec::new(),
         };
         let events = [
-            SideEvent::FlowOpened { at: Nanos::new(1), flow, process },
+            SideEvent::FlowOpened {
+                at: Nanos::new(1),
+                flow,
+                operation: FlowOperation::Connect,
+                process,
+            },
             SideEvent::FlowClosed { at: Nanos::new(2), flow, process },
             SideEvent::ProcessStarted { at: Nanos::new(3), process: info },
             SideEvent::ProcessExited { at: Nanos::new(4), process },

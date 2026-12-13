@@ -3,67 +3,148 @@
 
 use alloc::vec::{Drain, Vec};
 
-use crate::{Event, Packet};
+use crate::{Endpoint, Event, Packet};
 
-/// Everything the engine wants done: packets to send and events to log
-/// (specification, section 2).
+/// One packet the engine hands back: one to send, or a spent one.
+///
+/// The packet is reached through methods and not as a public field, so
+/// that a capture note (rule, module, verdict) and the packet's bytes as
+/// captured can be added here without breaking the hosts that read it. A
+/// capture needs the note for a dropped packet as much as for a sent one.
+// TODO(interface-questions Q28): decided; the note and the captured bytes
+// of a modified packet arrive with packet capture in M6.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutPacket {
+    packet: Packet,
+}
+
+impl OutPacket {
+    /// The packet.
+    #[must_use]
+    pub fn packet(&self) -> &Packet {
+        &self.packet
+    }
+
+    /// Takes the packet out, to send it or to reuse its buffer.
+    #[must_use]
+    pub fn into_packet(self) -> Packet {
+        self.packet
+    }
+}
+
+/// Something the engine needs from its host and cannot do itself, because
+/// it performs no I/O (specification, section 2).
+///
+/// The host answers through [`Engine::notify`](crate::Engine::notify). The
+/// engine never waits for an answer without a time limit of its own.
+// TODO(interface-questions Q17): decided; the same list later carries the
+// classifier requests of Lua scripts (M6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Look up the owner of this endpoint in the system's owner tables: a
+    /// packet arrived for it, and no event named its owner within
+    /// `classify_grace` (specification, section 5, step 6).
+    ///
+    /// The host answers with a
+    /// [`SideEvent::FlowOpened`](crate::SideEvent::FlowOpened) if the
+    /// system knows the owner, and with nothing if it does not: the engine
+    /// stops waiting after one more `classify_grace` and passes the packet.
+    Owner {
+        /// The endpoint or flow whose owner is wanted.
+        flow: Endpoint,
+    },
+}
+
+/// Everything the engine hands back from a poll (specification, section 2):
+///
+/// - packets to send, in sending order;
+/// - spent packets: buffers the engine no longer needs, because it dropped,
+///   discarded or replaced the packet. The host reuses them;
+/// - events to log;
+/// - requests to the host.
 ///
 /// The host owns one `Outbox`, passes it to
-/// [`Engine::poll`](crate::Engine::poll) and drains it afterwards. Draining
-/// keeps the allocations, so a warmed-up outbox does not allocate.
-///
-/// Packets are sent in the order they were pushed. After sending, the host
-/// reuses each packet's buffer for a later capture.
+/// [`Engine::poll`](crate::Engine::poll) and drains all four lists
+/// afterwards. Draining keeps the allocations, so a warmed-up outbox does
+/// not allocate. Every buffer the host gave the engine comes back through
+/// the first two lists, apart from the few the engine keeps in reserve.
 ///
 /// ```
-/// use badwire_core::{Outbox, Packet, PacketMeta};
+/// use badwire_core::{Engine, EngineConfig, Nanos, Outbox, Packet, PacketMeta};
 ///
+/// let mut engine = Engine::new(EngineConfig::default(), 1);
 /// let mut outbox = Outbox::new();
-/// outbox.push_packet(Packet::from_bytes(&[0x45], PacketMeta::default()));
-/// assert_eq!(outbox.packets().len(), 1);
+/// engine.ingest(Packet::from_bytes(&[0x45], PacketMeta::default()), Nanos::ZERO);
+/// engine.poll(Nanos::ZERO, &mut outbox);
+/// assert_eq!(outbox.packets()[0].packet().bytes(), [0x45]);
 ///
-/// let sent: Vec<Packet> = outbox.drain_packets().collect();
-/// assert_eq!(sent[0].bytes(), [0x45]);
+/// // The host sends the packets and keeps their buffers.
+/// let sent: Vec<Packet> = outbox.drain_packets().map(|entry| entry.into_packet()).collect();
+/// assert_eq!(sent.len(), 1);
 /// assert!(outbox.is_empty());
 /// ```
-// TODO(interface-questions Q4): a dropped packet's buffer has no way back
-// to the host yet.
-// TODO(interface-questions Q17): requests to the host, such as an owner
-// lookup, have no place here yet.
 #[derive(Debug, Default)]
 pub struct Outbox {
-    packets: Vec<Packet>,
+    packets: Vec<OutPacket>,
+    spent: Vec<OutPacket>,
     events: Vec<Event>,
+    requests: Vec<Request>,
 }
 
 impl Outbox {
-    /// An empty outbox. Nothing is allocated until something is pushed.
+    /// An empty outbox. Nothing is allocated until the engine fills it.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// An empty outbox with room for `packets` packets and `events` events,
-    /// so the first polls do not allocate.
+    /// An empty outbox with room for `packets` packets to send, as many
+    /// spent packets, and `events` events, so the first polls do not
+    /// allocate.
     #[must_use]
     pub fn with_capacity(packets: usize, events: usize) -> Self {
-        Self { packets: Vec::with_capacity(packets), events: Vec::with_capacity(events) }
+        Self {
+            packets: Vec::with_capacity(packets),
+            spent: Vec::with_capacity(packets),
+            events: Vec::with_capacity(events),
+            requests: Vec::new(),
+        }
     }
 
     /// Queues a packet for sending, after those already queued.
-    pub fn push_packet(&mut self, packet: Packet) {
-        self.packets.push(packet);
+    pub(crate) fn push_packet(&mut self, packet: Packet) {
+        self.packets.push(OutPacket { packet });
+    }
+
+    /// Hands back a packet the engine no longer needs.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from M1 on, when the engine can drop"))]
+    pub(crate) fn push_spent(&mut self, packet: Packet) {
+        self.spent.push(OutPacket { packet });
     }
 
     /// Queues an event for the log.
-    pub fn push_event(&mut self, event: Event) {
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from M1 on, with the first event"))]
+    pub(crate) fn push_event(&mut self, event: Event) {
         self.events.push(event);
+    }
+
+    /// Queues a request to the host.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from M5 on, with process rules"))]
+    pub(crate) fn push_request(&mut self, request: Request) {
+        self.requests.push(request);
     }
 
     /// The packets to send, in sending order.
     #[must_use]
-    pub fn packets(&self) -> &[Packet] {
+    pub fn packets(&self) -> &[OutPacket] {
         &self.packets
+    }
+
+    /// The spent packets: buffers for the host to reuse. The engine is
+    /// done with them and nothing of them is to be sent.
+    #[must_use]
+    pub fn spent(&self) -> &[OutPacket] {
+        &self.spent
     }
 
     /// The events to log, in the order they were raised.
@@ -72,10 +153,21 @@ impl Outbox {
         &self.events
     }
 
-    /// Removes the queued packets and yields them in sending order, so the
-    /// host can reuse their buffers.
-    pub fn drain_packets(&mut self) -> Drain<'_, Packet> {
+    /// The requests to the host, in the order they were raised.
+    #[must_use]
+    pub fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
+    /// Removes the packets to send and yields them in sending order.
+    pub fn drain_packets(&mut self) -> Drain<'_, OutPacket> {
         self.packets.drain(..)
+    }
+
+    /// Removes the spent packets and yields them, so the host can reuse
+    /// their buffers.
+    pub fn drain_spent(&mut self) -> Drain<'_, OutPacket> {
+        self.spent.drain(..)
     }
 
     /// Removes the queued events and yields them in order.
@@ -83,17 +175,27 @@ impl Outbox {
         self.events.drain(..)
     }
 
-    /// Whether there is nothing to send and nothing to log.
+    /// Removes the queued requests and yields them in order.
+    pub fn drain_requests(&mut self) -> Drain<'_, Request> {
+        self.requests.drain(..)
+    }
+
+    /// Whether all four lists are empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.packets.is_empty() && self.events.is_empty()
+        self.packets.is_empty()
+            && self.spent.is_empty()
+            && self.events.is_empty()
+            && self.requests.is_empty()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Outbox;
-    use crate::{Event, EventKind, Nanos, Packet, PacketMeta, ProcessKey};
+    use core::net::{IpAddr, Ipv4Addr};
+
+    use super::{Outbox, Request};
+    use crate::{Endpoint, Event, EventKind, Nanos, Packet, PacketMeta, ProcessKey};
 
     fn packet(byte: u8) -> Packet {
         Packet::from_bytes(&[byte], PacketMeta::default())
@@ -104,6 +206,17 @@ mod tests {
         Event { at: Nanos::new(at), kind: EventKind::ProcessExit { process } }
     }
 
+    fn request(port: u16) -> Request {
+        Request::Owner {
+            flow: Endpoint {
+                protocol: 17,
+                local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                local_port: port,
+                remote: None,
+            },
+        }
+    }
+
     #[test]
     fn a_new_outbox_is_empty() {
         assert!(Outbox::new().is_empty());
@@ -111,17 +224,38 @@ mod tests {
     }
 
     #[test]
-    fn packets_and_events_keep_their_order() {
+    fn each_list_keeps_its_order() {
         let mut outbox = Outbox::new();
         outbox.push_packet(packet(1));
         outbox.push_event(event(10));
+        outbox.push_spent(packet(7));
+        outbox.push_request(request(53));
         outbox.push_packet(packet(2));
         outbox.push_event(event(20));
+        outbox.push_spent(packet(8));
+        outbox.push_request(request(54));
         assert!(!outbox.is_empty());
 
-        let bytes: Vec<&[u8]> = outbox.packets().iter().map(Packet::bytes).collect();
-        assert_eq!(bytes, [[1], [2]]);
+        let to_send: Vec<&[u8]> = outbox.packets().iter().map(|e| e.packet().bytes()).collect();
+        assert_eq!(to_send, [[1], [2]]);
+        let spent: Vec<&[u8]> = outbox.spent().iter().map(|e| e.packet().bytes()).collect();
+        assert_eq!(spent, [[7], [8]]);
         assert_eq!(outbox.events(), [event(10), event(20)]);
+        assert_eq!(outbox.requests(), [request(53), request(54)]);
+    }
+
+    #[test]
+    fn any_one_list_makes_the_outbox_non_empty() {
+        let mut outbox = Outbox::new();
+        outbox.push_spent(packet(1));
+        assert!(!outbox.is_empty());
+        assert_eq!(outbox.drain_spent().count(), 1);
+        assert!(outbox.is_empty());
+
+        outbox.push_request(request(1));
+        assert!(!outbox.is_empty());
+        assert_eq!(outbox.drain_requests().count(), 1);
+        assert!(outbox.is_empty());
     }
 
     #[test]
@@ -131,13 +265,14 @@ mod tests {
         outbox.push_packet(packet(2));
         outbox.push_event(event(5));
 
-        let drained: Vec<Packet> = outbox.drain_packets().collect();
+        let drained: Vec<Packet> = outbox.drain_packets().map(|e| e.into_packet()).collect();
         assert_eq!(drained, [packet(1), packet(2)]);
         assert!(!outbox.is_empty(), "the event is still queued");
 
         assert_eq!(outbox.drain_events().collect::<Vec<_>>(), [event(5)]);
         assert!(outbox.is_empty());
         assert!(outbox.packets.capacity() >= 4);
+        assert!(outbox.spent.capacity() >= 4);
         assert!(outbox.events.capacity() >= 4);
     }
 }

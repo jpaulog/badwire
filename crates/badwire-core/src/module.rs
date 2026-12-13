@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 
 use smallvec::SmallVec;
 
-use crate::{Nanos, Outbox, Packet};
+use crate::{Nanos, Packet};
 
 /// One impairment in a rule's chain: `delay`, `loss`, `bandwidth` and the
 /// rest of the specification's section 4.
@@ -18,26 +18,26 @@ use crate::{Nanos, Outbox, Packet};
 /// rule claims, in chain order. A module changes the packet in place and
 /// never allocates per packet.
 ///
-/// The trait and [`Verdict`] are the specification's, unchanged. The types
-/// they name without defining ([`Ctx`], [`Value`], [`ParamError`],
-/// [`ModuleStats`]) are placeholders.
-// TODO(interface-questions Q31): no method makes a module hand back the
-// packets it keeps after `Verdict::Queued`. Stop, rule removal, lease
-// expiry and suspend (sections 3 and 10) must release them, and with this
-// trait the engine can only drop the module and lose them.
+/// A module never keeps a packet. Every held packet is in the engine: in
+/// its heap after [`Verdict::HoldUntil`], or in the queue the engine keeps
+/// for the module after [`Verdict::Queued`]. The engine can therefore
+/// always release or drop every held packet itself, whatever a module
+/// does (specification, section 10, "A rule's hold on its packets ends").
+///
+/// The trait and [`Verdict`] are the specification's. The types they name
+/// without defining ([`Ctx`], [`Value`], [`ParamError`], [`ModuleStats`])
+/// are placeholders that grow in M1 and M2.
 pub trait Module: Send {
     /// Decide what happens to one packet. `ctx` gives the time, this
-    /// module's PRNG stream, per-scope state and counters.
+    /// module's PRNG stream, per-scope state, counters and queue.
     fn on_packet(&mut self, pkt: &mut Packet, ctx: &mut Ctx<'_>) -> Verdict;
 
-    /// Called when a deadline this module asked for is reached.
-    // TODO(interface-questions Q12): how a module asks for a deadline is
-    // not in the spec; this draft uses `Ctx::wake_at`.
-    // TODO(interface-questions Q13): whether packets pushed to `out` go to
-    // the next module in the chain or straight to the wire is not in the
-    // spec.
-    fn on_timer(&mut self, ctx: &mut Ctx<'_>, out: &mut Outbox) {
-        let _ = (ctx, out);
+    /// Called when a deadline this module asked for with
+    /// [`Ctx::wake_at`] is reached, with the `ctx` of the scope that asked.
+    /// The module releases and drops packets of its queue, and sends forged
+    /// ones, through `ctx`; the engine routes them.
+    fn on_timer(&mut self, ctx: &mut Ctx<'_>) {
+        let _ = ctx;
     }
 
     /// Apply a live parameter change.
@@ -53,39 +53,48 @@ pub trait Module: Send {
 }
 
 /// What a module decided for one packet.
-// TODO(interface-questions Q7): section 2 lists "mutate" among the
-// outcomes; here a module that changed the packet returns `Pass`, and
-// nothing tells the engine the bytes changed.
-// TODO(interface-questions Q11): no variant drops the packet and sends a
-// forged reply in its place, which `refuse`, `icmp`, `mtu` and `dns` need.
+///
+/// There is no verdict for "changed": a module that changes the packet's
+/// bytes returns [`Verdict::Pass`], and the packet's
+/// ["modified" mark](Packet::is_modified) tells the engine.
+///
+/// Where a packet goes next (specification, section 2, Packet path):
+/// one the module lets go continues at the next module of the chain; a
+/// [forged](Packet::is_forged) one goes straight to the wire.
 #[derive(Debug)]
 pub enum Verdict {
     /// Let the packet continue.
     Pass,
     /// Discard the packet.
     Drop,
-    /// The engine holds the packet until the given time.
-    // TODO(interface-questions Q13): what happens to the packet at that
-    // time, the next module or the wire, is not in the spec.
+    /// The engine holds the packet until the given time. It then continues
+    /// at the next module.
     HoldUntil(Nanos),
-    /// The module keeps the packet and releases it from on_timer.
-    // TODO(interface-questions Q10): the module takes the packet out of
-    // the `&mut Packet` it was given with `Packet::take`.
-    // TODO(interface-questions Q31): `on_timer` is the only way out for
-    // such a packet; nothing releases it on demand.
+    /// The engine appends the packet to this module's queue for the
+    /// current scope. The module releases it later through `ctx`.
+    // TODO(interface-questions Q10): decided; the queue methods of `Ctx`
+    // arrive with the first queueing module in M2.
     Queued,
-    /// Pass, and also send these packets: duplicates or forged replies.
-    // TODO(interface-questions Q4): where the module gets the buffers for
-    // these packets is open.
+    /// Pass, and also send these packets: duplicates or forged replies. A
+    /// duplicate continues at the next module; a packet the module
+    /// [marked as forged](Packet::mark_forged) goes straight to the wire.
+    // TODO(interface-questions Q4): decided; `Ctx` lends the buffers for
+    // these packets from the engine's reserve, from M2 on.
     Emit(SmallVec<[Packet; 2]>),
+    /// Drop this packet and send these in its place. They are forged
+    /// packets, whether or not the module marked them, and go straight to
+    /// the wire: a reset for `refuse`, an ICMP error, a DNS answer.
+    Replace(SmallVec<[Packet; 2]>),
 }
 
 /// What the engine lends a module for one call: the time, and later this
-/// module's PRNG stream, its per-scope state and its counters.
+/// module's PRNG stream, its per-scope state, its counters, a spare buffer
+/// and its queue.
 ///
 /// Only the time and the timer request are drafted.
-// TODO(interface-questions Q14): the spec names what `Ctx` gives and
-// defines none of it.
+// TODO(interface-questions Q14): decided; the PRNG stream, per-scope state
+// and counters arrive in M1, the spare buffer (Q4) and the queue (Q10) in
+// M2. All of them are additions.
 #[derive(Debug)]
 pub struct Ctx<'a> {
     now: Nanos,
@@ -112,7 +121,10 @@ impl Ctx<'_> {
     /// [`on_timer`](Module::on_timer) at `at`. Of several requests in one
     /// call the earliest is kept; the module asks again from `on_timer` if
     /// it needs a later one.
-    // TODO(interface-questions Q12): proposed; not in the spec.
+    ///
+    /// There is one pending deadline for each pair of module instance and
+    /// scope instance (rule, process, host or flow), and the engine keeps
+    /// them all, so a module needs no timer logic of its own.
     pub fn wake_at(&mut self, at: Nanos) {
         self.wake_at = Some(self.wake_at.map_or(at, |earlier| earlier.min(at)));
     }
@@ -129,8 +141,6 @@ impl Ctx<'_> {
 /// textual form: a duration arrives as nanoseconds, a rate as bits per
 /// second and a probability as a fraction, whatever notation the user
 /// wrote.
-// TODO(interface-questions Q14): the spec names `Value` and does not
-// define it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
@@ -177,11 +187,11 @@ impl core::error::Error for ParamError {}
 ///
 /// It has no fields yet. The metrics of the specification's section 8
 /// (`matched`, `passed`, `dropped`, `held` and so on, in packets and bytes)
-/// are added with the first module in M1.
-// TODO(interface-questions Q14): the spec names `ModuleStats` and does not
-// define it.
+/// are added with the first module in M1, as public fields: a module
+/// writes the ones it counts and `..ModuleStats::default()` for the rest.
+// TODO(interface-questions Q14): decided to be one fixed struct; its
+// fields arrive in M1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
 pub struct ModuleStats {}
 
 #[cfg(test)]
@@ -189,30 +199,26 @@ mod tests {
     use smallvec::smallvec;
 
     use super::{Ctx, Module, ModuleStats, ParamError, Value, Verdict};
-    use crate::{Nanos, Outbox, Packet, PacketMeta};
+    use crate::{Nanos, Packet, PacketMeta};
 
-    /// A module that holds one packet for a fixed time, to show that the
-    /// drafted trait can be implemented and used as a trait object.
+    /// A module that queues every packet and asks to be woken after a fixed
+    /// time, to show that the drafted trait can be implemented and used as
+    /// a trait object. It keeps no packet: the engine owns the queue.
     #[derive(Default)]
-    struct HoldOne {
+    struct QueueAll {
         hold: Nanos,
-        held: Option<Packet>,
+        timers: u32,
     }
 
-    impl Module for HoldOne {
-        fn on_packet(&mut self, pkt: &mut Packet, ctx: &mut Ctx<'_>) -> Verdict {
-            if self.held.is_some() {
-                return Verdict::Pass;
-            }
-            self.held = Some(pkt.take());
+    impl Module for QueueAll {
+        fn on_packet(&mut self, _pkt: &mut Packet, ctx: &mut Ctx<'_>) -> Verdict {
             ctx.wake_at(ctx.now().saturating_add(self.hold));
             Verdict::Queued
         }
 
-        fn on_timer(&mut self, _ctx: &mut Ctx<'_>, out: &mut Outbox) {
-            if let Some(packet) = self.held.take() {
-                out.push_packet(packet);
-            }
+        fn on_timer(&mut self, ctx: &mut Ctx<'_>) {
+            self.timers += 1;
+            ctx.wake_at(ctx.now().saturating_add(self.hold));
         }
 
         fn set_param(&mut self, path: &str, value: &Value) -> Result<(), ParamError> {
@@ -249,28 +255,28 @@ mod tests {
     }
 
     #[test]
-    fn a_module_can_keep_a_packet_and_release_it_from_its_timer() {
-        let mut module: Box<dyn Module> = Box::new(HoldOne::default());
+    fn a_module_queues_a_packet_without_keeping_it() {
+        let mut module: Box<dyn Module> = Box::new(QueueAll::default());
         assert_eq!(module.set_param("hold", &Value::Duration(Nanos::new(300))), Ok(()));
 
         let mut packet = Packet::from_bytes(&[1, 2, 3], PacketMeta::default());
         let mut ctx = Ctx::new(Nanos::new(1_000));
         assert!(matches!(module.on_packet(&mut packet, &mut ctx), Verdict::Queued));
-        assert!(packet.is_empty(), "the module took the packet");
+        assert_eq!(packet.bytes(), [1, 2, 3], "the packet stays with the engine");
         assert_eq!(ctx.requested_wake(), Some(Nanos::new(1_300)));
 
-        let mut outbox = Outbox::new();
         let mut ctx = Ctx::new(Nanos::new(1_300));
-        module.on_timer(&mut ctx, &mut outbox);
-        assert_eq!(outbox.packets()[0].bytes(), [1, 2, 3]);
+        module.on_timer(&mut ctx);
+        assert_eq!(ctx.requested_wake(), Some(Nanos::new(1_600)), "it asks again from its timer");
         assert_eq!(module.stats(), ModuleStats::default());
     }
 
     #[test]
     fn set_param_reports_what_is_wrong() {
-        let mut module = HoldOne::default();
+        let mut module = QueueAll::default();
         assert_eq!(module.set_param("hold", &Value::Bool(true)), Err(ParamError::WrongType));
         assert_eq!(module.set_param("rate", &Value::Number(0.5)), Err(ParamError::UnknownPath));
+        assert_eq!(module.timers, 0);
         assert_eq!(
             ParamError::OutOfRange.to_string(),
             "value outside the range this parameter accepts"
@@ -280,10 +286,8 @@ mod tests {
     #[test]
     fn the_default_timer_does_nothing() {
         let mut module = PassAll;
-        let mut outbox = Outbox::new();
         let mut ctx = Ctx::new(Nanos::ZERO);
-        module.on_timer(&mut ctx, &mut outbox);
-        assert!(outbox.is_empty());
+        module.on_timer(&mut ctx);
         assert_eq!(ctx.requested_wake(), None);
     }
 
@@ -298,11 +302,50 @@ mod tests {
     }
 
     #[test]
-    fn emit_carries_packets_inline() {
-        let duplicate = Packet::from_bytes(&[7], PacketMeta::default());
-        let verdict = Verdict::Emit(smallvec![duplicate]);
-        let Verdict::Emit(packets) = verdict else { panic!("not Emit") };
-        assert_eq!(packets.len(), 1);
-        assert!(!packets.spilled(), "up to two packets need no allocation");
+    fn emit_and_replace_carry_packets_inline() {
+        let packet = |byte| Packet::from_bytes(&[byte], PacketMeta::default());
+        let Verdict::Emit(packets) = Verdict::Emit(smallvec![packet(7), packet(8)]) else {
+            panic!("not Emit")
+        };
+        assert_eq!(packets.len(), 2);
+        assert!(!packets.spilled(), "two packets need no allocation");
+
+        let mut reset = packet(9);
+        reset.mark_forged();
+        let Verdict::Replace(replies) = Verdict::Replace(smallvec![reset, packet(10)]) else {
+            panic!("not Replace")
+        };
+        assert!(replies[0].is_forged());
+        assert!(!replies.spilled(), "two packets need no allocation");
+    }
+
+    #[test]
+    fn a_module_marks_what_it_changes_and_what_it_forges() {
+        /// Changes the first byte and answers with a forged packet.
+        struct Tamper;
+        impl Module for Tamper {
+            fn on_packet(&mut self, pkt: &mut Packet, _ctx: &mut Ctx<'_>) -> Verdict {
+                if let Some(first) = pkt.bytes_mut().first_mut() {
+                    *first ^= 0xFF;
+                }
+                let mut reply = Packet::from_bytes(&[0], *pkt.meta());
+                reply.mark_forged();
+                Verdict::Emit(smallvec![reply])
+            }
+            fn set_param(&mut self, _path: &str, _value: &Value) -> Result<(), ParamError> {
+                Err(ParamError::UnknownPath)
+            }
+            fn stats(&self) -> ModuleStats {
+                ModuleStats::default()
+            }
+        }
+
+        let mut packet = Packet::from_bytes(&[0x0F], PacketMeta::default());
+        let verdict = Tamper.on_packet(&mut packet, &mut Ctx::new(Nanos::ZERO));
+        assert_eq!(packet.bytes(), [0xF0]);
+        assert!(packet.is_modified(), "the engine learns of the change from the mark");
+        assert!(!packet.is_forged());
+        let Verdict::Emit(emitted) = verdict else { panic!("not Emit") };
+        assert!(emitted[0].is_forged());
     }
 }

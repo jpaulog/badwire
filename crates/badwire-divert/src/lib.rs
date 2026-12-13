@@ -14,15 +14,15 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-// Every open design choice in this crate is marked
-// `TODO(interface-questions Qn)`, where `Qn` is a question in
-// `docs/findings/interface-questions.md`.
-// TODO(interface-questions Q30): which of this crate's types are
-// `#[non_exhaustive]` is a proposal.
+// The design choices behind this crate's traits are decided in
+// `docs/findings/interface-questions.md`. A `TODO(interface-questions Qn)`
+// marks a part of decision `Qn` that a later milestone builds.
 
 mod backend;
 mod process;
 pub mod sim;
 
-pub use backend::{BackendError, PacketBackend, Recv};
+pub use backend::{
+    BackendControl, BackendError, PacketBackend, PacketReceiver, PacketSender, Recv, SendOutcome,
+};
 pub use process::{EndpointEvent, EndpointEventKind, EndpointOwner, ProcessEvent, ProcessSource};

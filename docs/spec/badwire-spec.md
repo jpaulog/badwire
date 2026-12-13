@@ -109,10 +109,10 @@ Clients send JSON-RPC to the service. Only the service opens WinDivert handles, 
 ### Packet path
 
 1. **Capture.** A reader thread calls `WinDivertRecvEx` in batches on a NETWORK-layer handle. The handle's filter is compiled from the active rules, so traffic no rule can match never leaves the kernel.
-2. **Classify.** Each packet is parsed once, attached to a flow record, annotated with process and hostname where known, and matched against rules in priority order.
-3. **Impair.** The claiming rule's module chain runs. Each module returns pass, drop, hold until time T, mutate, or emit extra packets (duplicates, forged RST, ICMP or DNS replies).
-4. **Schedule.** Held packets enter a min-heap keyed by release time.
-5. **Reinject.** The engine thread wakes at each deadline and calls `WinDivertSendEx` in batches. Mutated packets get fresh checksums.
+2. **Classify.** Each packet is parsed once, attached to a flow record, annotated with process and hostname where known, and matched against rules in priority order. The parsed layout is stored with the packet. A diverted packet that does not parse passes unmodified, and `unparsed_passed` counts it.
+3. **Impair.** The claiming rule's module chain runs. Each module returns a verdict: pass, drop, hold until time T, queue, emit extra packets (duplicates or forged replies), or replace the packet with forged ones (RST, ICMP or DNS replies). A module changes a packet in place, which sets the packet's "modified" mark; there is no verdict for it. A packet a module lets go, after a hold, from its queue or as a duplicate, continues at the next module. A forged packet carries a "forged" mark and goes straight to the wire.
+4. **Schedule.** Held packets enter a min-heap keyed by release time, and queued packets enter the queue the engine keeps for that module and scope. The engine stamps every packet with a sequence number at ingest. Wherever it orders packets, the sequence number decides between equal times, so no output depends on a container's internal order.
+5. **Reinject.** The engine thread wakes at each deadline and calls `WinDivertSendEx` in batches. Packets marked as modified get fresh checksums.
 6. **Account.** Counters, histograms, the flow table and the event log update. Optional pcapng taps sit before step 3 and after step 5.
 
 ### Engine contract
@@ -125,8 +125,9 @@ pub struct Engine { /* rules, flows, queues, rng streams, stats */ }
 impl Engine {
     pub fn new(cfg: EngineConfig, seed: u64) -> Self;
 
-    /// Feed one captured packet. Never blocks.
-    pub fn ingest(&mut self, pkt: Packet, meta: PacketMeta, now: Nanos);
+    /// Feed one captured packet, which carries its capture metadata.
+    /// Never blocks.
+    pub fn ingest(&mut self, pkt: Packet, now: Nanos);
 
     /// Feed a side-band event: flow opened or closed, process started or
     /// exited, DNS answer observed.
@@ -135,33 +136,51 @@ impl Engine {
     /// Earliest time at which poll() will have work, if any.
     pub fn next_deadline(&self) -> Option<Nanos>;
 
-    /// Drain everything due at `now`: packets to send and events to log.
+    /// Drain everything due at `now`: packets to send, spent packets,
+    /// events to log and requests to the host.
     pub fn poll(&mut self, now: Nanos, out: &mut Outbox);
 
     /// Apply one control-plane change, atomically, between packets.
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError>;
+
+    /// Fill `out` with the current statistics. Allocates nothing.
+    pub fn snapshot(&self, now: Nanos, out: &mut Stats);
 }
 ```
 
 Rules for `badwire-core`:
 
-- No OS calls: no clocks, threads, sockets, files or global random source.
+- No OS calls: no clocks, threads, sockets, files or global random source. The crate is `no_std` with `alloc`, so the compiler enforces this.
 - Time is a `u64` nanosecond count supplied by the caller. Production uses `QueryPerformanceCounter`; tests use a counter.
+- **Time.** `now` is the time of the call. Time never runs backwards inside the engine: if the host passes a `now` smaller than an earlier one, the engine uses the largest value it has seen, and it never panics. A capture timestamp or event timestamp is at most `now`; a later one is treated as `now`. A delay runs from the capture timestamp.
 - Randomness comes from per-rule, per-module ChaCha8 streams derived from the run seed. The same seed and packet order give the same decisions.
-- A control change takes effect between packets, never part-way through a module chain.
-- `Packet` owns its bytes in a pooled buffer; modules mutate in place and never allocate per packet on the hot path.
+- Hash maps use a keyed hasher, because remote hosts choose the addresses and ports that key the flow table. The key is a field of `EngineConfig`: the host fills it from the operating system's random source, and tests fix it. No decision and no output depends on the iteration order of a hash map.
+- A control change takes effect between packets, never between two modules within one engine call. A parameter change keeps the chain: a held packet that resumes sees the parameters then in force. A structural change to a rule's chain (a module added, removed, replaced or moved) ends the old chain, and its held packets are released at once, in order, straight to the wire. No packet runs on two versions of a chain.
+- `Packet` owns its bytes in a pooled buffer and carries its capture metadata; modules mutate in place and never allocate per packet on the hot path.
+- **Buffer flow.** The host owns the spare buffers; `badwire-core` has no shared pool. Every buffer the engine no longer needs comes back through `Outbox` as a spent packet, whether its packet was dropped, discarded or replaced. The engine keeps a small reserve of spares for duplicates and forged packets, sized in `EngineConfig` and refilled from its own spent packets. With the reserve empty a module cannot emit, and a counter says so. The host returns buffers from the engine thread to the capture thread over the return ring (Threads, below).
+- **Requests.** Where the engine needs something only the host can do, `poll` hands a request to the host in `Outbox`, and the host answers through `notify`. The first kind asks for the owner of an endpoint (section 5). The engine never waits for an answer without a time limit of its own.
+- **Commands.** `Command` is a typed enum with one variant per engine-level change, and `Reply` carries the new generation number.
+  - `Batch` holds several commands. They are validated first and applied whole or not at all; it carries `rule.transaction`.
+  - `Pause`: every packet passes unmodified, held packets are released at once in order, and rules, their state and their `ttl` stay. The `ttl` keeps running, so a paused rule still expires.
+  - `ReleaseHeld` releases every held packet at once, in order, straight to the wire, and keeps rules and state. `Pause` includes it. Before the system suspends the host sends `Pause`, so that nothing is held again before sleep (section 10).
+  - `StopAll { discard }` removes every rule. `discard` applies to packets still held; a packet that has left its chain and only waits for the next `poll` is sent in either case.
+- `EngineConfig` holds `classify_grace`, the held-packet cap, the overload policy and threshold, the size of the reserve and the hash key.
 
 ### Threads in `badwired`
 
 | Thread | Work |
 | --- | --- |
-| Capture | `WinDivertRecvEx` batches; parses headers; pushes into a bounded single-producer ring |
-| Engine | Sole owner of `Engine`. Waits on the ring and a high-resolution timer set to `next_deadline()`; ingests, polls, sends |
-| Tracker | Reads SOCKET and FLOW layer events; feeds `notify()` through the same ring |
+| Capture | `WinDivertRecvEx` batches; parses headers; pushes into the capture ring; takes spare buffers from the return ring |
+| Engine | Sole owner of `Engine`. Waits on the capture ring, the tracker ring and a high-resolution timer set to `next_deadline()`; merges the two rings by timestamp, taking a process event before a packet at equal instants; ingests, polls, sends; pushes spent buffers into the return ring |
+| Tracker | Reads SOCKET and FLOW layer events; feeds `notify()` through the tracker ring |
 | Control | Async runtime for the API, scenario runner and leases; sends `Command`s to the engine thread |
 | Tap writer | Writes pcapng and the event log from a lossy bounded queue, so disk stalls never delay packets |
 
-Statistics are published as immutable snapshots swapped atomically, so readers never lock the data path.
+The threads share three rings, each bounded and with a single producer: the capture ring (capture thread to engine thread, packets), the tracker ring (tracker thread to engine thread, side-band events) and the return ring (engine thread to capture thread, spare buffers). The return ring can hold every buffer the pool may have, so the engine thread never waits on it.
+
+Statistics are published as immutable snapshots swapped atomically, so readers never lock the data path. The host owns two `Stats` values: the engine thread fills the spare one with `snapshot`, and the two are swapped. A snapshot covers rules, modules and groups. The flow table is read through a paged query of its own, so a snapshot's cost does not grow with the number of flows.
+
+The engine thread reads time and waits through a small clock trait in `badwire-divert`, so one host loop runs in production and over the simulated backends (section 12).
 
 ## 3. WinDivert integration
 
@@ -204,17 +223,42 @@ The Data handle's filter is the OR of every enabled rule's packet-level predicat
 - Packet-level predicates are protocol, addresses, ports, direction, interface and raw filter text. Process, hostname and schedule conditions are evaluated in user mode.
 - A rule with only process or hostname conditions contributes `true` for its protocols. Section 5 covers the cost.
 - Exemptions always exclude the control port and the protected ports (section 10).
-- When rules change, the service opens a new handle with the new filter, then shuts the old one down for receive, drains it and closes it. A handle is reopened only when the compiled filter text changes. Packets the engine still holds are sent through the new handle.
+- `badwire-core` states what to capture as a backend-neutral scope: the rules' packet-level predicates, the exemption list, whether forwarded traffic is wanted, and raw filter text. The backend's control part takes it with `set_capture`. The WinDivert backend renders the scope to filter text itself.
+- The exemption list must hold in the kernel. A backend that cannot keep exempted traffic from being diverted refuses the scope with an error. A backend with a weaker filter may capture more than the rule predicates ask for, never more than the exemptions allow. More traffic then passes through user mode, which is the price of a fallback backend; the WinDivert backend renders the predicates exactly. The engine's own evaluator still decides which packets a rule claims.
+- `set_capture` is atomic: if it fails, the previous scope stays in force. If there was none, nothing is captured.
+- When rules change, the WinDivert backend's `set_capture` opens a new handle with the new filter and shuts the old one down for receive. The receiving part drains the old handle and goes on with the new one, and the old handle is closed once it is drained. A handle is reopened only when the compiled filter text changes. Packets the engine still holds are sent through the new handle.
 - `badwire-core` has its own evaluator for the WinDivert filter language, so rules can be matched in tests with no driver. A VM test compares it with `WinDivertHelperEvalFilter` on random packets.
 
 ### Capture and reinjection rules
 
 - The capture timestamp in `WINDIVERT_ADDRESS` is the packet's arrival time for the engine. Delay is measured from capture, not from when user mode ran.
-- The captured address is kept with the packet and reused on send. Direction, interface indexes and the loopback flag are never rebuilt.
+- The packet carries its capture metadata in backend-neutral form: capture time, direction, loopback and forwarded flags, interface indexes, checksum flags and an opaque token the backend owns. The backend restores the address from this metadata on send. Direction, interface indexes and the loopback flag are kept as captured and never rebuilt.
+- The `Impostor` flag marks a packet that another driver injected, and WinDivert uses it to mitigate reinjection loops. The engine does not see it: the WinDivert backend carries it in the token and restores it on send.
 - Unmodified packets are sent as captured, with their checksum flags untouched.
 - Modified packets get checksums recomputed by `badwire-packet`, except in `corrupt` mode with `checksum: keep`.
-- Forged packets (RST, ICMP, DNS replies) copy interface indexes from the packet that triggered them.
+- Duplicated and forged packets (RST, ICMP, DNS replies) copy the whole metadata of the packet that triggered them, token included, and change only what differs, such as the direction.
 - On graceful stop, held packets are released at once in order. `--discard` drops them instead.
+
+### Backend parts
+
+A `PacketBackend` is used through three parts, so the compiler enforces that one thread receives and one sends, and neither needs a lock on the data path.
+
+- The receiving part belongs to the capture thread and the sending part to the engine thread. WinDivert packs a batch into one contiguous buffer, and each part keeps its own as plain state.
+- The control part can be called from any thread, also while the other parts block. It takes the capture scope and has two ways to stop, each defined by its effect and not by a WinDivert call:
+  - `shutdown` stops capturing new packets. Receiving hands over what is queued and then reports that the backend is closed. It serves a graceful stop. Inside `set_capture`, the WinDivert backend stops its old handle the same way, and receiving goes on from the new one.
+  - `abort` ends diversion: when it returns, traffic flows as if the backend did not exist. It may be called while a receive or a send blocks, and packets still inside the backend may be lost. Dropping every part has the same effect. The call cannot fail. The watchdog bounds it all the same: if `abort` has not returned within 1 s, the process exits (section 10).
+- A packet the driver refuses on send never holds back the rest of its batch. The backend skips it, sends the others and reports how many it refused; `send_refused` counts them. A send fails as a whole only when the backend can no longer send, for example after `abort`.
+- If the backend fails as a whole, the host ends diversion. A receive or send error other than a too-small buffer, or a data-path thread that ends without being asked to, makes the host call `abort` (section 10).
+- The WinDivert documentation does not say whether `WinDivertShutdown` or `WinDivertClose` ends diversion, whether traffic flows while a handle that was shut down is drained, nor what one invalid packet does to a `WinDivertSendEx` batch. M1 tests all three in the VM (T-SAFE-4, T-SEND-1), and shows that `abort` restores traffic, before anything else builds on the backend.
+
+### Buffer sizes
+
+- Buffers come in two sizes: 2,048 bytes, and `MAX_PACKET_LEN`, which is 65,575 bytes, the largest packet WinDivert delivers (`WINDIVERT_MTU_MAX` in `windivert.h` on WinDivert's master branch). M1 confirms the value against the pinned release and in the VM.
+- The held-packet cap (section 11) counts buffer capacity.
+- The capture loop receives into small buffers. A receive reports a buffer as too small only if it is smaller than `MAX_PACKET_LEN`; the loop then retries with a large one. The retry costs no system call, because the packet waits in the backend's own batch buffer. With offload on, large packets are routine (Large segments, below), so M1's baseline measures this path.
+- The host's pool grows in chunks, never per packet, up to a limit a little above the held-packet cap, so the cap is normally reached first. M1 fixes the numbers.
+- **Last spare.** The capture thread keeps one spare of each size in reserve. When the pool cannot supply another, because it is at its limit or memory is short, the thread receives into the reserved spare and marks the packet "pass only". The engine never holds, queues or drops such a packet: it passes it unmodified at once, `buffer_bypass` counts it, and the buffer returns with the next `poll`. The capture thread therefore waits at most one turn of the engine thread for its reserve, and the watchdog bounds that turn (section 10). Running out of buffers lets traffic through unimpaired; it never blocks it.
+- A packet that does not fit a buffer of `MAX_PACKET_LEN` bytes cannot be a valid IP packet. The backend discards it and `oversize_dropped` counts it, before and after shutdown. So every receive loop and every drain loop ends.
 
 ### Large segments
 
@@ -417,16 +461,17 @@ Faults can apply to one application while every other process on the device keep
 #### How ownership is resolved
 
 1. The tracker reads SOCKET and FLOW events. Each carries a process ID, protocol, local and remote address and port, and a timestamp.
-2. It maintains an endpoint table from protocol, local address and local port (and the remote pair once known) to the owning process. Bind and listen events register a local port before the first packet exists.
+2. The tracker passes them to the engine as side-band events, each with the kind of operation: bind, listen, connect, accept or established. The engine maintains the endpoint table from protocol, local address and local port (and the remote pair once known) to the owning process, so that the order of events and packets is decided in one place and tested in tier 1. Bind and listen events register a local port before the first packet exists.
 3. When the first process rule is enabled, the table is seeded from the system's owner-PID tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`) for IPv4 and IPv6, because the FLOW layer does not report flows older than its handle.
-4. A process ID is resolved once to an identity: image path, command line, parent, user, session, package and services. The identity is cached under PID plus creation time, and a process handle is held to detect exit.
+4. A process ID is resolved once to an identity: image path, command line, parent, user, session, package and services. The identity is cached under PID plus creation time, and a process handle is held to detect exit. `process_start` means first seen by the tracker: at the process's first socket operation, or in the seed of step 3. The host feeds the engine a process's start event before the first flow event that names the process.
 5. Each new flow is classified once against all process selectors. The verdict is cached in the flow record, so the per-packet cost is one hash lookup.
-6. If a packet arrives for a flow with no known owner while a process rule is enabled, the engine holds it for up to `classify_grace` (default 5 ms) and orders it against tracker events by capture timestamp. On timeout it queries the owner-PID table directly. If the owner is still unknown, the packet matches no process selector and passes; `unclassified_passed` counts these.
+6. If a packet arrives for a flow with no known owner while a process rule is enabled, the engine holds it for up to `classify_grace` (default 5 ms) and orders it against tracker events by capture timestamp. On timeout it asks the host for the owner through a request in `Outbox` (section 2). The host queries the owner-PID table on the tracker thread and answers through `notify`, and the engine waits one more `classify_grace` for the answer. If the owner is still unknown, the packet matches no process selector and passes; `unclassified_passed` counts these.
 
 #### Guarantees
 
 - Packets of non-matching processes are never dropped, modified or reordered. Their only cost is one user-mode round trip.
 - A process selector that matches nothing is not an error; the rule waits for a matching process.
+- A process field that cannot be read, as for a protected process, never causes impairment: a selector that includes does not match on it, and an `exclude` selector on it does exclude. A counter and `badwire explain` say when this happened.
 - When a matched process exits, its flows and state are released and a `process_exit` event is emitted.
 
 #### Capture cost
@@ -806,7 +851,7 @@ Metrics exist per rule, per module and per direction, with roll-ups per group, p
 | `applied_delay` | Histogram | Delay the engine intended per packet |
 | `release_lateness` | Histogram | Actual release time minus scheduled time: the tool's own timing error |
 | `user_mode_latency` | Histogram | Capture to reinjection for packets that passed untouched |
-| `overload_bypass`, `unclassified_passed`, `script_errors`, `tap_dropped` | Counters | Health; any non-zero value is flagged in reports |
+| `overload_bypass`, `unclassified_passed`, `unparsed_passed`, `oversize_dropped`, `buffer_bypass`, `send_refused`, `script_errors`, `tap_dropped` | Counters | Health; any non-zero value is flagged in reports |
 
 Histograms use log-linear buckets from 1 microsecond to 60 seconds.
 
@@ -826,6 +871,7 @@ Each flow records protocol, addresses and ports, owning process, hostname, inter
 - Captures are pcapng files with two interfaces: `pre` holds packets as captured and `post` holds them as reinjected. Wireshark then shows both sides of every fault.
 - Each packet carries a comment with the rule, the verdict and the owning process.
 - A dropped packet appears on `pre` only, commented `dropped by <rule>/<module>`.
+- A modified packet appears on `pre` as captured. The planned mechanism, built in M6: while a capture runs, the engine keeps a copy of a packet's captured bytes at its first modification and hands it back with the packet and a note (rule, module, verdict). Only modified packets cost a copy.
 - `mark` actions are written as a comment on the next packet and as an event.
 - Options: `--rule`, `--group`, `--snaplen`, `--max-size`, `--ring <files>`.
 
@@ -876,17 +922,22 @@ The tool can cut a machine off its network, so it fails open, limits its own bla
 | --- | --- |
 | Service crashes or is killed | Its WinDivert handles close with the process and diversion stops. Packets held in user mode are lost, which the network sees as one short loss burst |
 | Client disconnects | Its lease ends, its non-detached rules are removed and their held packets are released |
-| Rule outlives its `ttl` | The rule is removed. Default `ttl` is 30 minutes; `--no-ttl` must be given explicitly |
+| Rule outlives its `ttl` | The rule is removed and its held packets are released. Default `ttl` is 30 minutes; `--no-ttl` must be given explicitly |
+| A rule's hold on its packets ends | The engine owns every held packet, in its heap and in the queues it keeps for modules, so releasing never depends on module code. It releases a rule's held packets at once, in order, straight to the wire, when the rule is removed for any reason (`stop`, `rule.remove`, `ttl`, a lost client, an expired lease), disabled, paused or structurally changed (section 2), when the system suspends, and for a flow, process or target member whose per-scope state ends. In order means by capture time, and by the engine's sequence number where capture times are equal. With `--discard` the packets are dropped instead, and their buffers return to the host |
 | Remote controller goes silent | TCP leases need a heartbeat every 2 s and expire after 10 s, because a blackholed controller cannot send `stop` |
-| Engine falls behind | Packets bypass the chain unmodified and `overload_bypass` counts them. `overload: drop` is the alternative |
-| Held-packet memory cap reached | New packets for the full queue are tail-dropped and counted |
-| Engine thread unresponsive for 2 s | A watchdog closes the Data handle and logs `panic_stop` |
-| System suspends | Held packets are released before sleep; rules resume on wake |
+| Engine falls behind | The engine measures its lag at ingest as the current time minus the capture time. Above `overload_lag` (default 20 ms, to be confirmed against M1's baseline) packets bypass the chain unmodified and `overload_bypass` counts them; the engine returns to normal when the lag falls below half the threshold. `overload: drop` is the alternative. When the capture ring is full the capture thread waits, and the driver drops what it has queued for longer than its queue time; the bypass keeps the engine fast enough to empty the ring |
+| Held-packet memory cap reached | New packets for the full queue are tail-dropped and counted. The engine counts the cap itself, over its heap and every queue, as buffer capacity |
+| A captured packet fits no small buffer | The capture loop retries with a buffer of the largest size. A packet larger than that is discarded by the backend and `oversize_dropped` counts it (section 3) |
+| The host runs out of spare buffers | Traffic passes unimpaired; it is never blocked. The capture thread receives into the spare it keeps in reserve and marks the packet "pass only"; the engine passes it unmodified at once and `buffer_bypass` counts it. The thread waits at most one turn of the engine thread for that spare (section 3, Buffer sizes) |
+| The driver refuses a packet on send | The backend skips it and sends the rest of its batch; `send_refused` counts it (section 3) |
+| A data-path thread unresponsive for 2 s | A watchdog watches the engine thread, and the capture thread whenever it is not waiting inside a receive. It calls the backend's `abort`, which ends diversion when it returns (section 3), and logs `panic_stop`. If `abort` has not returned within 1 s, the watchdog ends the process, which stops diversion as in the first row. The watchdog is part of every host that diverts traffic, the standalone host of M1 included |
+| A data-path thread ends without being asked to, or a receive or send fails as a whole | The host calls `abort` and logs `panic_stop`, as when a thread is unresponsive |
+| System suspends | No packet is held across sleep. Before sleep the host pauses the engine, so every held packet is released and every packet passes (section 2, `Pause`). This pause is the host's own: a resume that a client, a scenario or a script asks for before wake takes effect on wake. Rules resume on wake, unless the user had paused them |
 | Reboot | No rule survives a restart of the service, by design. For a permanently impaired lab machine or gateway, the documentation gives a startup-task recipe that runs a detached scenario at boot |
 
 ### Blast-radius limits
 
-- **Protected ports.** RDP (3389), SSH (22), WinRM (5985, 5986) and the tool's own control port are excluded in the driver filter itself. `--allow-protected` overrides this per rule.
+- **Protected ports.** RDP (3389), SSH (22), WinRM (5985, 5986) and the tool's own control port are excluded in the driver filter itself. `--allow-protected` overrides this per rule. The exemptions hold in the kernel: a backend that cannot keep exempted traffic from being diverted refuses to capture (section 3). As a second line of defence, the engine lets no rule impair a packet that matches the exemption list, whatever the backend delivered. The one exception is a rule given `--allow-protected`: the filter then admits those ports, and the engine still shields them from every other rule.
 - **Device-wide rules** need `--all-traffic`.
 - **Disconnect-class faults** (`blackhole`, `outage`, adapter actions) on non-loopback traffic ask for confirmation in an interactive terminal unless `--yes` is given.
 - **Panic stop** is available as `badwire stop`, the tray icon, the global hotkey, `engine.stop_all`, and stopping the Windows service.
@@ -971,7 +1022,7 @@ Tests run at two tiers: deterministic tests on any OS with no driver, and driver
 | Kind | Covers | Tooling |
 | --- | --- | --- |
 | Unit | Each module on the virtual clock; scheduler; parsers; filter evaluator; timeline compiler | `cargo nextest` |
-| Property | Packets are conserved; flow order holds under `keep_order`; a token bucket never exceeds rate times time plus burst; nothing is released before its deadline; equal seeds give equal output | proptest |
+| Property | Packets are conserved, also across rule removal, pause and structural change; flow order holds under `keep_order`; a token bucket never exceeds rate times time plus burst; nothing is released before its deadline; equal seeds give equal output | proptest |
 | Statistical | Delay distributions (Kolmogorov-Smirnov), loss-model stationary rate and mean burst length, correlation | Fixed seeds; tolerances derived from sample size |
 | Golden trace | pcap in, scenario and seed, pcap and event log out | Snapshot files |
 | Simulated service | The whole service, scenario runner, Lua and API over a fake packet backend and a fake process table | `SimBackend`, `SimProcessSource` |
@@ -1063,6 +1114,8 @@ How the tool behaves (task M0-07):
 | T-SAFE-1 | Service killed during a blackhole | Connectivity returns within 1 s |
 | T-SAFE-2 | Device-wide blackhole with `--all-traffic` | An SSH session from the host to the VM survives |
 | T-SAFE-3 | Rule `ttl`, remote lease expiry, engine watchdog | Each restores normal traffic and logs why |
+| T-SAFE-4 | Backend `abort`, and a kill of the standalone process, each while packets are diverted and none is reinjected; `shutdown` followed by a drain under load | Connectivity returns within 1 s after `abort` and after the kill. During and after the drain traffic flows, and every packet queued before the `shutdown` is received |
+| T-SEND-1 | A send batch with one packet the driver refuses | Every other packet of the batch is delivered exactly once; `send_refused` counts one |
 | T-MATRIX | Core tests across IPv4 and IPv6, TCP and UDP, loopback and the internal-switch adapter, up and down | All cells pass |
 | T-OFFL-1 | Core tests with offload on and off | Bandwidth accuracy holds in both; loss granularity matches the documentation |
 | T-PERF-1 | Section 11 targets | Each target met or the table revised with a recorded reason |
@@ -1104,7 +1157,7 @@ M2 and M3 can be built in parallel once M1 is done, as can M4 and M5, and M7 and
 | Milestone | Delivers | Exit gate |
 | --- | --- | --- |
 | M0 Foundations | Cargo workspace and crates; commit gate; `AGENTS.md`; `badwire-packet`; `badwire-probe`; `SimBackend`; `xtask vm-setup` and `vm-test` | Tier 1 gate green; T-DRV-1; T-DRV-2 decided |
-| M1 Core data path | WinDivert FFI; capture and send loops; engine with `delay`, random `loss` and `blackhole`; high-resolution timer; `badwire apply --standalone`; minimal API (`hello`, `rule.add`, `rule.remove`, `stats.snapshot`) | T-PASS-1, T-DELAY-1 for fixed delay, T-LOSS-1; baseline performance recorded |
+| M1 Core data path | WinDivert FFI; capture and send loops; engine with `delay`, random `loss` and `blackhole`; high-resolution timer; `badwire apply --standalone` with the watchdog, the fail-open rules of the host loop and the protected-port exemptions of section 10; minimal API (`hello`, `rule.add`, `rule.remove`, `stats.snapshot`) | T-PASS-1, T-DELAY-1 for fixed delay, T-LOSS-1, T-SAFE-4, T-SEND-1; baseline performance recorded |
 | M2 Packet-level modules | Remaining timing, loss, rate, ordering, corruption and rewrite modules; `when` conditions; filter-language evaluator; seeded streams; golden traces | T-FILT-1, T-DELAY-1, T-LOSS-2, T-BW-1, T-BW-2, T-ORD-1, T-CORR-1, T-MATRIX, T-PERF-1; targets table revised |
 | M3 Service and API | `badwired`; full JSON-RPC API and schema; leases; rule priorities and transactions; metrics and events; `ttl`, protected ports, watchdog, panic stop; complete CLI | T-API-1, T-SAFE-1, T-SAFE-2, T-SAFE-3 |
 | M4 Connection, DNS and MTU faults | Flow table with TCP state; `reset`, `refuse`, `connect_timeout`, `icmp`, `idle_timeout`, `lifetime`, `mtu`, `dns`; hostname targets from DNS and TLS | T-CONN-1, T-IDLE-1, T-MTU-1, T-DNS-1 |
@@ -1123,11 +1176,12 @@ Each milestone starts with a short change that fixes its interfaces, so parallel
 ```rust
 pub trait Module: Send {
     /// Decide what happens to one packet. `ctx` gives the time, this module's
-    /// PRNG stream, per-scope state and counters.
+    /// PRNG stream, per-scope state, counters and queue.
     fn on_packet(&mut self, pkt: &mut Packet, ctx: &mut Ctx<'_>) -> Verdict;
 
-    /// Called when a deadline this module asked for is reached.
-    fn on_timer(&mut self, ctx: &mut Ctx<'_>, out: &mut Outbox) {}
+    /// Called when a deadline this module asked for with `ctx.wake_at` is
+    /// reached. The module releases, drops and forges packets through `ctx`.
+    fn on_timer(&mut self, ctx: &mut Ctx<'_>) {}
 
     /// Apply a live parameter change.
     fn set_param(&mut self, path: &str, value: &Value) -> Result<(), ParamError>;
@@ -1139,14 +1193,19 @@ pub enum Verdict {
     Pass,
     Drop,
     HoldUntil(Nanos),
-    /// The module keeps the packet and releases it from on_timer.
+    /// The engine appends the packet to this module's queue for the current
+    /// scope. The module releases it later through `ctx`.
     Queued,
     /// Pass, and also send these packets: duplicates or forged replies.
     Emit(SmallVec<[Packet; 2]>),
+    /// Drop this packet and send these forged packets in its place.
+    Replace(SmallVec<[Packet; 2]>),
 }
 ```
 
-Other frozen interfaces: `PacketBackend` and `ProcessSource` (M1), the rule and target schema (M3), `badwire-proto` message types (M3), the scenario schema (M6) and the Lua `badwire` table (M6).
+A module never keeps a packet. The engine owns every queue, so it can always release or drop what is held (section 10). There is one pending deadline for each pair of module instance and scope instance, and the engine keeps them all. The queue methods of `ctx` arrive with the first queueing module in M2, as additions.
+
+Other frozen interfaces: `PacketBackend` and the host clock trait (M1), `ProcessSource` (drafted in M1, frozen in M5 with its first Windows implementation), the rule and target schema (M3), `badwire-proto` message types (M3), the scenario schema (M6) and the Lua `badwire` table (M6).
 
 ### Working with agents
 

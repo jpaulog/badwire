@@ -6,7 +6,8 @@
 /// The engine never reads a clock. Its host passes the current time into
 /// every call, from `QueryPerformanceCounter` in production and from a
 /// counter in tests (specification, section 2). The clock's zero is the
-/// host's choice; the engine relies only on the clock never going backwards.
+/// host's choice. A host's clock should never go backwards; if it does,
+/// the engine keeps to the largest time it has seen.
 ///
 /// One type serves both for a point in time and for a length of time, as
 /// the specification's `HoldUntil(Nanos)` and its durations suggest. The
@@ -24,8 +25,6 @@
 /// assert_eq!(release.checked_sub(captured), Some(Nanos::from_micros(250)));
 /// assert_eq!(captured.checked_sub(release), None);
 /// ```
-// TODO(interface-questions Q2): a newtype, where the spec says "a u64
-// nanosecond count"; and one type for instants and durations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Nanos(u64);
 
