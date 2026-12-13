@@ -24,7 +24,7 @@ Three principles decided the cases where the proposal was changed:
 - **Every loop on a fail-open path ends.** Receiving cannot stall, a refused packet cannot block a batch, and the watchdog's call is defined by its effect (Q5, Q20, Q22).
 - **The compiler checks what it can.** One receiver and one sender by ownership, complete `match`es on events and commands, and `no_std` for the engine (Q9, Q20, Q30).
 
-No decision weakens the fail-open behaviour of §10. Five strengthen or complete it: Q5, Q19, Q20, Q22 and Q31.
+No decision weakens the fail-open behaviour of §10. Six strengthen or complete it: Q5, Q19, Q20, Q22, Q29 and Q31.
 
 | # | Decision | Against the proposal |
 | --- | --- | --- |
@@ -557,7 +557,7 @@ All four are `#[non_exhaustive]`.
 
 **Consequences.** The lookup is needed in M5, but `Outbox` is frozen in M1. Deciding now whether `Outbox` has a request list avoids an interface break in M5. The spec's step 6 needs a sentence about the second wait.
 
-**Decision: as proposed.** `Outbox` gains a list of requests to the host. The first kind asks for the owner of an endpoint; the host answers through `notify` from the tracker thread. The engine waits one more `classify_grace` for the answer and then passes the packet, counting `unclassified_passed`. The same list later carries classifier requests for Lua. §5 step 6 gains the sentence.
+**Decision: as proposed.** `Outbox` gains a list of requests to the host. The first kind asks for the owner of an endpoint; the host answers through `notify` from the tracker thread. The engine waits one more `classify_grace` for the answer and then passes the packet, counting `unclassified_passed`. The same list later carries classifier requests for Lua. §5 step 6 gains the sentence. There is no "owner unknown" event: a host that finds no owner sends nothing, the second `classify_grace` ends the wait, and the events stay the five of Q16.
 
 ### Q18. Which events does the engine emit?
 
@@ -631,7 +631,7 @@ All four are `#[non_exhaustive]`.
 - The control part has two ways to stop, each defined by its effect and not by a WinDivert call:
   - `shutdown`: stop capturing new packets. `recv` hands over what is queued and then reports `Closed`. Used for a graceful stop and inside `set_capture`.
   - `abort`: when it returns, diversion has ended. It may be called while `recv` or `send` blocks, and packets still inside the backend may be lost. This is what the watchdog of §10 calls. Dropping every part has the same effect.
-- The WinDivert documentation does not say whether `WinDivertShutdown` or `WinDivertClose` ends diversion. It does say (section 5.4 and 5.11) that a handle without `SNIFF` drops what it diverts and that unread packets are dropped after the queue time. So a stuck engine blocks traffic until `abort` works. M1 must show in the VM that `abort` restores traffic (T-SAFE-1, T-SAFE-3) before anything else builds on the backend.
+- The WinDivert documentation does not say whether `WinDivertShutdown` or `WinDivertClose` ends diversion. It does say (section 5.4 and 5.11) that a handle without `SNIFF` drops what it diverts and that unread packets are dropped after the queue time. So a stuck engine blocks traffic until `abort` works. M1 must show in the VM that `abort` restores traffic before anything else builds on the backend. That test is T-SAFE-4, a new entry in §12's catalog and in M1's exit gate; T-SAFE-1 and T-SAFE-3 stay in M3, where the service, `ttl` and leases exist.
 
 ### Q21. Who supplies the buffers `recv` fills?
 
@@ -667,7 +667,7 @@ All four are `#[non_exhaustive]`.
 - One neutral `BackendError` for every backend.
 - A packet the driver refuses never holds back the rest of its batch. The backend skips it, sends the others and reports how many it refused. The host counts them (`send_refused`).
 - `send` returns an error only when the backend as a whole can no longer send, for example after `abort`.
-- The draft's return type becomes `Result<SendOutcome, BackendError>`, where `SendOutcome` holds the number refused. The WinDivert documentation does not say what one invalid packet does to a `WinDivertSendEx` batch, so the WinDivert backend may have to resend a failed batch packet by packet to find the one at fault. M1 tests that in the VM and confirms or adjusts the type.
+- The draft's return type becomes `Result<SendOutcome, BackendError>`, where `SendOutcome` holds the number refused. The WinDivert documentation does not say what one invalid packet does to a `WinDivertSendEx` batch, so the WinDivert backend may have to resend a failed batch packet by packet to find the one at fault. M1 tests that in the VM (T-SEND-1, a new entry in §12's catalog and in M1's exit gate) and confirms or adjusts the type.
 
 ### Q23. What does `ProcessSource` deliver, and what does it leave out?
 
@@ -969,8 +969,7 @@ The decisions add no dependency. `Verdict::Replace` uses `smallvec`, which the f
 ## Not verified
 
 - Nothing here was run against a driver. The "Decisions" section says which WinDivert facts were checked against its documentation and which M1 must test in the VM. The check was made when the decisions were taken and was not repeated when they were applied to the draft. The statements about WinDivert in the older "Proposed answer" paragraphs come from memory.
-- The decision of Q20 names T-SAFE-1 and T-SAFE-3 for M1's test that `abort` restores traffic. §13's milestone table has both in M3's exit gate, T-SAFE-1 is "Service killed during a blackhole", and T-SAFE-3 needs `ttl` and leases, which M3 builds. §12's catalog has no ID for a test of `abort` alone, of `shutdown`, or of a refused packet in a `WinDivertSendEx` batch. The spec's "Backend parts" therefore states the M1 test without an ID, and no ID or exit-gate entry was added. This needs a decision.
-- §10's row "Service process dies or is killed" says "Its WinDivert handles close with the process and diversion stops". The decision of Q20 says the WinDivert documentation does not state which call ends diversion, so M1's VM test covers that sentence too. The row was not edited.
-- `AGENTS.md` still states the control-change rule in its old wording ("never part-way through a module chain"), where §2 now says "never between two modules within one engine call". `AGENTS.md` is outside this task's scope; the spec wins until it is updated.
+- M1's VM tests of the backend have two new catalog IDs, both added to M1's exit gate in §13: T-SAFE-4 (`abort`, and a kill of the standalone process) and T-SEND-1 (a refused packet in a batch). The decision of Q20 first named T-SAFE-1 and T-SAFE-3, which belong to M3; it was corrected. `shutdown` followed by a drain is documented by WinDivert and has no VM test of its own.
+- §10's row "Service process dies or is killed" says "Its WinDivert handles close with the process and diversion stops". The decision of Q20 says the WinDivert documentation does not state which call ends diversion, so T-SAFE-4 tests that sentence too, by killing the standalone process. The row was not edited.
 - The commit gate ran on Windows only. No code in this task is behind `cfg(windows)`, but the Linux build was not run locally; CI runs it.
 - `badwire-core` was built as `no_std` for the host target, not for a target that has no `std` at all.

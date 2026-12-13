@@ -246,7 +246,7 @@ A `PacketBackend` is used through three parts, so the compiler enforces that one
   - `shutdown` stops capturing new packets. Receiving hands over what is queued and then reports that the backend is closed. It serves a graceful stop. Inside `set_capture`, the WinDivert backend stops its old handle the same way, and receiving goes on from the new one.
   - `abort` ends diversion: when it returns, traffic flows as if the backend did not exist. It may be called while a receive or a send blocks, and packets still inside the backend may be lost. Dropping every part has the same effect.
 - A packet the driver refuses on send never holds back the rest of its batch. The backend skips it, sends the others and reports how many it refused; `send_refused` counts them. A send fails as a whole only when the backend can no longer send, for example after `abort`.
-- The WinDivert documentation does not say whether `WinDivertShutdown` or `WinDivertClose` ends diversion, nor what one invalid packet does to a `WinDivertSendEx` batch. M1 tests both in the VM, and shows that `abort` restores traffic, before anything else builds on the backend.
+- The WinDivert documentation does not say whether `WinDivertShutdown` or `WinDivertClose` ends diversion, nor what one invalid packet does to a `WinDivertSendEx` batch. The WinDivert backend's `abort` closes its handles. M1 tests both points in the VM (T-SAFE-4, T-SEND-1), and shows that `abort` restores traffic, before anything else builds on the backend.
 
 ### Buffer sizes
 
@@ -1107,6 +1107,8 @@ How the tool behaves (task M0-07):
 | T-SAFE-1 | Service killed during a blackhole | Connectivity returns within 1 s |
 | T-SAFE-2 | Device-wide blackhole with `--all-traffic` | An SSH session from the host to the VM survives |
 | T-SAFE-3 | Rule `ttl`, remote lease expiry, engine watchdog | Each restores normal traffic and logs why |
+| T-SAFE-4 | Backend `abort`, and a kill of the standalone process, each while packets are diverted and none is reinjected | Connectivity returns within 1 s in both cases |
+| T-SEND-1 | A send batch with one packet the driver refuses | Every other packet of the batch is delivered; `send_refused` counts one |
 | T-MATRIX | Core tests across IPv4 and IPv6, TCP and UDP, loopback and the internal-switch adapter, up and down | All cells pass |
 | T-OFFL-1 | Core tests with offload on and off | Bandwidth accuracy holds in both; loss granularity matches the documentation |
 | T-PERF-1 | Section 11 targets | Each target met or the table revised with a recorded reason |
@@ -1148,7 +1150,7 @@ M2 and M3 can be built in parallel once M1 is done, as can M4 and M5, and M7 and
 | Milestone | Delivers | Exit gate |
 | --- | --- | --- |
 | M0 Foundations | Cargo workspace and crates; commit gate; `AGENTS.md`; `badwire-packet`; `badwire-probe`; `SimBackend`; `xtask vm-setup` and `vm-test` | Tier 1 gate green; T-DRV-1; T-DRV-2 decided |
-| M1 Core data path | WinDivert FFI; capture and send loops; engine with `delay`, random `loss` and `blackhole`; high-resolution timer; `badwire apply --standalone`; minimal API (`hello`, `rule.add`, `rule.remove`, `stats.snapshot`) | T-PASS-1, T-DELAY-1 for fixed delay, T-LOSS-1; baseline performance recorded |
+| M1 Core data path | WinDivert FFI; capture and send loops; engine with `delay`, random `loss` and `blackhole`; high-resolution timer; `badwire apply --standalone`; minimal API (`hello`, `rule.add`, `rule.remove`, `stats.snapshot`) | T-PASS-1, T-DELAY-1 for fixed delay, T-LOSS-1, T-SAFE-4, T-SEND-1; baseline performance recorded |
 | M2 Packet-level modules | Remaining timing, loss, rate, ordering, corruption and rewrite modules; `when` conditions; filter-language evaluator; seeded streams; golden traces | T-FILT-1, T-DELAY-1, T-LOSS-2, T-BW-1, T-BW-2, T-ORD-1, T-CORR-1, T-MATRIX, T-PERF-1; targets table revised |
 | M3 Service and API | `badwired`; full JSON-RPC API and schema; leases; rule priorities and transactions; metrics and events; `ttl`, protected ports, watchdog, panic stop; complete CLI | T-API-1, T-SAFE-1, T-SAFE-2, T-SAFE-3 |
 | M4 Connection, DNS and MTU faults | Flow table with TCP state; `reset`, `refuse`, `connect_timeout`, `icmp`, `idle_timeout`, `lifetime`, `mtu`, `dns`; hostname targets from DNS and TLS | T-CONN-1, T-IDLE-1, T-MTU-1, T-DNS-1 |

@@ -22,7 +22,7 @@ for its behaviour.
 - Time is a `u64` nanosecond count passed in by the caller.
 - Randomness comes only from per-rule, per-module ChaCha8 streams derived from the run seed. The
   same seed and packet order give the same decisions.
-- A control change takes effect between packets, never part-way through a module chain.
+- A control change takes effect between packets, never between two modules in one engine call.
 - No allocation per packet on the hot path: modules mutate the pooled `Packet` buffer in place.
 - No locks on the data path (§11, Data-path rules).
 
