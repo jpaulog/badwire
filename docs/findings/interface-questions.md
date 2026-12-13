@@ -21,7 +21,7 @@ Every question below now ends with a decision, taken on 13 December 2026. The ma
 Three principles decided the cases where the proposal was changed:
 
 - **Fail-open must not depend on module code.** The engine owns every held packet, so it can always release or drop them (Q10, Q31).
-- **Every loop on a fail-open path ends.** Receiving cannot stall, a refused packet cannot block a batch, and the watchdog's call is defined by its effect (Q5, Q20, Q22).
+- **Every loop on a fail-open path ends.** A shortage of buffers cannot block traffic, a refused packet cannot block a batch, and the watchdog's call is defined by its effect (Q5, Q20, Q22).
 - **The compiler checks what it can.** One receiver and one sender by ownership, complete `match`es on events and commands, and `no_std` for the engine (Q9, Q20, Q30).
 
 No decision weakens the fail-open behaviour of §10. Six strengthen or complete it: Q5, Q19, Q20, Q22, Q29 and Q31.
@@ -38,7 +38,7 @@ A review of the applied decisions found gaps in three of them, and they were clo
 | Q2 | `Nanos` is a checked newtype; one type for instants and durations | As proposed |
 | Q3 | `now` is the time of the call; time never runs backwards inside the engine | As proposed, plus a rule |
 | Q4 | The host owns the spare buffers; `Outbox` returns spent ones | As proposed |
-| Q5 | Two buffer sizes; receiving can never stall | As proposed, strengthened (§10) |
+| Q5 | Two buffer sizes; a shortage of buffers passes traffic and never blocks it | As proposed, strengthened (§10) |
 | Q6 | The parsed layout is stored in `Packet`; unparseable packets pass | As proposed |
 | Q7 | A "modified" mark on `Packet`; no `Mutate` verdict | As proposed |
 | Q8 | Seven neutral metadata fields and an opaque token; `Impostor` must survive a send | As proposed, plus a requirement |
@@ -235,12 +235,12 @@ The last column describes the draft as it was before the decisions. The "Decisio
 - A packet that does not fit blocks every packet behind it. If the host has no large spare left, capture stalls and all diverted traffic stops, which is the opposite of fail-open (§10). The trait's documentation therefore requires the host to offer a large enough spare or to shut the backend down. M1 must keep one largest-size spare in reserve at all times, or let the backend pass such a packet through by itself.
 - The same holds while a backend is drained after `shutdown`, as §3 does at every rule change ("shuts the old one down for receive, drains it and closes it"). The drafted contract says that `recv` keeps reporting `BufferTooSmall` and does not return `Closed` while such a packet waits, so a drain loop that only waits for `Closed` never ends. The host offers the spare the error asks for, or stops draining and drops the backend, which loses the packets still inside. `SimBackend` behaves so, and a test shows it. The alternative is that a shut-down backend discards a packet that does not fit and counts it: the drain then always ends, and the loss is hidden inside the backend. Decide with the reserve rule above.
 
-**Decision: as proposed, with rules that make receiving unable to stall.** This is a §10 decision and it only strengthens fail-open.
+**Decision: as proposed, with rules that keep a shortage of buffers from blocking traffic.** This is a §10 decision and it only strengthens fail-open.
 - Two size classes: 2,048 bytes and `MAX_PACKET_LEN`, a constant in `badwire-core`. Its value is 65,575 bytes: `windivert.h` defines `WINDIVERT_MTU_MAX` as `40 + 0xFFFF` (checked on the WinDivert master branch on 13 December 2026). M1 confirms it against the pinned 2.2 release and in the VM.
 - The held-packet cap counts buffer capacity.
 - `recv` reports `BufferTooSmall` only for a buffer smaller than `MAX_PACKET_LEN`, and the capture loop then retries with a large one. The retry costs no system call: the packet waits in the backend's own batch buffer. With offload on, large packets are routine (§3, Large segments), so M1's baseline measures this path.
 - The host's pool grows in chunks, never per packet, up to a limit a little above the held-packet cap, so the cap is normally reached first. M1 fixes the numbers.
-- **Last spare.** The capture thread keeps one spare of each size in reserve. When the pool cannot supply another, it receives into the reserved spare and marks the packet "pass only". The engine never holds, queues or drops such a packet: it passes it unmodified at once and counts it (`buffer_bypass`), and the buffer returns with the next `poll`. The capture thread waits at most one turn of the engine thread for its reserve, and the watchdog bounds that turn. Running out of buffers lets traffic through unimpaired, as an overload does; it never stalls it. The mark is not in the draft; it arrives with the first engine that holds packets (M1).
+- **Last spare.** The capture thread keeps one spare of each size in reserve. When the pool cannot supply another, it receives into the reserved spare and marks the packet "pass only". The engine never holds, queues or drops such a packet: it passes it unmodified at once and counts it (`buffer_bypass`), and the buffer returns with the next `poll`. The capture thread waits at most one turn of the engine thread for its reserve, and the watchdog bounds that turn. Running out of buffers lets traffic through unimpaired, as an overload does; it never blocks it. The mark is not in the draft; it arrives with the first engine that holds packets (M1).
 - An earlier form of this decision said the one large spare always comes back because the engine enforces the cap. Review showed that to be wrong: a large packet held below the cap keeps the spare. The last-spare rule replaces that argument.
 - A packet that does not fit a `MAX_PACKET_LEN` buffer is discarded by the backend and counted (`oversize_dropped`), before and after shutdown. It cannot be a valid IP packet, and one lost packet is better than a stalled capture. So every receive loop and every drain loop ends.
 
@@ -611,10 +611,10 @@ All four are `#[non_exhaustive]`.
 
 **Consequences.** M1 needs this on the day the WinDivert backend lands, and it needs a minimal rule predicate type in `badwire-core` first. `SimBackend` could then apply the scope too, and a tier 1 test could show that traffic no rule matches is never captured.
 
-**Decision: as proposed, with two rules for the exemption list.** This touches §10 and only strengthens it.
+**Decision: as proposed, with two rules for the exemption list.** This touches §10. The exemption rules strengthen it. The allowance for a weaker filter, which is part of the proposal, widens what a fallback backend diverts: more traffic passes through user mode there. That is the price of having a fallback; it never applies to exemptions, and the WinDivert backend renders the predicates exactly.
 - `set_capture` takes a backend-neutral `CaptureScope`. It belongs to the control part of the backend (Q20). The type arrives with M1's freeze change, when the minimal rule predicate exists.
 - **The exemption list must hold in the kernel.** §10 says protected ports "are excluded in the driver filter itself". A backend that cannot keep exempted traffic from being diverted must refuse the scope with an error. "A weaker backend captures more" applies to rule predicates only, never to exemptions.
-- **Second line of defence:** the engine never impairs a packet that matches the exemption list, whatever the backend delivered.
+- **Second line of defence:** the engine lets no rule impair a packet that matches the exemption list, whatever the backend delivered. The one exception is a rule given `--allow-protected`: the filter then admits those ports, and the engine still shields them from every other rule. So one rule's override never exposes the protected ports to another rule, such as a device-wide blackhole.
 - **Atomic:** a `set_capture` that fails leaves the previous scope in force. If there was none, nothing is captured.
 
 ### Q20. One shared backend object, or two halves? May `recv` block?
@@ -641,7 +641,9 @@ All four are `#[non_exhaustive]`.
   - `abort`: when it returns, diversion has ended. It may be called while `recv` or `send` blocks, and packets still inside the backend may be lost. This is what the watchdog of §10 calls. Dropping every part has the same effect.
 - The WinDivert documentation does not say whether `WinDivertShutdown` or `WinDivertClose` ends diversion. It does say (section 5.4 and 5.11) that a handle without `SNIFF` drops what it diverts and that unread packets are dropped after the queue time. So a stuck engine blocks traffic until `abort` works. M1 must show in the VM that `abort` restores traffic before anything else builds on the backend. That test is T-SAFE-4, a new entry in §12's catalog and in M1's exit gate; T-SAFE-1 and T-SAFE-3 stay in M3, where the service, `ttl` and leases exist. T-SAFE-4 also kills the standalone process, and tests `shutdown` followed by a drain under load: `set_capture` does that at every rule change, so traffic must flow while the old handle drains.
 - **`abort` cannot fail, and the watchdog does not depend on it returning.** If `abort` has not returned within 1 s, the watchdog ends the process, which closes every handle. T-SAFE-4's kill case tests that path.
-- **A backend that fails while the engine is healthy ends diversion.** A receive or send error other than `BufferTooSmall`, or a data-path thread that ends without being asked to (a panic included), makes the host call `abort` and log `panic_stop`. Diversion never stays on with nobody receiving. §10 gains the row.
+- **The watchdog watches both data-path threads:** the engine thread, and the capture thread whenever it is not waiting inside a receive. It belongs to every host that diverts traffic, so M1's standalone host has it, with the host's fail-open rules and the protected-port exemptions; §13's M1 row says so. Tier 1 tests it over the simulated backend.
+- **Known limits, which nothing inside the process can cover:** a process frozen from outside, by a debugger for example, and a receive that never returns inside the driver. In both the driver drops what it has queued for longer than its queue time, until the process is ended.
+- **A backend that fails while the engine is healthy ends diversion.** A receive or send error other than `BufferTooSmall`, or a data-path thread that ends without being asked to (a panic included), makes the host call `abort` and log `panic_stop`. §10 gains the row.
 - **For M1's review of `unsafe` code:** `abort` runs while another thread may be inside a call on the same handle. The WinDivert backend must wake those calls, wait until no part is inside one, and close each handle exactly once; dropping the last part must not close it again. The same holds when `set_capture` swaps handles. The trait allows this, and the spec names no WinDivert call for it.
 
 ### Q21. Who supplies the buffers `recv` fills?
@@ -844,7 +846,7 @@ The `reviewer` subagent found Q27 to Q30, and the final review of the branch fou
 - The engine measures its lag at `ingest` as `now` minus the capture time. Above `overload_lag` it bypasses the chain and counts `overload_bypass`; it returns to normal when the lag falls below half the threshold, so it does not flap. `overload: drop` is the other policy. The default threshold is 20 ms, to be confirmed against M1's baseline.
 - The check is inside the engine, so tier 1 tests cover it with the virtual clock.
 - When the capture ring is full, the capture thread waits. The driver then holds packets for its queue time and drops them after it (verified, documentation section 5.11). The bypass keeps the engine fast enough to empty the ring, and if the engine thread is stuck the watchdog calls `abort` (Q20).
-- No packet is held across sleep. Before the system suspends, the host sends `Pause` (Q15), and it resumes on wake unless the user had paused. `ReleaseHeld` alone would not do: with rules still on, a packet captured just before sleep could be held again.
+- No packet is held across sleep. Before the system suspends, the host sends `Pause` (Q15), and it resumes on wake unless the user had paused. The pause for sleep is the host's own: a resume that a client, a scenario or a script asks for before wake takes effect on wake. `ReleaseHeld` alone would not do: with rules still on, a packet captured just before sleep could be held again.
 
 ### Q30. Which drafted types may grow without breaking their users?
 
@@ -992,6 +994,7 @@ The decisions add no dependency. `Verdict::Replace` uses `smallvec`, which the f
 
 - Nothing here was run against a driver. The "Decisions" section says which WinDivert facts were checked against its documentation and which M1 must test in the VM. The check was made when the decisions were taken and was not repeated when they were applied to the draft. The statements about WinDivert in the older "Proposed answer" paragraphs come from memory.
 - M1's VM tests of the backend have two new catalog IDs, both added to M1's exit gate in §13: T-SAFE-4 (`abort`, and a kill of the standalone process) and T-SEND-1 (a refused packet in a batch). The decision of Q20 first named T-SAFE-1 and T-SAFE-3, which belong to M3; it was corrected. T-SAFE-4 also covers `shutdown` followed by a drain.
-- §10's row "Service process dies or is killed" says "Its WinDivert handles close with the process and diversion stops". The decision of Q20 says the WinDivert documentation does not state which call ends diversion, so T-SAFE-4 tests that sentence too, by killing the standalone process. The row was not edited.
+- §10's row "Service crashes or is killed" says "Its WinDivert handles close with the process and diversion stops". The decision of Q20 says the WinDivert documentation does not state which call ends diversion, so T-SAFE-4 tests that sentence too, by killing the standalone process. The row was not edited.
+- **Open, not decided here:** §3 says exemptions "always exclude the control port and the protected ports", while §10 says `--allow-protected` "overrides this per rule" for a list that includes the control port. The decision of Q19 settles how a per-rule override works for the protected ports. Whether a rule may ever impair the tool's own control port is a §10 question for the maintainer; the safer answer is never.
 - The commit gate ran on Windows only. No code in this task is behind `cfg(windows)`, but the Linux build was not run locally; CI runs it.
 - `badwire-core` was built as `no_std` for the host target, not for a target that has no `std` at all.

@@ -139,7 +139,7 @@ pub trait PacketReceiver: Send {
     /// the backend would discard still counts as held, so a loop that
     /// receives until `Closed` must offer at least one spare.
     ///
-    /// Receiving cannot stall (specification, section 3, Buffer sizes):
+    /// A receive loop always ends (specification, section 3, Buffer sizes):
     ///
     /// - A packet that fits no buffer of
     ///   [`MAX_PACKET_LEN`](badwire_core::MAX_PACKET_LEN) bytes is not an
@@ -149,12 +149,13 @@ pub trait PacketReceiver: Send {
     /// - Every other packet fits a spare of `MAX_PACKET_LEN` bytes. A
     ///   packet that did not fit a smaller spare waits inside the backend
     ///   for the retry described below.
-    /// - The caller can always offer a spare. The capture thread keeps one
-    ///   of each size in reserve. When its pool can supply no other, it
+    /// - The caller can always offer a spare, after waiting at most one
+    ///   turn of the engine thread. The capture thread keeps one of each
+    ///   size in reserve. When its pool can supply no other, it
     ///   receives into the reserved one and marks the packet "pass only":
     ///   the engine passes that packet unmodified at once, so its buffer is
     ///   back with the next poll. Running out of buffers lets traffic
-    ///   through unimpaired and never stalls it.
+    ///   through unimpaired and never blocks it.
     ///
     /// # Errors
     ///
@@ -233,11 +234,12 @@ pub trait BackendControl: Send + Sync {
     /// backend did not exist. Packets still inside the backend may be
     /// lost. From then on [`recv`](PacketReceiver::recv) reports
     /// [`Recv::Closed`] and [`send`](PacketSender::send) fails with
-    /// [`BackendError::Aborted`]; calls blocked in either wake up. A second
-    /// call does nothing.
+    /// [`BackendError::Aborted`]; calls blocked in either wake up. Calling
+    /// it again is harmless, and every call returns only once diversion
+    /// has ended.
     ///
     /// This is what the watchdog of the specification's section 10 calls
-    /// when the engine thread is stuck, and what the host calls when a
+    /// when a data-path thread is stuck, and what the host calls when a
     /// receive or a send fails as a whole or a data-path thread ends
     /// without being asked to. The call cannot fail: its contract is its
     /// effect, and an implementation must not return before diversion has
