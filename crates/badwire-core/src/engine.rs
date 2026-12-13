@@ -60,14 +60,13 @@ pub struct Engine {
     cfg: EngineConfig,
     #[expect(dead_code, reason = "read from M1 on; kept so `new` has the spec's signature")]
     seed: u64,
-    /// Packets waiting for the next poll, oldest first, each with the time
-    /// from which it may be sent. The times never decrease along the queue.
+    /// Packets waiting for the next poll, in the order they were ingested,
+    /// each with the time from which it may be sent. Only the front is ever
+    /// looked at, so a packet is never sent before one ingested earlier.
     // TODO(interface-questions Q5): nothing bounds this queue yet; the
     // held-packet memory cap of section 10 arrives with the first module
     // that holds packets.
     due: VecDeque<(Nanos, Packet)>,
-    /// The latest `now` passed to `ingest`.
-    latest: Nanos,
 }
 
 impl Engine {
@@ -76,7 +75,7 @@ impl Engine {
     /// the same decisions.
     #[must_use]
     pub fn new(cfg: EngineConfig, seed: u64) -> Self {
-        Self { cfg, seed, due: VecDeque::new(), latest: Nanos::ZERO }
+        Self { cfg, seed, due: VecDeque::new() }
     }
 
     /// Feeds one captured packet. Never blocks.
@@ -91,11 +90,7 @@ impl Engine {
     // and the capture time is which.
     pub fn ingest(&mut self, mut pkt: Packet, meta: PacketMeta, now: Nanos) {
         *pkt.meta_mut() = meta;
-        // A host that breaks the rule and passes an earlier `now` must not
-        // put a packet behind one that is due later, where `poll` and
-        // `next_deadline`, which look only at the front, would miss it.
-        self.latest = self.latest.max(now);
-        self.due.push_back((self.latest, pkt));
+        self.due.push_back((now, pkt));
     }
 
     /// Feeds a side-band event: flow opened or closed, process started or
@@ -220,9 +215,9 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_that_steps_back_cannot_strand_a_packet() {
-        // The host must never pass an earlier `now`. If it does, order and
-        // deadlines still hold: the later call counts as the latest time.
+    fn a_clock_that_steps_back_does_not_reorder_packets() {
+        // The host must never pass an earlier `now`. If it does, the packet
+        // still waits its turn behind the one ingested before it.
         let mut engine = engine();
         let mut outbox = Outbox::new();
         ingest(&mut engine, 1, 900);

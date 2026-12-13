@@ -215,7 +215,7 @@ mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::RngSeed;
 
-    use super::{PcapError, parse};
+    use super::{MAX_PACKET_LEN, PcapError, parse};
 
     /// Builds a pcap file. `swap` writes it big-endian.
     fn file(magic: u32, swap: bool, link_type: u32, records: &[(u32, u32, &[u8])]) -> Vec<u8> {
@@ -471,7 +471,7 @@ mod tests {
                 let mut previous = Nanos::ZERO;
                 for record in parsed {
                     prop_assert!(!record.bytes.is_empty());
-                    prop_assert!(record.bytes.len() <= bytes.len());
+                    prop_assert!(record.bytes.len() <= MAX_PACKET_LEN);
                     prop_assert!(record.offset >= previous);
                     previous = record.offset;
                 }

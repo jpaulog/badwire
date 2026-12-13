@@ -128,10 +128,10 @@ impl<T> Timeline<T> {
         self.entries.pop_front().map(|(_, entry)| entry)
     }
 
-    /// Forgets every entry for which `keep` is false. The others keep
-    /// their order.
-    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        self.entries.retain(|(_, entry)| keep(entry));
+    /// Forgets every entry for which `keep`, given the entry's delivery
+    /// time and the entry, is false. The others keep their order.
+    fn retain(&mut self, mut keep: impl FnMut(Nanos, &T) -> bool) {
+        self.entries.retain(|(at, entry)| keep(*at, entry));
     }
 
     /// How many entries are still to be delivered.
@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(timeline.pop_due(Nanos::new(10)), None);
         assert_eq!(timeline.peek_due(Nanos::new(25)), Some(&"b"));
 
-        timeline.retain(|entry| *entry != "c");
+        timeline.retain(|at, _| at < Nanos::new(30));
         assert_eq!(timeline.len(), 1);
         assert_eq!(timeline.pop_due(Nanos::MAX), Some("b"));
         assert_eq!(timeline.pop_due(Nanos::MAX), None);

@@ -149,9 +149,10 @@ impl SimBackend {
     /// order, and those due at the same instant in the order they were
     /// added. A packet added after a shutdown is never delivered.
     ///
-    /// A shutdown keeps the packets the driver had captured by then, those
+    /// A shutdown keeps the packets the driver had captured by then: those
     /// whose `captured_at` is not later than the shutdown, even if they are
-    /// delivered later. It forgets the rest: they are no longer diverted.
+    /// delivered later, and those already due, whatever their `captured_at`
+    /// says. It forgets the rest: they are no longer diverted.
     pub fn push(&self, packet: SimPacket) {
         let mut state = lock(&self.state);
         if !state.shut_down {
@@ -227,8 +228,11 @@ impl PacketBackend for SimBackend {
             state.shut_down = true;
             // Packets the driver has not captured yet are no longer
             // diverted. Those it has captured stay, however late they are
-            // delivered.
-            state.script.retain(|packet| packet.meta.captured_at <= now);
+            // delivered. A packet that is already due was captured, even
+            // if the script stamps it with a later capture time.
+            state
+                .script
+                .retain(|deliver_at, packet| deliver_at <= now || packet.meta.captured_at <= now);
         }
         Ok(())
     }
@@ -395,6 +399,22 @@ mod tests {
         assert_eq!(backend.recv(&mut batch), Ok(Recv::Idle), "not closed: one is on its way");
 
         clock.advance_to(Nanos::new(80));
+        assert_eq!(backend.recv(&mut batch), Ok(Recv::Ready(1)));
+        assert_eq!(batch[0].bytes(), [1; 4]);
+        assert_eq!(backend.recv(&mut batch), Ok(Recv::Closed));
+    }
+
+    #[test]
+    fn shutdown_keeps_a_due_packet_stamped_with_a_later_capture_time() {
+        let clock = VirtualClock::new();
+        let due = packet(1, 4, 90).delivered_at(Nanos::new(40));
+        let not_due = packet(2, 4, 90).delivered_at(Nanos::new(60));
+        let backend = SimBackend::from_packets(clock.clone(), [due, not_due]);
+        let mut batch = spares(2, 64);
+
+        clock.advance_to(Nanos::new(50));
+        backend.shutdown().unwrap();
+        assert_eq!(backend.pending(), 1);
         assert_eq!(backend.recv(&mut batch), Ok(Recv::Ready(1)));
         assert_eq!(batch[0].bytes(), [1; 4]);
         assert_eq!(backend.recv(&mut batch), Ok(Recv::Closed));

@@ -308,8 +308,10 @@ impl ProcessSource for SimProcessSource {
         if !state.shut_down {
             state.shut_down = true;
             // Events that have not happened yet are no longer read. Those
-            // that have stay, however late they are delivered.
-            state.script.retain(|event| event.at() <= now);
+            // that have stay, however late they are delivered. An event
+            // that is already due has happened, even if the script stamps
+            // it with a later time.
+            state.script.retain(|deliver_at, event| deliver_at <= now || event.at() <= now);
         }
         Ok(())
     }
@@ -587,6 +589,24 @@ mod tests {
 
         clock.advance_to(Nanos::new(90));
         assert_eq!(drain(&source), [happened]);
+        assert_eq!(source.recv(&mut events), Ok(Recv::Closed));
+    }
+
+    #[test]
+    fn shutdown_keeps_a_due_event_stamped_with_a_later_time() {
+        let clock = VirtualClock::new();
+        let source = SimProcessSource::new(clock.clone());
+        let socket = endpoint(UDP, "10.0.0.1:5000", None);
+        let due = event(90, EndpointEventKind::Bind, 1, socket);
+        let not_due = event(90, EndpointEventKind::Close, 1, socket);
+        source.push(SimProcessEvent::new(due).delivered_at(Nanos::new(40)));
+        source.push(SimProcessEvent::new(not_due).delivered_at(Nanos::new(60)));
+
+        clock.advance_to(Nanos::new(50));
+        source.shutdown().unwrap();
+        assert_eq!(source.pending(), 1);
+        assert_eq!(drain(&source), [due]);
+        let mut events = Vec::new();
         assert_eq!(source.recv(&mut events), Ok(Recv::Closed));
     }
 
