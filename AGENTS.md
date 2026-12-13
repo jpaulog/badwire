@@ -71,8 +71,7 @@ cargo xtask vm-test --filter <test-id>
   last run. The command exits non-zero if any test failed.
 - Read `target/vm-results/latest/summary.json`. It holds the suite, start and end time, Windows
   build, and for each test its ID, result, duration and artefact paths. M0-08 fixes the exact
-  keys. To diagnose a failure, open that test's artefact paths.
-- Follow the flake policy in §12: one logged retry at most.
+  keys. To diagnose a failure, open that test's artefact paths. Retries follow §12's flake policy.
 
 ## Safety rules
 
@@ -125,13 +124,14 @@ Every impairment module needs:
 - **Names.** Crates are `badwire-<name>`. Rust items follow the standard Rust API naming
   guidelines. Modules, parameters, CLI flags, events and metrics use the exact spelling of the
   spec. VM test IDs come from the catalog in §12; add a new ID to the catalog before using it.
-- **Headers.** Every source file starts with an SPDX line: `// SPDX-License-Identifier: MIT OR
-  Apache-2.0`, or `#` in TOML and YAML. Every manifest takes its version, edition, license and
-  publish fields from the workspace and sets `[lints] workspace = true`.
+- **Headers.** Every source file starts with this line, with `#` for `//` in TOML and YAML:
+  `// SPDX-License-Identifier: MIT OR Apache-2.0`
+  Every manifest takes its version, edition, license and publish fields from the workspace and
+  sets `[lints] workspace = true`.
 - **Docs.** Document every public item. The gate denies `missing_docs`.
 - **Errors.** Library code returns `Result` with a typed error. Malformed input returns an error
-  and never panics. No `unwrap` outside tests; the gate denies it. Binaries map errors to the
-  exit codes in §7.
+  and never panics. No `unwrap` outside tests; the gate denies it. The `badwire` CLI uses
+  the exit codes in §7.
 - **Unsafe code.** Only in `badwire-divert`. Every other crate keeps `#![forbid(unsafe_code)]` at
   its root. Each `unsafe` block has a `// SAFETY:` comment directly above it stating why the
   block is sound. `badwire-packet`, `badwire-scenario` and `badwire-proto` stay free of unsafe
