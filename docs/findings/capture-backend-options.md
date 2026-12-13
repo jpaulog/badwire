@@ -68,7 +68,7 @@ Consequences:
 
 - Issue 414's wording, that Windows "appears to reject its legacy cross-signing", is the reporter's guess [W1]. The file has a Microsoft attestation signature [X]. The sponsor signatures on 2.2.1 and 2.2.2 date from 2022, after the cross-certificates expired in July 2021 [M6], which suggests that those builds have relied on the Microsoft signature all along **(inference; I found no Microsoft statement of how Windows evaluates such a file)**.
 - A new attestation submission of the same WinDivert source would produce the same kind of signature that 2.2.2-A already has **(inference)**. It helps only if the block is tied to something particular to the 2022 file.
-- One thing is particular to the WinDivert files: my reader found no timestamp on their Microsoft signature, and the signing certificate expired in 2023. The same reader found timestamps on the other three vendors' Microsoft signatures [X]. Whether Windows gives this any weight is unknown. The maintainer's view that an expired certificate does not matter because the signature is timestamped [W5] fits the sponsor signature, which has a timestamp [X]; it does not settle the Microsoft one **(inference)**.
+- One thing is particular to the WinDivert files: my reader found no timestamp on their Microsoft signature, and the signing certificate expired in 2023. The same reader found timestamps on the other three vendors' Microsoft signatures, nested ones included [X]. Whether Windows gives this any weight is unknown. The maintainer's view that an expired certificate does not matter because the signature is timestamped [W5] fits the sponsor signature, which has a timestamp [X]; it does not settle the Microsoft one **(inference)**.
 
 ### 2.4 Why WinDivert is blocked: three explanations and how to tell them apart
 
@@ -77,7 +77,8 @@ Field reports:
 - Issue 414: Windows 11 build 26300, WinDivert 2.2.2 variant A, error 1275 [W1]. Error 1275 is `ERROR_DRIVER_BLOCKED`, "This driver has been blocked from loading" [M22].
 - A second, detailed report on build 26300.9457 (the reporter calls it 26H2): `sc.exe start WinDivert` fails with 1275; the file is 94,144 bytes, version 2.2, with a valid Authenticode signature; turning off Memory Integrity, Smart App Control, the vulnerable driver blocklist, driver signature enforcement and Secure Boot changed nothing; **no event 3077 was found** in the Code Integrity log; `CiTool` listed the policy `8f9cb695-…` as enforced under the name "Microsoft Windows Cross Certificates for Code Integrity Exceptions Policy"; the reporter states there is "no confirmation that it is this policy that blocks WinDivert" [F1].
 - Drivers that are blocked by the Windows Driver Policy elsewhere show different symptoms: WinBtrfs logs events 3076 and 3077 with the policy identifiers [F2], and in a report that its author ties to this policy, another driver fails with the text "Application Control policy has blocked this file" [F3].
-- I found no report of the block on a released Windows build (24H2, 25H2), and no report of Npcap or WinpkFilter being blocked, in the trackers searched [F4]. Absence of reports is weak evidence.
+- Both reports are on build 26300 [W1][F1]. I found no report of the block on Windows 11 24H2 or 25H2, and no report of Npcap or WinpkFilter being blocked, in the trackers searched [F4]. Absence of reports is weak evidence.
+- On the same build as the second report, 26300.9457, a block by the Windows Driver Policy does leave events: a WinBtrfs user found 3076 with the audit policy identifier and 3077 with `{8F9CB695-5D48-48D6-A329-7202B44607E3}` for `btrfs.sys` [F2]. The WinDivert report found no 3077 on that build [F1]. This is the best evidence for explanation H3 below, and it is one person's log search, not a controlled test.
 - WinDivert does not appear in Microsoft's published vulnerable driver blocklist: no match for "divert", "reqrypt" or "basil" [M18][X]. Hash rules cannot be ruled out this way.
 
 Explanations, all **(inference)**:
@@ -88,7 +89,7 @@ Explanations, all **(inference)**:
 | H2 | The policy accepts attestation, but not this 2022 signature (expired signer, no timestamp) | Event 3077 for WinDivert; the control driver loads |
 | H3 | Something other than the Windows Driver Policy blocks this driver on 26300-series builds, keyed on its hash, name or version | 1275 with no 3076 or 3077; the failure also happens in evaluation mode, where the policy only audits; the control driver loads |
 
-Suggested additions to T-DRV-2, for the owner to accept or reject: record the Code Integrity events and their policy identifier at the moment of the failed load; repeat the load in evaluation mode; run on a released build and on a 26300-series build; and load one recent attestation-signed driver as a control. Npcap 1.90 fits as a control inside one VM under its free licence, which covers up to five systems [B5]. These run in the VM only (AGENTS.md). None of them needs the policy to be removed or edited, which AGENTS.md forbids on every machine.
+Suggested additions to T-DRV-2, for the owner to accept or reject: record the Code Integrity events and their policy identifier at the moment of the failed load; repeat the load in evaluation mode; run on Windows 11 24H2 or 25H2 and on a 26300-series build; and load one recent attestation-signed driver as a control. Npcap 1.90 fits as a control inside one VM under its free licence, which covers up to five systems [B5]. These run in the VM only (AGENTS.md). None of them needs the policy to be removed or edited, which AGENTS.md forbids on every machine.
 
 **If H3 holds, find out whether the block is deliberate before anything else.** If Microsoft or a security product blocks WinDivert on purpose, the project must not rebuild or rename the driver to get past it. Spec sections 10 and 14 say the tool never tries to evade detection, and AGENTS.md forbids hiding the tool from security products. The route is then Microsoft or upstream. If the block is a compatibility block for the load-time crash of issue 408 [W4], a fixed build is the intended remedy **(inference; no source says that such a block exists)**. This judgement is for a person.
 
@@ -146,7 +147,7 @@ Prices as displayed on 13 December 2026:
 
 ### 4.4 Who can hold the account
 
-- The registration pages assume an organisation [M10]. A project with no legal entity cannot register **(inference)**.
+- The registration pages speak of an organisation throughout [M10]. Whether an individual, or a project with no legal entity, can register is not stated in the pages read (open question 4).
 - SSL.com sells a "Sole Proprietor EV" certificate "for sole proprietors and individual developers without a registered business entity" [C1]. Whether the Hardware Dev Center accepts it is not verified.
 - The WinBtrfs maintainer says "there's no route for a hobbyist open-source project to get an EV certificate" [F2]. This conflicts with the line above and with OSSign's offer.
 - OSSign states: "The company that sponsors the project is a Microsoft Hardware Developer Program member, which does allow us to sign kernel-level drivers. Primarily, we can offer attestation signing but under some circumstances we can also offer WHQL certification and signing if it is strictly necessary for the project." [C4] Eligibility, terms and waiting time were not found.
@@ -164,7 +165,7 @@ WinDivert is "dual-licensed under your choice of the GNU Lesser General Public L
 ### 4.6 Who maintains it
 
 - Upstream has one maintainer, treats 2.2.x as finished, and depends on volunteers for signing [W3].
-- If the project signs, the owner holds the account, keeps the EV certificate valid, repeats the submission for every rebuild [M6], and reruns the HLK when a new Windows version changes the tests **(inference)**. This is a new standing duty for a person; agents cannot do it.
+- If the project signs, the owner holds the account, keeps the EV certificate valid, and repeats the submission for every rebuild [M6]. Whether a certified driver must be tested again for each new Windows version is not stated in the pages read (open question 11). This is a new standing duty for a person; agents cannot do it.
 
 ## 5. Other capture backends (task item 3)
 
@@ -176,7 +177,7 @@ The first test for a `PacketBackend` is whether it can take a packet out of the 
 - **Signature.** Vendor EV plus Microsoft attestation [X]. Same uncertainty as WinDivert under explanation H1.
 - **Licence.** The library is MIT. "The WinpkFilter driver has separate licensing terms" [B1]. Personal and academic use is free but excludes commercial redistribution; a Developer licence is $3,000 once and allows royalty-free redistribution with commercial software; a source licence is $9,000; renewals from $2,000 a year; "Custom driver builds are supplied for customer deployment and signing" [B2]. The pages do not say whether an MIT OR Apache-2.0 open-source project may bundle the driver [B2]. Ask the vendor.
 - **Loopback.** Not documented in the pages read. A filter on network adapters probably does not see loopback traffic **(inference)**.
-- **IPv6 and forwarded traffic.** It handles Ethernet frames, so both should be visible **(inference)**; not confirmed in the pages read.
+- **IPv6 and forwarded traffic.** The repository has an example that parses IPv6 headers and one that shares an Internet connection by address translation [B1], so both kinds of traffic reach the library. How well they are handled was not tested.
 - **Process attribution.** None in the driver. The project's own example attributes "outbound UDP datagrams and TCP SYNs to processes with ETW events" and compares that with the IP Helper API [B1]. This is less exact than WinDivert's SOCKET and FLOW layers **(inference)**.
 - **Other.** x64, x86 and ARM64 [B2]. Latest release 3.6.2, 23 October 2025 [B1]. One of its examples, `lfnemu`, emulates a long fat network, which is close to this project's use [B1].
 
@@ -236,8 +237,8 @@ A cell with no source key is my inference.
 | Licence | LGPLv3 or GPLv2 [W11] | Same, plus modified-version duties if patched | Proprietary driver; $3,000 to redistribute; open-source terms unknown [B2] | Ours | MIT [B3] | Proprietary; no redistribution [B5] | MIT [B4] |
 | Hold and reinject | Yes (spec 3) | Yes | Yes [B1] | Yes [M19] | Yes, layer 2 [B3] | No **(inference)** | Not assessed |
 | Loopback | Yes [W10] | Yes | Probably not **(inference)** | Yes, with work **(inference)** | Not documented [B3] | Not assessed | Not assessed |
-| IPv6 | Yes [W10] | Yes | Probably **(inference)** | Yes [M20] | Frames [B3] | Not assessed | Not assessed |
-| Forwarded traffic | Yes (spec 3) | Yes | Probably, as frames **(inference)** | Yes [M19] | Frames [B3] | Not assessed | Not assessed |
+| IPv6 | Yes [W10] | Yes | Yes, by its examples [B1] | Yes [M20] | Frames [B3] | Not assessed | Not assessed |
+| Forwarded traffic | Yes (spec 3) | Yes | Yes, by its examples [B1] | Yes [M19] | Frames [B3] | Not assessed | Not assessed |
 | Process attribution | SOCKET and FLOW layers (spec 3) | Same | None in driver; ETW and IP Helper [B1] | ALE layers [M20] | None [B3] | Not assessed | Not assessed |
 | `socket_block` | Yes (spec 4) | Yes | No | Yes, with work **(inference)** | No | No | Not assessed |
 | Supported Windows | Client; Server in doubt, [M4] against [W7] | Attestation: client only per [M4]; HLK: client and Server | Versions not stated in the pages read; x64, x86 and ARM64 builds [B2] | As tested | Server 2022, 2025 [B3] | Not assessed | Prerelease [B4] |
@@ -250,9 +251,9 @@ A cell with no source key is my inference.
 
 | M0-01 result | Decision |
 | --- | --- |
-| 2.2.2-A loads under enforcement on a released build and on a 26300-series build | No fallback. Still ask upstream for a signed release with the fix for issue 408 |
+| 2.2.2-A loads under enforcement on Windows 11 24H2 or 25H2 and on a 26300-series build | No fallback. Still ask upstream for a signed release with the fix for issue 408 |
 | Blocked with event 3077; the control driver loads (H2) | Option 1 with **attestation** signing. Weeks, no test lab (my estimate) |
-| Blocked with event 3077; the control driver is blocked too (H1) | Option 1 with **HLK certification** (months; my estimate). Option 2 saves nothing: its stock driver is blocked too, and a certified build needs the same work from the vendor or from us. If nobody can get a build certified, there is no driver route on affected systems: say so in the documentation, and consider the driverless stopgap only if it meets the conditions of section 5.6 |
+| Blocked with event 3077; the control driver is blocked too (H1) | Option 1 with **HLK certification** (months; my estimate). Option 2 saves nothing: its stock driver is blocked too, and a certified build needs the same work from the vendor or from us. If nobody can get a build certified, there is no driver route on affected systems: say so in the documentation, and consider the driverless stopgap only if it meets the conditions of section 5.6. A WinpkFilter build that its vendor gets certified would reopen option 2 with no signing by us; ask the vendor (open question 7) |
 | Blocked with 1275 and no Code Integrity event, also in evaluation mode (H3) | Find what the block is keyed on and whether it is deliberate (section 2.4). If it is deliberate, do not work around it; go to Microsoft or upstream. If it is tied to the issue 408 crash, a fixed, newly signed build (option 1) is the likely remedy **(inference)**. Option 2 is the route that needs no signing by us, subject to its conditions in 8.2 |
 | M0-01 had no enforcing system to test on | Fact A stays open; do not choose between attestation and certification yet. Start what every route needs: settle fact B, ask upstream, ask OSSign and the WinpkFilter vendor. Treat the two field reports as credible, and keep WinDivert types out of the frozen interfaces (8.4) |
 
@@ -264,7 +265,7 @@ A cell with no source key is my inference.
    - Route b: a sponsor. OSSign offers attestation and, where strictly necessary, certification [C4].
    - Route c: the project's own account (section 4).
    - Build from a pinned upstream commit, decide the driver name, and publish the source and the notices (section 4.5).
-2. **WinpkFilter.** The only complete in-path alternative whose vendor already ships a Microsoft-signed driver for client Windows. It needs no account of ours unless H1 holds. It loses features (section 5.1) and adds a proprietary dependency whose open-source terms are unknown. Three conditions come before choosing it: the vendor permits bundling (open question 7); a test shows that traffic flows again when the controlling process dies, as spec section 10 requires (open question 14); and loopback, IPv6 and forwarded traffic are confirmed, or their loss is accepted. Until then it is a candidate, not a decision.
+2. **WinpkFilter.** The only complete in-path alternative whose vendor already ships a Microsoft-signed driver for client Windows. It needs no account of ours unless H1 holds. It loses features (section 5.1) and adds a proprietary dependency whose open-source terms are unknown. Three conditions come before choosing it: the vendor permits bundling (open question 7); a test shows that traffic flows again when the controlling process dies, as spec section 10 requires (open question 14); and loopback is confirmed, or its loss is accepted. Until then it is a candidate, not a decision.
 3. **Own WFP callout driver.** Same gate as option 1, far more work. Choose it over option 1 only if WinDivert itself is the obstacle: a malware verdict in the portal [W7], an HLK failure that cannot be fixed, or a deliberate block on WinDivert that Microsoft or upstream will not lift. Its design must meet the fail-open rule too: diversion ends when the handle closes.
 4. **XDP, eBPF, Npcap.** Not viable (sections 5.2 to 5.4).
 
@@ -331,16 +332,16 @@ Changes to the spec that apply even with no fallback:
 
 For M0-01:
 
-1. Which mechanism blocks 2.2.2-A (section 2.4)? Does it happen on a released build, or only on 26300-series builds?
+1. Which mechanism blocks 2.2.2-A (section 2.4)? Does it happen on Windows 11 24H2 or 25H2, or only on 26300-series builds?
 2. Does a recent attestation-signed driver load under enforcement?
-3. Does the missing timestamp on WinDivert's Microsoft signature matter, or is it an artefact of my reader?
+3. Does the missing timestamp on WinDivert's Microsoft signature matter? The reader does find such timestamps on other drivers (section 12).
 
 For the owner:
 
 4. Can the project register for the Hardware Dev Center? Under which legal entity? Is a "Sole Proprietor EV" certificate accepted?
 5. Will upstream release a signed build with the issue 408 fix, and at which signing level? Someone has to ask on the tracker.
 6. Does OSSign accept this project, and on what terms and timescale?
-7. Will NT Kernel Resources allow the WinpkFilter driver to be bundled with an MIT OR Apache-2.0 project, and at what price?
+7. Will NT Kernel Resources allow the WinpkFilter driver to be bundled with an MIT OR Apache-2.0 project, and at what price? Does it plan an HLK-certified build?
 8. Legal review of section 4.5, in particular the replaceable-library duty when only Microsoft can sign.
 
 Not found or not verified:
@@ -350,7 +351,7 @@ Not found or not verified:
 11. The cost of an HLK lab, whether a WFP driver's test client may be a virtual machine in practice, and which HLK versions one submission must cover for Windows 10 through Windows Server 2025.
 12. Whether the portal's malware scan would flag a WinDivert build today.
 13. The contents of the policy's allow list. It was not examined; reading the policy on the host is the owner's step (H-3).
-14. WinpkFilter: loopback, IPv6 and forwarded traffic in its documentation; behaviour when the controlling process dies.
+14. WinpkFilter: loopback; how well IPv6 and forwarded traffic are handled; behaviour when the controlling process dies.
 15. Npcap's feature list, Wintun, Portmaster's and Fort's drivers, `windows-drivers-rs`: not read.
 16. Comments 17 to 26 on the Microsoft announcement [M2].
 
@@ -434,7 +435,7 @@ Licence texts:
 
 ### [X] Files inspected
 
-Method: each file was downloaded on 13 December 2026, unpacked with 7-Zip, and its Authenticode data was parsed with the .NET `SignedCms` class to list every signature, its certificate chain, the signing certificate's enhanced key usages and any timestamp. No file was executed, installed or loaded. Nothing downloaded is in the repository. The reader is a throwaway script, so a missing timestamp may be a limit of the script.
+Method: each file was downloaded on 13 December 2026, unpacked with 7-Zip, and its Authenticode data was parsed with the .NET `SignedCms` class to list every signature, its certificate chain, the signing certificate's enhanced key usages and any timestamp. No file was executed, installed or loaded. Nothing downloaded is in the repository. The reader is a throwaway script. It does read timestamps on nested signatures: it reports an RFC 3161 timestamp of 20 October 2026 on the nested Microsoft signature of `npcap.sys`, and none on the nested Microsoft signature of `WinDivert64.sys`. A kind of timestamp that the script does not know could still be present.
 
 | File | Source | SHA-256 |
 | --- | --- | --- |
