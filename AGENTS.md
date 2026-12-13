@@ -30,8 +30,7 @@ for its behaviour.
 
 - `badwire-gui` depends on `badwire-client` and `badwire-proto` only (§9). `cargo xtask
   check-deps` catches only `badwire-core` and `badwire-divert`; check the rest yourself.
-- `badwire-divert` declares its own WinDivert FFI and loads `WinDivert.dll` at run time. It does
-  not use the published `windivert` crates (§3, Binding).
+- `badwire-divert` has its own WinDivert FFI and loads `WinDivert.dll` at run time (§3, Binding).
 - Add only the dependencies your task needs. Their licenses must pass `cargo deny check`. If
   one fails, report it; do not loosen `deny.toml`.
 - `badwire-service`, `badwire-cli` and `badwire-gui` are Windows-only and compile on Linux as
@@ -53,10 +52,13 @@ cargo xtask check-deps
 ```
 
 - Install the tools with `cargo install --locked cargo-nextest cargo-deny`. The toolchain is
-  pinned in `rust-toolchain.toml`; change it only in a commit of its own.
-- CI runs the gate on Linux and Windows, but `cargo deny` on Linux only: run it locally too.
+  pinned in `rust-toolchain.toml`; change it only in a commit of its own. CI runs the gate on
+  Linux and Windows, but `cargo deny` on Linux only: run it locally too.
 - The parsers in `badwire-packet`, `badwire-scenario` and `badwire-proto` are fuzzed with
-  cargo-fuzz: `cargo +nightly fuzz run <target>`. Never change the pinned toolchain to fuzz.
+  cargo-fuzz. From the crate's `fuzz/` folder run `cargo +nightly fuzz run <target>
+  corpus/<target> seeds/<target> -- -max_total_time=600`. Commit seeds in `fuzz/seeds/`;
+  `corpus/` is generated. On Windows, first put the MSVC `bin\Hostx64\x64` folder that holds
+  `clang_rt.asan_dynamic-x86_64.dll` on PATH. Never change the pinned toolchain to fuzz.
 
 ## VM suite (tier 2, §12)
 
@@ -70,16 +72,14 @@ cargo xtask vm-test --filter <test-id>
   needs them and they are missing, stop and report it. Do not work around it.
 - `vm-setup --check` reports what is missing and changes nothing. The VM name, addresses and
   credential name come from `xtask.toml`. The suite needs Hyper-V Administrators on the host.
-- Each run writes to `target/vm-results/<timestamp>/`, and `target/vm-results/latest/` is the
-  last run. The command exits non-zero if any test failed.
+- Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last. Failures exit non-zero.
 - Read `target/vm-results/latest/summary.json`. It holds the suite, start and end time, Windows
   build, and for each test its ID, result, duration and artefact paths. M0-08 fixes the exact
   keys. To diagnose a failure, open that test's artefact paths. Retries follow §12's flake policy.
 
 ## Safety rules
 
-- Never load the WinDivert driver, or any driver, on the host. Never run a binary there that
-  calls `WinDivertOpen`.
+- Never load any driver on the host, WinDivert included, or run a binary there that opens it.
 - Never change network settings on the host: adapters, offload, addresses, routes, DNS, firewall
   or virtual switches.
 - Driver tests run only inside the test VM through `cargo xtask vm-test`. The one exception is
