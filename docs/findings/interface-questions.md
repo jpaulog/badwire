@@ -216,7 +216,7 @@ The last column describes the draft as it was before the decisions. The "Decisio
 - The host owns the spare packets. `badwire-core` has no shared pool object and no `Drop` behaviour.
 - `Outbox` gains a list of spent packets: every buffer the engine no longer needs comes back through it, whether the packet was dropped, discarded or replaced.
 - The engine keeps a small reserve of spares for `Emit`, `Replace` and forged packets, sized in `EngineConfig` and refilled from its own spent packets. `Ctx` lends one. With the reserve empty the module cannot emit, and a counter says so.
-- The host returns buffers from the engine thread to the capture thread over a second bounded single-producer ring.
+- The host returns buffers from the engine thread to the capture thread over a bounded single-producer ring of its own, the return ring.
 
 ### Q5. One buffer size cannot fit the 256 MiB cap
 

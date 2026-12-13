@@ -142,8 +142,8 @@ Every impairment module needs:
 ## Needs human review: do not merge these yourself, list them for the user
 
 - Interface changes: the Engine API, the `Module` trait and `Verdict`, `PacketBackend`,
-  `ProcessSource`, the rule and target schema, `badwire-proto` types, the scenario schema and the
-  Lua `badwire` table (§13, Interfaces to freeze first).
+  `ProcessSource`, the host clock trait, the rule and target schema, `badwire-proto` types, the
+  scenario schema and the Lua `badwire` table (§13, Interfaces to freeze first).
 - Any `unsafe` code.
 - The pipe ACL, token handling and the TCP listener's authentication.
 - Anything in §10, including the fail-open tests.
