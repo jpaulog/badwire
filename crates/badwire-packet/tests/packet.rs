@@ -457,6 +457,21 @@ fn icmpv4_all_zero_message_keeps_a_valid_checksum() {
     p.write_payload(0, &[0, 1]).unwrap();
     assert_eq!(p.icmp_header().unwrap().checksum, 0);
     assert_eq!(p.verify_checksums().transport, ChecksumState::Invalid);
+
+    // An all-zero message with a stored 0x0000 is invalid, and a write
+    // that leaves it all zeros must not repair it.
+    let mut bytes =
+        build(&Spec { proto: Proto::Icmp, icmp_type: 0, payload: vec![0; 4], ..Spec::default() });
+    let mut p = IpPacket::parse(&mut bytes[..]).unwrap();
+    let start = p.transport_offset();
+    p.as_mut_bytes()[start..start + 8].copy_from_slice(&[0; 8]);
+    assert_eq!(p.verify_checksums().transport, ChecksumState::Invalid);
+    let len = p.payload().len();
+    for (offset, data) in [(0, &[0u8][..]), (len, &[][..]), (1, &[0, 0][..])] {
+        p.write_payload(offset, data).unwrap();
+        assert_eq!(p.icmp_header().unwrap().checksum, 0, "write at {offset}");
+        assert_eq!(p.verify_checksums().transport, ChecksumState::Invalid);
+    }
 }
 
 #[test]
@@ -474,6 +489,35 @@ fn write_payload_refuses_later_fragments() {
     let mut p = IpPacket::parse(&mut tiny[..]).unwrap();
     assert_eq!(p.transport(), TransportKind::Opaque);
     assert_eq!(p.write_payload(0, b"x"), Err(Error::Fragment));
+    // A later UDP fragment too.
+    let mut udp_later = build(&Spec { proto: Proto::Udp, dont_fragment: false, ..Spec::default() });
+    udp_later[6..8].copy_from_slice(&0x0002u16.to_be_bytes());
+    let mut p = IpPacket::parse(&mut udp_later[..]).unwrap();
+    assert_eq!(p.write_payload(0, b"x"), Err(Error::Fragment));
+
+    // Fragments of protocols the crate does not parse are written as is:
+    // GRE (47) first and later fragments over IPv4, and protocol 1 (ICMP
+    // for IPv4) in a first fragment over IPv6.
+    for off_flags in [0x2000u16, 0x0003] {
+        let mut gre =
+            build(&Spec { proto: Proto::Other(47), dont_fragment: false, ..Spec::default() });
+        gre[6..8].copy_from_slice(&off_flags.to_be_bytes());
+        let mut p = IpPacket::parse(&mut gre[..]).unwrap();
+        assert_ne!(p.fragmentation(), Fragmentation::None);
+        p.write_payload(1, b"GRE").unwrap();
+        assert_eq!(&p.payload()[1..4], b"GRE");
+    }
+    let base = build(&Spec { v6: true, proto: Proto::Other(1), ..Spec::default() });
+    let mut v6_first = base[..40].to_vec();
+    v6_first[6] = ipv6::FRAGMENT;
+    v6_first.extend_from_slice(&[1, 0, 0x00, 0x01, 0, 0, 0, 5]);
+    v6_first.extend_from_slice(&base[40..]);
+    let len = u16::try_from(v6_first.len() - 40).unwrap();
+    v6_first[4..6].copy_from_slice(&len.to_be_bytes());
+    let mut p = IpPacket::parse(&mut v6_first[..]).unwrap();
+    assert_eq!((p.fragmentation(), p.transport()), (Fragmentation::First, TransportKind::Opaque));
+    p.write_payload(0, b"x").unwrap();
+    assert_eq!(p.payload()[0], b'x');
     // A first fragment's checksum covers the datagram; the incremental
     // update keeps it in step.
     let mut first = build(&Spec { dont_fragment: false, ..Spec::default() });

@@ -637,29 +637,54 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> IpPacket<T> {
     /// their pseudo-header holds a non-zero protocol number, but an ICMPv4
     /// message can. A UDP result of zero is stored as 0xFFFF anyway; an
     /// ICMPv4 result of zero becomes 0xFFFF only when the whole message is
-    /// zeros, so a checksum that was wrong before stays wrong.
+    /// zeros after the write and the checksum was valid before it.
+    ///
+    /// A zero result on an all-zero message means the old checksum matched
+    /// the old data modulo 0xFFFF: either it was valid, or the message was
+    /// already all zeros with a stored 0x0000, which is invalid. The second
+    /// case keeps 0x0000, so a checksum that was wrong before stays wrong.
     fn write_transport(&mut self, off: usize, new: &[u8]) -> Result<(), Error> {
         let field = self.transport_checksum_offset();
         let absent = self.udp_checksum_absent();
         let kind = self.layout.transport;
         let odd = off.checked_sub(self.layout.transport_offset).ok_or(Error::OutOfRange)? % 2 == 1;
         let buf = self.buf.as_mut();
+        // (field, new checksum, whether the checksum was 0x0000 over bytes
+        // that were already zeros)
         let updated = match field {
             Some(field) if !absent => {
                 let old = bytes::range(buf, off, new.len())?;
-                let sum = checksum::update_bytes(bytes::u16_at(buf, field)?, odd, old, new);
-                Some((field, if kind == TransportKind::Udp && sum == 0 { 0xFFFF } else { sum }))
+                let stored = bytes::u16_at(buf, field)?;
+                let zero_before = stored == 0 && old.iter().all(|&b| b == 0);
+                let sum = checksum::update_bytes(stored, odd, old, new);
+                let sum = if kind == TransportKind::Udp && sum == 0 { 0xFFFF } else { sum };
+                Some((field, sum, zero_before))
             }
             _ => None,
         };
         bytes::put(buf, off, new)?;
-        if let Some((field, sum)) = updated {
+        if let Some((field, sum, zero_before)) = updated {
             bytes::put_u16(buf, field, sum)?;
-            if kind == TransportKind::Icmpv4 && sum == 0 && self.icmpv4_message_is_zero(field) {
+            if kind == TransportKind::Icmpv4
+                && sum == 0
+                && !zero_before
+                && self.icmpv4_message_is_zero(field)
+            {
                 bytes::put_u16(self.buf.as_mut(), field, 0xFFFF)?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the upper-layer protocol is one whose header and checksum
+    /// this crate parses: TCP, UDP, ICMP over IPv4 or ICMPv6 over IPv6.
+    fn is_checksummed_protocol(&self) -> bool {
+        matches!(
+            (self.layout.version, self.layout.protocol),
+            (_, PROTO_TCP | PROTO_UDP)
+                | (IpVersion::V4, PROTO_ICMP)
+                | (IpVersion::V6, PROTO_ICMPV6)
+        )
     }
 
     /// Whether a whole (unfragmented) ICMPv4 message is zeros apart from its
@@ -712,21 +737,23 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> IpPacket<T> {
     /// it was correct before. In a first fragment the checksum covers the
     /// whole datagram, and the incremental update keeps it correct too.
     ///
-    /// An opaque payload (see [`TransportKind::Opaque`]) has no checksum
-    /// this crate knows, and is written as is.
+    /// The payload of a protocol this crate does not parse (GRE, ESP, SCTP
+    /// and the like; see [`TransportKind::Opaque`]) has no checksum this
+    /// crate knows, and is written as is, in a fragment too.
     ///
     /// # Errors
     ///
     /// - [`Error::OutOfRange`] if the bytes do not fit inside the payload.
-    /// - [`Error::Fragment`] for a fragment whose transport header was not
-    ///   parsed: a later fragment, whose transport checksum is in the first
-    ///   fragment, or a first fragment too short for its transport header,
-    ///   whose payload would overlap that header. Neither checksum can be
-    ///   kept correct. Use [`payload_mut`](Self::payload_mut) to change the
-    ///   bytes anyway.
+    /// - [`Error::Fragment`] for a fragment of TCP, UDP, ICMP over IPv4 or
+    ///   ICMPv6 over IPv6 whose transport header was not parsed: a later
+    ///   fragment, whose transport checksum is in the first fragment, or a
+    ///   first fragment too short for its transport header, whose payload
+    ///   would overlap that header. Neither checksum can be kept correct.
+    ///   Use [`payload_mut`](Self::payload_mut) to change the bytes anyway.
     pub fn write_payload(&mut self, offset: usize, data: &[u8]) -> Result<(), Error> {
         if self.layout.fragmentation != Fragmentation::None
             && self.layout.transport == TransportKind::Opaque
+            && self.is_checksummed_protocol()
         {
             return Err(Error::Fragment);
         }

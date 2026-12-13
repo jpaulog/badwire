@@ -29,8 +29,10 @@ pub enum Error {
     /// The operation does not apply to this packet: a DF bit on IPv6, a TCP
     /// change on a UDP packet, or IPv4 and IPv6 addresses mixed.
     Unsupported,
-    /// The packet is an IP fragment, so its transport checksum covers bytes
-    /// that are not here.
+    /// The operation does not apply to an IP fragment: its TCP, UDP, ICMP or
+    /// ICMPv6 checksum covers bytes that are not here, or lies in a header
+    /// this fragment cuts short, or changing its length would leave a gap
+    /// in the datagram.
     Fragment,
     /// The MSS can be set only on a segment with SYN set.
     NotSyn,
