@@ -163,8 +163,8 @@ impl State {
 /// # Ok(())
 /// # }
 /// ```
-// TODO(interface-questions Q23): these owner-table rules are this draft's
-// model; M5 must check them against Windows.
+// TODO(interface-questions Q23): these owner-table rules are a model; M5
+// checks them against Windows.
 #[derive(Debug)]
 pub struct SimProcessSource {
     clock: VirtualClock,

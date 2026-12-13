@@ -43,9 +43,9 @@ pub struct EndpointEvent {
     pub endpoint: Endpoint,
 }
 
-/// One event from a [`ProcessSource`].
+/// One event from a [`ProcessSource`]. The tracker must handle every one,
+/// so the type is not `#[non_exhaustive]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum ProcessEvent {
     /// A socket or flow event.
     Endpoint(EndpointEvent),
@@ -101,11 +101,10 @@ pub struct EndpointOwner {
 /// event feed can implement it.
 ///
 /// [`SimProcessSource`]: crate::sim::SimProcessSource
-// TODO(interface-questions Q16): whether the tracker or the engine keeps
-// the endpoint table is open.
-// TODO(interface-questions Q23): raw events and queries here, with the
-// tracker above the trait; the reuse of a process ID between an event and
-// `identify`; and the driver uses and selectors this trait does not cover.
+// TODO(interface-questions Q23): decided; the trait is drafted here and
+// frozen in M5, with its first Windows implementation. M5 also decides how
+// the tracker notices a process ID reused between an event and `identify`,
+// and gives `socket_block` a trait of its own.
 pub trait ProcessSource: Send + Sync {
     /// Receives events, appending them to `out` in the order the source
     /// got them, and returns how many it appended. That is not always the

@@ -6,13 +6,13 @@
 //! microsecond or nanosecond timestamps, and only the link types whose
 //! records are bare IP packets, which is what the engine works on. Malformed
 //! input gives an error and never panics.
-// TODO(interface-questions Q25): pcapng and Ethernet captures are not read,
-// and a pcap says nothing of a packet's direction.
+// TODO(interface-questions Q25): decided; Ethernet captures, a writer,
+// per-packet direction and pcapng arrive with the golden traces in M2.
 
 use std::fmt;
 use std::io;
 
-use badwire_core::Nanos;
+use badwire_core::{MAX_PACKET_LEN, Nanos};
 
 /// Magic number of a pcap file with microsecond timestamps.
 const MAGIC_MICROS: u32 = 0xA1B2_C3D4;
@@ -29,8 +29,6 @@ const RAW_IP_LINK_TYPES: [u32; 3] = [101, 228, 229];
 const FILE_HEADER_LEN: usize = 24;
 /// Length of the header before each record's bytes.
 const RECORD_HEADER_LEN: usize = 16;
-/// The longest IP packet: an IPv6 header and a full 16-bit payload length.
-const MAX_PACKET_LEN: usize = 40 + 0xFFFF;
 
 /// Why a pcap file could not be read.
 #[derive(Debug)]

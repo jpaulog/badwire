@@ -17,16 +17,19 @@
 //!   [`PacketMeta`].
 //! - [`Engine`] is the engine API: [`ingest`](Engine::ingest),
 //!   [`notify`](Engine::notify), [`next_deadline`](Engine::next_deadline),
-//!   [`poll`](Engine::poll) and [`apply`](Engine::apply), with [`SideEvent`],
-//!   [`Command`], [`Reply`] and [`Outbox`].
+//!   [`poll`](Engine::poll), [`apply`](Engine::apply) and
+//!   [`snapshot`](Engine::snapshot), with [`SideEvent`], [`Command`],
+//!   [`Reply`], [`Outbox`] and [`Stats`].
 //! - [`Module`] and [`Verdict`] are the impairment module interface.
 //!
-//! Every open design choice is marked `TODO(interface-questions Qn)`, where
-//! `Qn` is a question in `docs/findings/interface-questions.md`.
+//! The design choices behind these types are decided in
+//! `docs/findings/interface-questions.md`. A `TODO(interface-questions Qn)`
+//! marks a part of decision `Qn` that a later milestone builds.
+//!
+//! Only the error enums and [`Value`] are `#[non_exhaustive]`. Every other
+//! enum must be matched completely, so that a new event or command fails to
+//! compile until it is handled.
 
-// TODO(interface-questions Q9): `no_std` is a proposal.
-// TODO(interface-questions Q30): which of the drafted types are
-// `#[non_exhaustive]` is a proposal.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -41,9 +44,11 @@ mod packet;
 mod time;
 
 pub use command::{Command, EngineError, Reply};
-pub use engine::{Engine, EngineConfig};
-pub use event::{Endpoint, Event, EventKind, ProcessInfo, ProcessKey, SideEvent};
+pub use engine::{Engine, EngineConfig, OverloadPolicy, Stats};
+pub use event::{Endpoint, Event, EventKind, FlowOperation, ProcessInfo, ProcessKey, SideEvent};
 pub use module::{Ctx, Module, ModuleStats, ParamError, Value, Verdict};
-pub use outbox::Outbox;
-pub use packet::{Checksums, Direction, Packet, PacketError, PacketMeta};
+pub use outbox::{OutPacket, Outbox, Request};
+pub use packet::{
+    Checksums, Direction, MAX_PACKET_LEN, Packet, PacketError, PacketMeta, SMALL_PACKET_LEN,
+};
 pub use time::Nanos;

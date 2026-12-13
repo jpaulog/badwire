@@ -16,26 +16,40 @@ pub enum Recv {
     /// backend never blocks, and returns it whenever nothing is due at the
     /// current virtual time.
     Idle,
-    /// The backend was shut down and everything it had captured has been
-    /// received. Nothing more will come.
+    /// Nothing more will come: the backend was shut down and everything it
+    /// had captured has been received, or it was aborted.
     Closed,
 }
 
-/// Why a backend call failed.
-// TODO(interface-questions Q22): one error type for every backend, where
-// each could have its own; and what a failed batch send leaves sent.
+/// What a send call did with its batch.
+// TODO(interface-questions Q22): decided that `send` reports how many
+// packets the driver refused; M1 confirms this type with the WinDivert
+// backend, where the VM shows what a refused packet does to a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SendOutcome {
+    /// How many packets of the batch the driver refused. They were skipped
+    /// and every other packet was sent. The host counts them as
+    /// `send_refused` (specification, section 8).
+    pub refused: usize,
+}
+
+/// Why a backend call failed. One type serves every backend, so the host's
+/// fail-open code handles them all alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BackendError {
     /// The next captured packet does not fit the spare packet it was to be
-    /// received into. The packet stays with the backend and is offered
-    /// again on the next call.
+    /// received into, and that spare is smaller than
+    /// [`MAX_PACKET_LEN`](badwire_core::MAX_PACKET_LEN). The packet stays
+    /// with the backend and is offered again on the next call.
     BufferTooSmall {
-        /// The packet's length in bytes.
+        /// The packet's length in bytes. Never more than `MAX_PACKET_LEN`.
         needed: usize,
         /// The capacity of the spare packet offered.
         capacity: usize,
     },
+    /// The backend was aborted and can no longer send.
+    Aborted,
     /// The operating system or the driver refused the call.
     Os {
         /// The operating system's error code.
@@ -50,6 +64,7 @@ impl fmt::Display for BackendError {
                 f,
                 "a captured packet of {needed} bytes does not fit a buffer of {capacity} bytes"
             ),
+            Self::Aborted => f.write_str("the backend was aborted"),
             Self::Os { code } => write!(f, "the operating system returned error {code}"),
         }
     }
@@ -66,24 +81,45 @@ impl core::error::Error for BackendError {}
 /// what a backend needs in order to reinject a packet travels in the
 /// packet's [`PacketMeta`], which the engine carries and never rebuilds.
 ///
-/// One backend is shared by the capture thread, which calls
-/// [`recv`](PacketBackend::recv), the engine thread, which calls
-/// [`send`](PacketBackend::send), and whoever stops capture, so every
-/// method takes `&self`. Only one thread calls `recv` at a time, and only
-/// one calls `send`; an implementation may rely on that and need not make
-/// two concurrent `recv` calls work.
+/// A backend is used through its three parts, which [`split`] hands out
+/// (specification, section 3, Backend parts):
 ///
-/// A backend stops diverting when it is dropped: traffic then flows
-/// normally. That is the first fail-open rule of the specification's
-/// section 10, and every implementation must keep it.
+/// - the [receiving part](PacketReceiver), owned by the capture thread;
+/// - the [sending part](PacketSender), owned by the engine thread;
+/// - the [control part](BackendControl), which any thread may call to stop
+///   the backend.
 ///
+/// The first two take `&mut self`. A backend that packs a batch into one
+/// buffer keeps that buffer as a plain field of the part, with no lock on
+/// the data path, and the compiler sees to it that one thread receives and
+/// one sends.
+///
+/// Diversion ends when all three parts have been dropped, as it does after
+/// [`BackendControl::abort`], and when the backend is dropped before it is
+/// split: traffic then flows normally. That is the first fail-open rule of
+/// the specification's section 10, and every implementation must keep it.
+///
+/// [`split`]: PacketBackend::split
 /// [`SimBackend`]: crate::sim::SimBackend
 /// [`PacketMeta`]: badwire_core::PacketMeta
-// TODO(interface-questions Q19): how a backend is told what to capture is
-// not drafted; the WinDivert filter text must not appear here.
-// TODO(interface-questions Q20): `&self` methods on one shared object,
-// where the backend could split into a receiving and a sending half.
-pub trait PacketBackend: Send + Sync {
+pub trait PacketBackend {
+    /// The receiving part.
+    type Receiver: PacketReceiver;
+    /// The sending part.
+    type Sender: PacketSender;
+    /// The control part.
+    type Control: BackendControl;
+
+    /// Takes the backend apart into its receiving, sending and control
+    /// parts.
+    fn split(self) -> (Self::Receiver, Self::Sender, Self::Control);
+}
+
+/// The receiving part of a [`PacketBackend`]. One thread owns it.
+// TODO(interface-questions Q5): decided that the backend counts the
+// packets it discards as `oversize_dropped`; how the host reads that count
+// from a backend is fixed with the first counters in M1.
+pub trait PacketReceiver: Send {
     /// Receives captured packets into the spare packets of `batch`,
     /// starting at the front, and returns how many it filled.
     ///
@@ -94,35 +130,35 @@ pub trait PacketBackend: Send + Sync {
     /// place before the next call.
     ///
     /// The call may block until a packet arrives or the backend is shut
-    /// down; see [`Recv`].
+    /// down or aborted; see [`Recv`]. With an empty `batch` it receives
+    /// and discards nothing, and reports [`Recv::Idle`], or
+    /// [`Recv::Closed`] if nothing more can come.
+    ///
+    /// Receiving cannot stall (specification, section 3, Buffer sizes):
+    ///
+    /// - A packet that fits no buffer of
+    ///   [`MAX_PACKET_LEN`](badwire_core::MAX_PACKET_LEN) bytes is not an
+    ///   IP packet. The backend discards it, counts it as
+    ///   `oversize_dropped` and goes on with the next one, before and after
+    ///   a shutdown.
+    /// - Every other packet fits a spare of `MAX_PACKET_LEN` bytes, and the
+    ///   caller always has one at hand for the retry described below.
     ///
     /// # Errors
     ///
     /// [`BackendError::BufferTooSmall`] if the first packet does not fit
-    /// `batch[0]`. If a later packet does not fit its spare, the call
-    /// returns the packets before it and reports the error on the next
-    /// call. No packet is lost either way.
-    ///
-    /// The packet that did not fit blocks every packet behind it until it
-    /// is received, so the caller must answer the error by offering a
-    /// spare of at least `needed` bytes. A caller that cannot must shut the
-    /// backend down, so that traffic flows again; retrying with the same
-    /// spare would hold up all diverted traffic for good. A spare of 65,575
-    /// bytes holds any IP packet.
-    ///
-    /// The rule is the same after [`shutdown`](PacketBackend::shutdown): a
-    /// captured packet that does not fit is reported with this error on
-    /// every call, and [`Recv::Closed`] is not returned while it waits. A
-    /// caller that drains a backend must therefore not loop until `Closed`
-    /// without answering the error. If it cannot offer a large enough
-    /// spare, it stops draining and drops the backend, and the packets
-    /// still inside are lost.
-    // TODO(interface-questions Q5): the host needs a spare of the largest
-    // size at hand at all times, or capture stalls.
-    // TODO(interface-questions Q21): the caller supplies the buffers, and
-    // the backend copies each packet into one.
-    fn recv(&self, batch: &mut [Packet]) -> Result<Recv, BackendError>;
+    /// `batch[0]` and `batch[0]` is smaller than `MAX_PACKET_LEN`. If a
+    /// later packet does not fit its spare, the call returns the packets
+    /// before it and reports the error on the next call. No packet is lost
+    /// either way: the caller puts a spare of `MAX_PACKET_LEN` bytes at the
+    /// front and calls again. The error is never reported for a spare of
+    /// that size, so the retry succeeds, and a loop that receives until
+    /// [`Recv::Closed`] ends.
+    fn recv(&mut self, batch: &mut [Packet]) -> Result<Recv, BackendError>;
+}
 
+/// The sending part of a [`PacketBackend`]. One thread owns it.
+pub trait PacketSender: Send {
     /// Reinjects `packets`, in order. Each goes out as its metadata says:
     /// direction, interface, loopback flag and checksum flags are used as
     /// they are.
@@ -130,23 +166,73 @@ pub trait PacketBackend: Send + Sync {
     /// The packets are only read. The caller keeps them and reuses their
     /// buffers.
     ///
+    /// A packet the driver refuses, one left malformed by a fault for
+    /// example, never holds back the rest of its batch: the backend skips
+    /// it, sends the others and says in the [`SendOutcome`] how many it
+    /// skipped. Sending still works after
+    /// [`shutdown`](BackendControl::shutdown).
+    ///
     /// # Errors
     ///
-    /// A [`BackendError`] if the driver refused. Packets before the one
-    /// that failed may have been sent.
-    fn send(&self, packets: &[Packet]) -> Result<(), BackendError>;
+    /// A [`BackendError`] only when the backend as a whole can no longer
+    /// send, for example [`BackendError::Aborted`] after
+    /// [`abort`](BackendControl::abort). None of the batch is then known
+    /// to have been sent.
+    fn send(&mut self, packets: &[Packet]) -> Result<SendOutcome, BackendError>;
+}
 
-    /// Stops capturing. From this call on no packet is diverted. Packets
-    /// already captured can still be received, after which
-    /// [`recv`](PacketBackend::recv) returns [`Recv::Closed`]; a blocked
-    /// `recv` wakes up. Sending still works. A second call does nothing.
-    ///
-    /// `Closed` comes only once every captured packet has been received.
-    /// One that does not fit the caller's spare still has to be received
-    /// first; see the errors of `recv`.
+/// The control part of a [`PacketBackend`]: the two ways to stop it. Any
+/// thread may call it, also while the other two parts block in a call.
+///
+/// Each way is defined by its effect and not by a driver call, so a
+/// backend on another driver can keep the same promise.
+// TODO(interface-questions Q19): decided; `set_capture(&CaptureScope)`,
+// which tells the backend what to capture and which exemptions to hold in
+// the kernel, belongs to this part. It arrives with `CaptureScope` in M1.
+// TODO(interface-questions Q20): decided; M1 must show in the VM that
+// `abort` restores traffic on WinDivert, because the WinDivert
+// documentation does not say which call ends diversion. That test also
+// settles what the WinDivert backend does when the driver refuses the call.
+pub trait BackendControl: Send + Sync {
+    /// Stops capturing new packets. Packets already captured can still be
+    /// received, after which [`recv`](PacketReceiver::recv) reports
+    /// [`Recv::Closed`]; a blocked `recv` wakes up. Sending still works.
+    /// A second call does nothing. This is the graceful stop.
     ///
     /// # Errors
     ///
     /// A [`BackendError`] if the driver refused.
     fn shutdown(&self) -> Result<(), BackendError>;
+
+    /// Ends diversion: when the call returns, traffic flows as if the
+    /// backend did not exist. Packets still inside the backend may be
+    /// lost. From then on [`recv`](PacketReceiver::recv) reports
+    /// [`Recv::Closed`] and [`send`](PacketSender::send) fails with
+    /// [`BackendError::Aborted`]; calls blocked in either wake up. A second
+    /// call does nothing.
+    ///
+    /// This is what the watchdog of the specification's section 10 calls
+    /// when the engine thread is stuck. The call cannot fail: its contract
+    /// is its effect, and an implementation must not return before
+    /// diversion has ended.
+    fn abort(&self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BackendError;
+
+    #[test]
+    fn errors_say_what_happened() {
+        let too_small = BackendError::BufferTooSmall { needed: 3_000, capacity: 2_048 };
+        assert_eq!(
+            too_small.to_string(),
+            "a captured packet of 3000 bytes does not fit a buffer of 2048 bytes"
+        );
+        assert_eq!(BackendError::Aborted.to_string(), "the backend was aborted");
+        assert_eq!(
+            BackendError::Os { code: 5 }.to_string(),
+            "the operating system returned error 5"
+        );
+    }
 }

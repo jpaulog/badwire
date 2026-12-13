@@ -13,17 +13,19 @@
 //! before the socket event that explains it.
 //!
 //! Entries are delivered in `deliver_at` order. Entries of one source due
-//! at the same instant keep the order in which they were scripted. Across
-//! the two sources nothing orders them, so a host loop that merges both
-//! must pick a rule; to script an order, give the entries different
-//! delivery times, one nanosecond apart if need be.
+//! at the same instant keep the order in which they were scripted. Where a
+//! process event and a packet are due at the same instant, the host loop
+//! takes the process event first (specification, section 2, Threads); to
+//! script the other order, give the entries different delivery times, one
+//! nanosecond apart if need be.
 //!
 //! A host loop over the simulated backends is single-threaded: it moves
-//! the clock to the earliest of [`SimBackend::next_delivery`],
+//! the clock to the earliest of [`SimHandle::next_delivery`],
 //! [`SimProcessSource::next_delivery`] and the engine's next deadline, then
 //! receives, ingests, polls and sends.
-// TODO(interface-questions Q24): the clock the host loop reads is not one
-// of the interfaces the spec freezes; only the simulated one is drafted.
+// TODO(interface-questions Q24): decided; the clock trait through which one
+// host loop reads time and waits, in production and here, arrives in M1
+// and is frozen with `PacketBackend`. Only the simulated clock is drafted.
 
 mod backend;
 mod pcap;
@@ -35,7 +37,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use badwire_core::Nanos;
 
-pub use backend::{SentPacket, SimBackend, SimPacket};
+pub use backend::{
+    SentPacket, SimBackend, SimControl, SimHandle, SimPacket, SimReceiver, SimSender,
+};
 pub use pcap::PcapError;
 pub use process::{SimProcess, SimProcessEvent, SimProcessSource};
 
