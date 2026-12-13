@@ -64,7 +64,7 @@ Ten proposals change or add to a signature the spec prints, or to a trait M1 fre
 | Q27 | How do statistics leave the engine? | A snapshot method on `Engine` | No: not drafted |
 | Q28 | What do the capture taps need from the engine? | Dropped packets and a per-packet note, through `Outbox` | No: not drafted |
 | Q29 | How does the engine learn it is behind, or that the system suspends? | Lag from the capture time; a command that releases without removing rules | No: not drafted |
-| Q30 | Which drafted types may grow without breaking their users? | The enums that will gain variants | Yes |
+| Q30 | Which drafted types may grow without breaking their users? | The enums and structs that will gain variants or fields | Yes |
 
 ---
 
@@ -212,9 +212,9 @@ Ten proposals change or add to a signature the spec prints, or to a trait M1 fre
 | `forwarded` | Routed through this machine (gateway mode) | The Forward handle's layer |
 | `interface`, `sub_interface` | Interface indexes | `IfIdx`, `SubIfIdx` |
 | `checksums` | Which of the IP, TCP and UDP checksums are known correct | `IPChecksum`, `TCPChecksum`, `UDPChecksum` |
-| `backend_token` | A `u64` the backend owns and the engine only copies | None; zero |
+| `backend_token` | A `u64` the backend owns and the engine only copies | No field of its own; it would carry `Impostor` (see below) |
 
-Left out: `IPv6`, which the bytes say; `Sniffed`, since the Data handle never sniffs; `Impostor`.
+Left out: `IPv6`, which the bytes say; `Sniffed`, since the Data handle never sniffs; `Impostor`, which has no field of its own and would travel in the token.
 
 **Why the token.** A frame-level backend such as WinpkFilter needs the adapter and the link addresses to reinject, and an IP-only buffer has no room for a link header. With the token, such a backend keeps what it needs in its own table and finds it again, also for a forged packet that copied the metadata of its trigger. `direction` tells it which way to address the frame.
 
@@ -621,6 +621,13 @@ The `reviewer` subagent found these four. They are short because nothing is draf
 **Proposed answer.** Keep the split. A new field in `PacketMeta` should make every backend fail to compile until it fills the field in.
 
 **Consequences.** A new `EndpointEventKind` or a new `PacketMeta` field after M1 is a breaking change that touches every backend, which is the intent.
+
+**Surface beyond the task's list.** The review asked whether every public item is needed, since M1 freezes what is public. Two were removed: `Direction::reversed` and `Packet::copy_from`, which only tests used. A duplicate is made with `set_bytes` and `meta_mut`. These stay, each for a reason:
+- `Packet::set_len`: a module that shortens or lengthens a packet in place (`corrupt`, a rewritten DNS answer) has no other way to change the length without a second buffer. Only its own tests call it today.
+- `Packet::clear`: it resets a returned packet, so that no stale metadata survives in a spare. Only its own tests call it today, because a backend overwrites bytes and metadata when it fills a spare. It could go; say so if you want the smaller surface.
+- `Packet::set_bytes` and `Packet::default()`: a backend fills a spare with the first, and `take` (Q10) leaves the second behind.
+- `Ctx::new` and `Ctx::requested_wake`: see Q14.
+- The types the traits need but the task did not name: `Direction`, `Checksums`, `PacketError`, `Endpoint`, `ProcessKey`, `ProcessInfo`, `Event`, `EventKind`, `EngineConfig`, `EngineError`, `Recv`, `BackendError`, and the event types of `ProcessSource`.
 
 ---
 

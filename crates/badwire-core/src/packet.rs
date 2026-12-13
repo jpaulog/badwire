@@ -23,17 +23,6 @@ pub enum Direction {
     Inbound,
 }
 
-impl Direction {
-    /// The opposite direction, for a forged reply to the packet's sender.
-    #[must_use]
-    pub const fn reversed(self) -> Self {
-        match self {
-            Self::Outbound => Self::Inbound,
-            Self::Inbound => Self::Outbound,
-        }
-    }
-}
-
 /// Which checksums of a packet are known to be correct.
 ///
 /// With checksum offload a captured packet can carry any checksum value,
@@ -64,8 +53,8 @@ pub struct Checksums {
 /// The default value describes no real packet. It is what a spare, empty
 /// [`Packet`] carries until a backend fills it.
 // TODO(interface-questions Q8): the field list, and the opaque
-// `backend_token`, are a proposal. WinDivert's sniffed and impostor flags
-// are left out.
+// `backend_token`, are a proposal. WinDivert's sniffed flag is left out,
+// and its impostor flag would travel in the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PacketMeta {
     /// When the driver captured the packet, on the engine clock. This is
@@ -134,7 +123,7 @@ impl core::error::Error for PacketError {}
 /// who keeps the spare packets is the host's business.
 ///
 /// The type is deliberately not `Clone`, because a clone would allocate. A
-/// duplicate is made with [`copy_from`](Packet::copy_from) into a spare.
+/// duplicate is made by copying the bytes and metadata into a spare.
 ///
 /// The bytes are one IP packet starting at the IP header, as the driver
 /// delivers it. Parsing is `badwire-packet`'s job.
@@ -282,19 +271,6 @@ impl Packet {
         &mut self.meta
     }
 
-    /// Makes this packet a copy of `source`: the same bytes and metadata,
-    /// in this packet's own buffer. This is how a duplicate is made.
-    ///
-    /// # Errors
-    ///
-    /// [`PacketError::TooLarge`] if `source` is longer than this packet's
-    /// capacity. The packet is then unchanged.
-    pub fn copy_from(&mut self, source: &Self) -> Result<(), PacketError> {
-        self.set_bytes(source.bytes())?;
-        self.meta = source.meta;
-        Ok(())
-    }
-
     /// Empties the packet and resets its metadata, keeping the buffer, so
     /// the value can serve as a spare again.
     pub fn clear(&mut self) {
@@ -422,20 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_from_duplicates_bytes_and_metadata() {
-        let original = Packet::from_bytes(&[5, 6, 7], meta());
-        let mut spare = Packet::with_capacity(16);
-        spare.copy_from(&original).unwrap();
-        assert_eq!(spare, original);
-        assert_eq!(spare.capacity(), 16);
-
-        let mut small = Packet::with_capacity(2);
-        assert_eq!(small.copy_from(&original), Err(PacketError::TooLarge { len: 3, capacity: 2 }));
-        assert!(small.is_empty());
-        assert_eq!(*small.meta(), PacketMeta::default());
-    }
-
-    #[test]
     fn clear_keeps_the_buffer_for_reuse() {
         let mut packet = Packet::from_bytes(&[1, 2, 3, 4], meta());
         packet.clear();
@@ -459,7 +421,8 @@ mod tests {
     fn equality_ignores_capacity() {
         let exact = Packet::from_bytes(&[1, 2], meta());
         let mut roomy = Packet::with_capacity(100);
-        roomy.copy_from(&exact).unwrap();
+        roomy.set_bytes(exact.bytes()).unwrap();
+        *roomy.meta_mut() = *exact.meta();
         assert_eq!(exact, roomy);
 
         roomy.meta_mut().direction = Direction::Outbound;
@@ -487,12 +450,6 @@ mod tests {
         let text = format!("{packet:?}");
         assert!(text.starts_with("Packet { len: 1, capacity: 8, meta: PacketMeta {"), "{text}");
         assert!(!text.contains("170") && !text.contains("187"), "{text}");
-    }
-
-    #[test]
-    fn reversed_flips_the_direction() {
-        assert_eq!(Direction::Outbound.reversed(), Direction::Inbound);
-        assert_eq!(Direction::Inbound.reversed(), Direction::Outbound);
     }
 
     #[test]

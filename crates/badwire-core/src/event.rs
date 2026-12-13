@@ -61,6 +61,8 @@ pub struct ProcessInfo {
 /// socket address also carries a scope ID and flow information, and two
 /// endpoints must compare equal whether they came from a packet or from a
 /// socket event.
+// TODO(interface-questions Q16): separate address and port fields are a
+// choice of this draft; the spec names the parts and no type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Endpoint {
     /// The IP protocol number: 6 for TCP, 17 for UDP.

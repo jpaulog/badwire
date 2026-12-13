@@ -134,6 +134,8 @@ impl Engine {
     /// # Errors
     ///
     /// None yet; see [`EngineError`].
+    // TODO(interface-questions Q15): whether `StopAll` with `discard` also
+    // drops packets that only wait for the next poll is not in the spec.
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError> {
         let _ = now;
         match cmd {

@@ -17,6 +17,8 @@
 // Every open design choice in this crate is marked
 // `TODO(interface-questions Qn)`, where `Qn` is a question in
 // `docs/findings/interface-questions.md`.
+// TODO(interface-questions Q30): which of this crate's types are
+// `#[non_exhaustive]` is a proposal.
 
 mod backend;
 mod process;
