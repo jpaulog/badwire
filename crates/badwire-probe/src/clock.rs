@@ -12,11 +12,20 @@
 //! reading, a few microseconds, and a later step of the system time (NTP, a
 //! manual change) cannot move a timestamp or make time run backwards.
 //!
+//! The agreement holds only if the wall clock was neither stepped nor slewed
+//! between the moments two processes anchored. An adjustment in that gap
+//! becomes a constant bias in every one-way delay. [`Clock::drift_ns`] measures
+//! how far the wall clock has moved against this clock since the anchor, and
+//! every document reports it as `clock_drift_ms`, so a run whose clock moved
+//! can be told from one whose clock did not.
+//!
 //! The values are meaningful across processes only on one machine. Across two
 //! machines the offset between their wall clocks is unknown, so a one-way delay
 //! is not measurable; use round-trip times there.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::stats::diff_ns;
 
 /// How many times the wall clock and the monotonic clock are paired when the
 /// clock is created. The pairing with the narrowest bracket wins.
@@ -52,6 +61,17 @@ impl Clock {
         // `best` is always `Some` after the loop; the fallback is unreachable.
         let (_, origin, origin_ns) = best.unwrap_or((Duration::ZERO, Instant::now(), 0));
         Self { origin, origin_ns }
+    }
+
+    /// How far this clock is ahead of a clock anchored to the wall clock now,
+    /// in nanoseconds: the change of the wall clock, against the monotonic one,
+    /// since this clock was created, plus the few microseconds of error of
+    /// anchoring. A large value means the wall clock was stepped or slewed
+    /// during the run, and that delays measured against another process's
+    /// clock may carry that much bias.
+    pub(crate) fn drift_ns(&self) -> i64 {
+        let fresh = Self::new();
+        diff_ns(self.now_ns(), fresh.now_ns())
     }
 
     /// The current time in nanoseconds on the shared timeline.
@@ -102,6 +122,14 @@ mod tests {
         // Separate anchors, same machine: a generous 5 ms bound still catches
         // an anchor that is wrong by a clock tick or an epoch.
         assert!(from_a.abs_diff(from_b) < 5_000_000, "{from_a} vs {from_b}");
+    }
+
+    #[test]
+    fn drift_is_small_when_nothing_moves_the_wall_clock() {
+        let clock = Clock::new();
+        std::thread::sleep(Duration::from_millis(50));
+        let drift = clock.drift_ns();
+        assert!(drift.abs() < 5_000_000, "{drift}");
     }
 
     #[test]

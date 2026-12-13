@@ -13,7 +13,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::clock::{Clock, wait_until};
 use crate::error::{Context, Error, Result, is_timeout};
-use crate::stats::{LossBursts, Reordering, Summary, UdpAnalyzer};
+use crate::stats::{LossBursts, MAX_SEQ, Reordering, Summary, UdpAnalyzer};
 use crate::wire::{UDP_HEADER_LEN, UdpHeader, UdpKind};
 
 /// How many times the end-of-run datagram is sent, so that loss of a few does
@@ -282,7 +282,15 @@ pub(crate) fn receive(socket: &UdpSocket, args: &RecvArgs, clock: &Clock) -> Res
                         peer.get_or_insert(from);
                         last_arrival = Some(Instant::now());
                         match header.kind {
-                            UdpKind::Fin => fin_count = Some(header.seq),
+                            UdpKind::Fin => {
+                                // The first count wins, and a count past the
+                                // limit is corrupt; neither may replace a good one.
+                                if fin_count.is_none() && header.seq <= MAX_SEQ {
+                                    fin_count = Some(header.seq);
+                                } else if header.seq > MAX_SEQ {
+                                    ignored += 1;
+                                }
+                            }
                             UdpKind::Data => {
                                 if analyzer.record(header.seq, header.send_ns, recv_ns) {
                                     bytes += n as u64;
@@ -439,16 +447,32 @@ mod tests {
         let socket = bind_socket("127.0.0.1:0".parse().unwrap(), 0).unwrap();
         let target = socket.local_addr().unwrap();
         let args =
-            RecvArgs { expect: Some(0), start_timeout: Duration::from_millis(400), ..recv_args() };
-        let noise = std::thread::spawn(move || {
-            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-            s.send_to(b"hello", target).unwrap();
-            s.send_to(&[0u8; 40], target).unwrap();
-        });
+            RecvArgs { expect: Some(0), start_timeout: Duration::from_millis(300), ..recv_args() };
+        // The socket is bound, so these wait in its buffer until `receive` runs.
+        let noise = UdpSocket::bind("127.0.0.1:0").unwrap();
+        noise.send_to(b"hello", target).unwrap();
+        noise.send_to(&[0u8; 40], target).unwrap();
         let report = receive(&socket, &args, &Clock::new()).unwrap();
-        noise.join().unwrap();
         assert_eq!(report.ignored_datagrams, 2);
         assert_eq!(report.received, 0);
+    }
+
+    #[test]
+    fn a_corrupt_end_of_run_count_is_ignored_and_the_first_good_one_wins() {
+        let socket = bind_socket("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+        let target = socket.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut buf = [0u8; UDP_HEADER_LEN];
+        for seq in [3, u64::MAX, 1_000] {
+            UdpHeader { kind: UdpKind::Fin, session: 7, seq, send_ns: 0 }.encode(&mut buf);
+            sender.send_to(&buf, target).unwrap();
+        }
+        let args = RecvArgs { idle_timeout: Duration::from_millis(300), ..recv_args() };
+        let report = receive(&socket, &args, &Clock::new()).unwrap();
+        assert_eq!((report.sent, report.lost), (3, 3));
+        assert!(matches!(report.sent_source, SentSource::Fin));
+        assert_eq!(report.ignored_datagrams, 1);
+        // Reaching here at all shows the run did not walk 2^64 sequence numbers.
     }
 
     #[test]

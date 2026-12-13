@@ -24,6 +24,10 @@ OUTPUT
     status             \"completed\", or \"not_implemented\" for dns and mtu.
     started_unix_ns    Wall-clock start of the run, nanoseconds since the Unix epoch.
     duration_s         Length of the run in seconds, from the monotonic clock.
+    clock_drift_ms     How far the wall clock moved against the monotonic clock
+                       during the run, in milliseconds (see CLOCK in `udp --help`).
+                       Close to 0 normally. A larger value means the system time was
+                       stepped or slewed, and one-way delays may carry that bias.
     result             The mode's measurements; see `badwire-probe <mode> --help`.
   Durations in `result` are milliseconds, named *_ms. Summaries have count, min,
   mean, p50, p99 and max; a percentile is the nearest-rank one. A summary is null
@@ -303,10 +307,14 @@ ROLES
   packets sent, so loss at the end of the run is counted.
 
 CLOCK
-  Timestamps come from a monotonic clock, aligned between processes on one
-  machine (see the source of the clock module). One-way delay is therefore valid
-  only with the sender and the receiver on the same machine. Across machines use
-  the round-trip time of `tcp`. A delay includes the time the sender and the
+  Timestamps come from a monotonic clock. Each process anchors it to the wall
+  clock once, at start-up, and never reads the wall clock again, so processes on
+  one machine agree to within a few microseconds provided the system time was not
+  stepped or slewed between their start-ups. If it was, every delay carries that
+  adjustment as a constant bias; `clock_drift_ms` in the output shows how far the
+  wall clock moved during the run (check it in both documents). One-way delay is
+  valid only with the sender and the receiver on the same machine. Across
+  machines use the round-trip time of `tcp`. A delay includes the time the sender and the
   receiver spend in user mode before and after the network stack, which a loaded
   machine makes larger.
 
@@ -360,14 +368,22 @@ OUTPUT (the envelope is at the end of this text)
                                   it, minus its own: arrival order 0 5 1 gives the
                                   late packet 1 an extent of 4.
     result.reordering.mean_extent Mean extent over the reordered packets, or null.
-    result.one_way_delay_ms.count   One-way delay of the first copy of each packet:
-    result.one_way_delay_ms.min     its arrival time minus the send time in its
-    result.one_way_delay_ms.mean    payload. May be negative if the clocks
-    result.one_way_delay_ms.p50     disagree, which is shown rather than hidden.
-    result.one_way_delay_ms.p99     The summary is null if nothing arrived.
-    result.one_way_delay_ms.max
-    result.inter_arrival_ms.count   Time between the arrivals of consecutive
-    result.inter_arrival_ms.min     distinct packets, in arrival order.
+    result.one_way_delay_ms       One-way delay of the first copy of each packet: its
+                                  arrival time minus the send time in its payload.
+                                  May be negative if the clocks disagree, which is
+                                  shown rather than hidden. A summary, null if
+                                  nothing arrived, with the fields:
+    result.one_way_delay_ms.count   Number of samples.
+    result.one_way_delay_ms.min     Smallest.
+    result.one_way_delay_ms.mean    Arithmetic mean.
+    result.one_way_delay_ms.p50     Median (nearest rank).
+    result.one_way_delay_ms.p99     99th percentile (nearest rank).
+    result.one_way_delay_ms.max     Largest.
+    result.inter_arrival_ms       Time between the arrivals of consecutive distinct
+                                  packets, in arrival order: a summary, null for
+                                  fewer than two arrivals, with the fields:
+    result.inter_arrival_ms.count
+    result.inter_arrival_ms.min
     result.inter_arrival_ms.mean
     result.inter_arrival_ms.p50
     result.inter_arrival_ms.p99
@@ -430,8 +446,10 @@ OUTPUT (the envelope is at the end of this text), the fields of `result`:
     result.elapsed_s            Seconds from the connection to the end of the run.
     result.send_rate_bps        bytes_sent in bits per second over elapsed_s.
     result.receive_rate_bps     bytes_received in bits per second over elapsed_s.
-    result.rtt_ms.count         Round-trip time of every frame that came back:
-    result.rtt_ms.min           a summary, or null if none did.
+    result.rtt_ms               Round-trip time of every frame that came back: a
+                                summary, or null if none did, with the fields:
+    result.rtt_ms.count         Number of frames.
+    result.rtt_ms.min
     result.rtt_ms.mean
     result.rtt_ms.p50
     result.rtt_ms.p99
@@ -441,8 +459,10 @@ OUTPUT (the envelope is at the end of this text), the fields of `result`:
     result.per_second[].bytes_sent      Bytes written in that second.
     result.per_second[].bytes_received  Bytes read back in that second.
     result.per_second[].frames_received Frames that came back whole in that second.
-    result.per_second[].rtt_ms.count    Round-trip times of those frames: a summary,
-    result.per_second[].rtt_ms.min      or null if no frame came back that second.
+    result.per_second[].rtt_ms          Round-trip times of those frames: a summary, or
+                                        null if no frame came back that second.
+    result.per_second[].rtt_ms.count
+    result.per_second[].rtt_ms.min
     result.per_second[].rtt_ms.mean
     result.per_second[].rtt_ms.p50
     result.per_second[].rtt_ms.p99
@@ -466,13 +486,16 @@ OUTPUT (the envelope is at the end of this text), the fields of `result`:
     result.counts.timed_out     Attempts with no answer within --timeout.
     result.counts.reset         Attempts reset while connecting or during --settle.
     result.counts.error         Other failures, such as an unreachable network.
-    result.duration_ms.count    Duration of every attempt: a summary, or null if
-    result.duration_ms.min      there were no attempts.
+    result.duration_ms          Duration of every attempt: a summary, or null if
+                                there were no attempts, with the fields:
+    result.duration_ms.count
+    result.duration_ms.min
     result.duration_ms.mean
     result.duration_ms.p50
     result.duration_ms.p99
     result.duration_ms.max
-    result.success_duration_ms.count  The same, for the successful attempts only.
+    result.success_duration_ms  The same, for the successful attempts only.
+    result.success_duration_ms.count
     result.success_duration_ms.min
     result.success_duration_ms.mean
     result.success_duration_ms.p50

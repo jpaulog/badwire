@@ -30,6 +30,9 @@ pub(crate) struct Envelope<'a, R: Serialize> {
     pub(crate) started_unix_ns: u64,
     /// Length of the run in seconds, on the monotonic clock.
     pub(crate) duration_s: f64,
+    /// How far the wall clock moved against the monotonic clock during the
+    /// run, in milliseconds; see `Clock::drift_ns`.
+    pub(crate) clock_drift_ms: f64,
     /// The mode's measurements.
     pub(crate) result: R,
 }
@@ -42,6 +45,7 @@ impl<'a, R: Serialize> Envelope<'a, R> {
         tag: Option<&'a str>,
         started_unix_ns: u64,
         duration_s: f64,
+        clock_drift_ms: f64,
         result: R,
     ) -> Self {
         Self {
@@ -54,6 +58,7 @@ impl<'a, R: Serialize> Envelope<'a, R> {
             status: "completed",
             started_unix_ns,
             duration_s,
+            clock_drift_ms,
             result,
         }
     }

@@ -7,6 +7,13 @@ use serde::Serialize;
 /// Nanoseconds in a millisecond, as a float, for reporting.
 const NS_PER_MS: f64 = 1_000_000.0;
 
+/// `a - b` for two timestamps, clamped to the range of `i64`. The values come
+/// off the network, so a corrupt one must give a wrong number, not a panic.
+pub(crate) fn diff_ns(a: u64, b: u64) -> i64 {
+    let diff = i128::from(a) - i128::from(b);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 /// Converts nanoseconds to milliseconds for the JSON output.
 pub(crate) fn ns_to_ms(ns: i64) -> f64 {
     ns as f64 / NS_PER_MS
@@ -192,12 +199,12 @@ impl UdpAnalyzer {
             _ => self.highest = Some(seq),
         }
 
-        let delay = recv_ns as i64 - send_ns as i64;
+        let delay = diff_ns(recv_ns, send_ns);
         if let Some((previous_recv, previous_delay)) = self.previous {
-            self.gaps_ns.push(recv_ns as i64 - previous_recv as i64);
+            self.gaps_ns.push(diff_ns(recv_ns, previous_recv));
             // RFC 3550, section 6.4.1: J += (|D| - J) / 16, where D is the
             // difference of the transit times of two consecutive packets.
-            let d = (delay - previous_delay).unsigned_abs() as f64;
+            let d = delay.saturating_sub(previous_delay).unsigned_abs() as f64;
             self.jitter_ns += (d - self.jitter_ns) / 16.0;
         }
         self.previous = Some((recv_ns, delay));
@@ -207,9 +214,10 @@ impl UdpAnalyzer {
 
     /// Finishes the analysis. `announced_sent` is the number of packets the
     /// sender says it sent; it is raised to the highest sequence number seen
-    /// plus one if the sender's figure is lower than that.
+    /// plus one if the sender's figure is lower than that. A figure above
+    /// [`MAX_SEQ`] is a corrupt one and is cut to it, which bounds the work.
     pub(crate) fn finish(self, announced_sent: u64) -> UdpAnalysis {
-        let sent = announced_sent.max(self.highest.map_or(0, |h| h + 1));
+        let sent = announced_sent.min(MAX_SEQ).max(self.highest.map_or(0, |h| h + 1));
         let received = self.unique;
         let lost = sent - received;
         let loss_bursts = loss_bursts(&self.seen, sent);
@@ -467,6 +475,31 @@ mod tests {
         assert_eq!(analyzer.unique(), 0);
         assert!(analyzer.record(MAX_SEQ - 1, 0, 1));
         assert_eq!(analyzer.unique(), 1);
+    }
+
+    #[test]
+    fn corrupt_timestamps_do_not_overflow() {
+        // A bit-flipped timestamp can be anything; the figures are wrong but
+        // the run goes on.
+        let mut analyzer = UdpAnalyzer::new();
+        analyzer.record(0, u64::MAX, 0);
+        analyzer.record(1, 0, u64::MAX);
+        analyzer.record(2, 5, 6);
+        let a = analyzer.finish(3);
+        assert_eq!(a.received, 3);
+        assert!(a.delay.is_some() && a.inter_arrival.is_some());
+        assert_eq!(diff_ns(0, u64::MAX), i64::MIN);
+        assert_eq!(diff_ns(u64::MAX, 0), i64::MAX);
+        assert_eq!(diff_ns(7, 5), 2);
+        assert_eq!(diff_ns(5, 7), -2);
+    }
+
+    #[test]
+    fn a_corrupt_sent_count_is_bounded() {
+        // Without the bound this would walk 2^64 sequence numbers.
+        let a = analyze(&[(0, 1)], u64::MAX).loss_bursts;
+        assert_eq!(a.count, 1);
+        assert_eq!(a.max_length, MAX_SEQ - 1);
     }
 
     #[test]

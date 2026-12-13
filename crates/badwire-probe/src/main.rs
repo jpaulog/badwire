@@ -80,6 +80,7 @@ fn document<R: Serialize>(
     role: Option<&'static str>,
     started_unix_ns: u64,
     began: Instant,
+    clock: &Clock,
     result: R,
 ) -> Result<Value> {
     let envelope = Envelope::new(
@@ -88,6 +89,7 @@ fn document<R: Serialize>(
         cli.tag.as_deref(),
         started_unix_ns,
         began.elapsed().as_secs_f64(),
+        clock.drift_ns() as f64 / 1e6,
         result,
     );
     serde_json::to_value(envelope).map_err(|e| Error::Io {
@@ -113,6 +115,12 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
     match &cli.command {
         Command::Udp(o) => match o.role {
             Role::Send => {
+                if o.count > stats::MAX_SEQ {
+                    return Err(Error::Usage(format!(
+                        "--count must be at most {}",
+                        stats::MAX_SEQ
+                    )));
+                }
                 let target = o
                     .target
                     .ok_or_else(|| Error::Usage("--target is required for --role send".into()))?;
@@ -124,9 +132,15 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
                     size: o.size,
                 };
                 let result = udp::send(&args, &clock)?;
-                ok(document(cli, Mode::Udp, Some("send"), started_unix_ns, began, result)?)
+                ok(document(cli, Mode::Udp, Some("send"), started_unix_ns, began, &clock, result)?)
             }
             Role::Recv => {
+                if o.expect.is_some_and(|n| n > stats::MAX_SEQ) {
+                    return Err(Error::Usage(format!(
+                        "--expect must be at most {}",
+                        stats::MAX_SEQ
+                    )));
+                }
                 let bind = o.bind.unwrap_or(SocketAddr::from(([127, 0, 0, 1], 0)));
                 let socket = udp::bind_socket(bind, o.recv_buffer)?;
                 if let Ok(local) = socket.local_addr() {
@@ -140,7 +154,7 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
                     max_duration: (!o.max_duration.is_zero()).then_some(o.max_duration),
                 };
                 let result = udp::receive(&socket, &args, &clock)?;
-                ok(document(cli, Mode::Udp, Some("recv"), started_unix_ns, began, result)?)
+                ok(document(cli, Mode::Udp, Some("recv"), started_unix_ns, began, &clock, result)?)
             }
         },
         Command::Tcp(o) => {
@@ -154,7 +168,7 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
                 drain_timeout: o.drain_timeout,
             };
             let result = tcp::run(&args, &clock)?;
-            ok(document(cli, Mode::Tcp, None, started_unix_ns, began, result)?)
+            ok(document(cli, Mode::Tcp, None, started_unix_ns, began, &clock, result)?)
         }
         Command::Connect(o) => {
             let args = connect::ConnectArgs {
@@ -166,14 +180,14 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
                 concurrency: o.concurrency,
             };
             let result = connect::run(&args)?;
-            ok(document(cli, Mode::Connect, None, started_unix_ns, began, result)?)
+            ok(document(cli, Mode::Connect, None, started_unix_ns, began, &clock, result)?)
         }
         Command::Echo(o) => {
             let listeners = echo::Listeners::bind(o.bind)?;
             announce(&format!("listening on {}", listeners.local_addr()?));
             let args = echo::EchoArgs { duration: (!o.duration.is_zero()).then_some(o.duration) };
             let result = echo::serve(listeners, &args, stop)?;
-            ok(document(cli, Mode::Echo, None, started_unix_ns, began, result)?)
+            ok(document(cli, Mode::Echo, None, started_unix_ns, began, &clock, result)?)
         }
         Command::Dns(_) | Command::Mtu(_) => {
             let mode = if matches!(cli.command, Command::Dns(_)) { Mode::Dns } else { Mode::Mtu };
@@ -184,6 +198,7 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
                 None,
                 started_unix_ns,
                 began,
+                &clock,
                 NotImplemented { message: "not implemented" },
             )?;
             value["status"] = Value::from("not_implemented");
@@ -241,17 +256,14 @@ mod tests {
         let mut all = BTreeSet::new();
         paths(document, "", &mut all);
         let help = help_of(mode);
+        // Whole tokens, so `result.sent` is not satisfied by `result.sent_source`.
+        let tokens: BTreeSet<&str> = help.split_whitespace().collect();
         let mut missing = Vec::new();
         for path in &all {
-            let documented = if path.starts_with("result") {
-                help.contains(path.as_str())
-            } else {
-                // An envelope field is a line of its own: a name, then spaces.
-                help.contains(&format!("    {path} "))
-            };
-            // An empty array has no elements, so only the array itself is named.
-            let array = path.strip_suffix("[]").is_some_and(|p| help.contains(p));
-            if !documented && !array {
+            // An array is named without its `[]` when it has no elements.
+            let documented = tokens.contains(path.as_str())
+                || path.strip_suffix("[]").is_some_and(|p| tokens.contains(p));
+            if !documented {
                 missing.push(path.clone());
             }
         }
@@ -288,7 +300,7 @@ mod tests {
                 max_duration: None,
             };
             let result = udp::receive(&socket, &args, &clock).unwrap();
-            document(&cli, Mode::Udp, Some("recv"), 0, Instant::now(), result).unwrap()
+            document(&cli, Mode::Udp, Some("recv"), 0, Instant::now(), &clock, result).unwrap()
         });
         let cli = parse(&[
             "udp",
@@ -366,6 +378,29 @@ mod tests {
         assert_eq!(outcome.document["result"]["end"], "reset", "{}", outcome.document);
         assert!(outcome.document["result"]["reset"]["at_s"].is_number());
         assert_documented("tcp", &outcome.document);
+    }
+
+    #[test]
+    fn fields_that_are_null_without_data_are_documented_too() {
+        let flag = AtomicBool::new(false);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let closed = closed.to_string();
+
+        let udp = parse(&["udp", "--role", "recv", "--expect", "3", "--start-timeout", "0.2"]);
+        let udp = execute(&udp, &flag, &mut |_| {}).unwrap();
+        assert!(udp.document["result"]["one_way_delay_ms"].is_null());
+        assert_documented("udp", &udp.document);
+
+        let tcp = parse(&["tcp", "--target", &closed, "--duration", "0.1"]);
+        let tcp = execute(&tcp, &flag, &mut |_| {}).unwrap();
+        assert_eq!(tcp.document["result"]["end"], "connect_refused");
+        assert!(tcp.document["result"]["rtt_ms"].is_null());
+        assert_documented("tcp", &tcp.document);
+
+        let connect = parse(&["connect", "--target", &closed, "--count", "1"]);
+        let connect = execute(&connect, &flag, &mut |_| {}).unwrap();
+        assert!(connect.document["result"]["success_duration_ms"].is_null());
+        assert_documented("connect", &connect.document);
     }
 
     #[test]

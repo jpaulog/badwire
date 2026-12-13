@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::clock::{Clock, wait_until};
 use crate::error::{Error, Result, is_reset, is_timeout};
-use crate::stats::Summary;
+use crate::stats::{Summary, diff_ns};
 use crate::wire::{TCP_HEADER_LEN, TcpHeader};
 
 /// Largest frame the client accepts back; anything bigger means the peer is
@@ -24,6 +24,9 @@ use crate::wire::{TCP_HEADER_LEN, TcpHeader};
 const MAX_FRAME: usize = 16 << 20;
 /// How long a blocked read waits before the loop checks its stop conditions.
 const POLL: Duration = Duration::from_millis(50);
+/// How long the reader waits, after an end of stream that leaves frames
+/// missing, for the writer to report a reset.
+const EOF_GRACE: Duration = Duration::from_millis(250);
 
 /// Settings of the TCP client.
 #[derive(Debug, Clone)]
@@ -196,6 +199,10 @@ impl Shared {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    fn has_outcome(&self) -> bool {
+        self.outcome.lock().is_ok_and(|slot| slot.is_some())
+    }
+
     fn record_end(&self, end: End) {
         if let Ok(mut slot) = self.outcome.lock() {
             slot.get_or_insert(Outcome { end, reset: None, error: None });
@@ -295,6 +302,18 @@ fn reader(
             Ok(0) => {
                 let all_back = writer_done.load(Ordering::Acquire)
                     && shared.in_flight.load(Ordering::Relaxed) == 0;
+                if !all_back {
+                    // A reset can be seen by the writer first and leave the
+                    // reader an end of stream; give the writer a moment to say
+                    // so before calling this an orderly close.
+                    let grace = Instant::now();
+                    while !shared.has_outcome()
+                        && !writer_done.load(Ordering::Acquire)
+                        && grace.elapsed() < EOF_GRACE
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 shared.record_end(if all_back { End::Completed } else { End::ClosedByPeer });
                 break;
             }
@@ -327,7 +346,7 @@ fn reader(
                         break;
                     }
                     head += len;
-                    let rtt = now_ns as i64 - header.send_ns as i64;
+                    let rtt = diff_ns(now_ns, header.send_ns);
                     result.frames += 1;
                     result.per_second[second].1 += 1;
                     result.per_second[second].2.push(rtt);
