@@ -24,10 +24,11 @@ OUTPUT
     status             \"completed\", or \"not_implemented\" for dns and mtu.
     started_unix_ns    Wall-clock start of the run, nanoseconds since the Unix epoch.
     duration_s         Length of the run in seconds, from the monotonic clock.
-    clock_drift_ms     How far the wall clock moved against the monotonic clock
-                       during the run, in milliseconds (see CLOCK in `udp --help`).
-                       Close to 0 normally. A larger value means the system time was
-                       stepped or slewed, and one-way delays may carry that bias.
+    clock_drift_ms     This process's clock minus the wall clock, read once more at
+                       the end of the run, in milliseconds (see CLOCK in `udp --help`).
+                       Close to 0 normally. Negative if the system time was stepped
+                       forward during the run, positive if it was stepped back; the
+                       magnitude is how far. One-way delays may carry that bias.
     result             The mode's measurements; see `badwire-probe <mode> --help`.
   Durations in `result` are milliseconds, named *_ms. Summaries have count, min,
   mean, p50, p99 and max; a percentile is the nearest-rank one. A summary is null
@@ -286,8 +287,10 @@ fn parse_secs(text: &str) -> Result<Duration, String> {
 /// Parses a non-negative, finite rate.
 fn parse_rate(text: &str) -> Result<f64, String> {
     let rate: f64 = text.parse().map_err(|_| format!("`{text}` is not a number"))?;
-    if !rate.is_finite() || rate < 0.0 {
-        return Err(format!("`{text}` is out of range"));
+    // A rate of 0 means "unpaced". Anything else must keep the gap between
+    // two packets within what a `Duration` holds (a rate of 1e-6 is 11 days).
+    if !rate.is_finite() || rate < 0.0 || (rate > 0.0 && rate < 1e-6) {
+        return Err(format!("`{text}` is out of range (0, or at least 0.000001)"));
     }
     Ok(rate)
 }
@@ -347,7 +350,8 @@ OUTPUT (the envelope is at the end of this text)
     result.received               Distinct packets received.
     result.lost                   sent minus received. A packet that arrives late
                                   is received, not lost.
-    result.loss_rate              lost divided by sent; 0 when nothing was sent.
+    result.loss_rate              lost divided by sent; null when sent is 0, as when
+                                  nothing arrived and no count was known.
     result.loss_bursts.count      Number of bursts: runs of consecutive lost
                                   sequence numbers, including one at the start or
                                   the end of the run.
@@ -396,8 +400,8 @@ OUTPUT (the envelope is at the end of this text)
                                   duplicates included.
     result.arrival_span_s         Seconds from the first to the last arrival, or
                                   null for fewer than two arrivals.
-    result.receive_rate_bps       bytes_received in bits per second over that span,
-                                  or null.
+    result.receive_rate_bps       Bits per second over that span, counting the bytes
+                                  that arrived after the first packet; or null.
     result.ignored_datagrams      Datagrams that were not probe datagrams of this
                                   run, or whose sequence number is out of range.
     result.end_reason             Why the receiver stopped: \"all_received\" (every
@@ -582,6 +586,9 @@ mod tests {
         assert!(parse_secs("nan").is_err());
         assert!(parse_secs("abc").is_err());
         assert!(parse_rate("inf").is_err());
+        assert!(parse_rate("1e-300").is_err());
+        assert!(parse_rate("0").is_ok());
+        assert!(parse_rate("0.5").is_ok());
     }
 
     #[test]

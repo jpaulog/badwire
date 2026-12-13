@@ -19,6 +19,7 @@ mod tcp;
 mod udp;
 mod wire;
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -44,7 +45,7 @@ struct Outcome {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let stop = AtomicBool::new(false);
-    match execute(&cli, &stop, &mut |line| eprintln!("badwire-probe: {line}")) {
+    match execute(&cli, &stop, &mut |line| eprintln!("{line}")) {
         Ok(outcome) => {
             let text = if cli.pretty {
                 serde_json::to_string_pretty(&outcome.document)
@@ -53,7 +54,11 @@ fn main() -> ExitCode {
             };
             match text {
                 Ok(text) => {
-                    println!("{text}");
+                    // `println!` would panic on a closed stdout.
+                    if writeln!(std::io::stdout(), "{text}").is_err() {
+                        eprintln!("badwire-probe: writing the report: stdout is closed");
+                        return ExitCode::FAILURE;
+                    }
                     ExitCode::from(outcome.exit)
                 }
                 Err(e) => {
@@ -191,7 +196,7 @@ fn execute(cli: &Cli, stop: &AtomicBool, announce: &mut dyn FnMut(&str)) -> Resu
         }
         Command::Dns(_) | Command::Mtu(_) => {
             let mode = if matches!(cli.command, Command::Dns(_)) { Mode::Dns } else { Mode::Mtu };
-            announce(&format!("{} mode: not implemented", mode.name()));
+            announce(&format!("badwire-probe: {} mode: not implemented", mode.name()));
             let mut value = document(
                 cli,
                 mode,

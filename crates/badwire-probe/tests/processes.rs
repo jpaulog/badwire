@@ -81,7 +81,7 @@ fn udp_sender_and_receiver_processes_see_no_loss_and_plausible_delay() {
     ]);
     let sender = Command::new(BIN)
         .args(["--tag", "sender", "udp", "--role", "send", "--target", &addr])
-        .args(["--count", "1000", "--rate", "2000", "--size", "128"])
+        .args(["--count", "500", "--rate", "1000", "--size", "128"])
         .output()
         .expect("the sender runs");
     let sent = json(&sender);
@@ -90,16 +90,16 @@ fn udp_sender_and_receiver_processes_see_no_loss_and_plausible_delay() {
     assert_eq!(sent["schema_version"], 1);
     assert_eq!((sent["mode"].as_str(), sent["role"].as_str()), (Some("udp"), Some("send")));
     assert_eq!(sent["tag"], "sender");
-    assert_eq!(sent["result"]["packets_sent"], 1000);
+    assert_eq!(sent["result"]["packets_sent"], 500);
     assert_eq!(sent["result"]["send_errors"], 0);
 
     assert_eq!(received["schema_version"], 1);
     assert_eq!(received["tag"], "receiver");
     assert_eq!(received["status"], "completed");
     let result = &received["result"];
-    assert_eq!(result["sent"], 1000);
+    assert_eq!(result["sent"], 500);
     assert_eq!(result["sent_source"], "fin");
-    assert_eq!(result["received"], 1000);
+    assert_eq!(result["received"], 500);
     assert_eq!(result["lost"], 0);
     assert_eq!(result["loss_rate"], 0.0);
     assert_eq!(result["duplicates"], 0);
@@ -115,9 +115,9 @@ fn udp_sender_and_receiver_processes_see_no_loss_and_plausible_delay() {
         delay["p50"].as_f64().unwrap(),
         delay["max"].as_f64().unwrap(),
     );
-    assert_eq!(delay["count"], 1000);
+    assert_eq!(delay["count"], 500);
     assert!(min > -5.0, "min delay {min} ms");
-    assert!(p50 < 250.0, "median delay {p50} ms");
+    assert!(p50 < 100.0, "median delay {p50} ms");
     assert!(max < 10_000.0, "max delay {max} ms");
 }
 

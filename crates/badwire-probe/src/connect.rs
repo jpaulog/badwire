@@ -133,13 +133,22 @@ fn attempt_once(args: &ConnectArgs) -> (Outcome, Duration, Option<String>) {
         return (Outcome::Success, connected, None);
     }
     // Watch the new connection for a reset, such as one injected after the
-    // handshake. Silence for the whole settle time is a success.
-    if stream.set_read_timeout(Some(args.settle)).is_ok() {
-        let mut byte = [0u8; 1];
-        if let Err(e) = stream.read(&mut byte)
-            && is_reset(&e)
-        {
-            return (Outcome::Reset, begun.elapsed(), Some(e.to_string()));
+    // handshake. Silence, data or an orderly close until the end of the settle
+    // time is a success.
+    let deadline = begun + connected + args.settle;
+    let mut byte = [0u8; 256];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+    {
+        if stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if is_reset(&e) => {
+                return (Outcome::Reset, begun.elapsed(), Some(e.to_string()));
+            }
+            Err(_) => break,
         }
     }
     (Outcome::Success, connected, None)
@@ -150,8 +159,8 @@ pub(crate) fn run(args: &ConnectArgs) -> Result<ConnectReport> {
     if args.timeout.is_zero() {
         return Err(Error::Usage("--timeout must be greater than zero".into()));
     }
-    if args.concurrency == 0 {
-        return Err(Error::Usage("--concurrency must be at least 1".into()));
+    if args.concurrency == 0 || args.concurrency > 1024 {
+        return Err(Error::Usage("--concurrency must be between 1 and 1024".into()));
     }
     let next = AtomicU64::new(0);
     let attempts = Mutex::new(Vec::with_capacity(args.count.min(1 << 20) as usize));
@@ -283,6 +292,32 @@ mod tests {
         let report = run(&a).unwrap();
         server.join().unwrap();
         assert_eq!(report.counts.reset, 1, "{:?}", report.attempts);
+    }
+
+    #[test]
+    fn a_reset_after_data_during_the_settle_time_is_still_seen() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"banner").unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO)).unwrap();
+            drop(stream);
+        });
+        let mut a = args(addr, 1);
+        a.settle = Duration::from_secs(10);
+        let report = run(&a).unwrap();
+        server.join().unwrap();
+        assert_eq!(report.counts.reset, 1, "{:?}", report.attempts);
+    }
+
+    #[test]
+    fn concurrency_is_bounded() {
+        let mut a = args("127.0.0.1:9".parse().unwrap(), 1);
+        a.concurrency = 100_000;
+        assert!(matches!(run(&a), Err(Error::Usage(_))));
     }
 
     #[test]

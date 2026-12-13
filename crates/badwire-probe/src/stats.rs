@@ -118,8 +118,8 @@ pub(crate) struct UdpAnalysis {
     pub(crate) received: u64,
     /// `sent - received`.
     pub(crate) lost: u64,
-    /// `lost / sent`, 0 when nothing was sent.
-    pub(crate) loss_rate: f64,
+    /// `lost / sent`; `None` when the number sent is not known to be above 0.
+    pub(crate) loss_rate: Option<f64>,
     /// Loss bursts.
     pub(crate) loss_bursts: LossBursts,
     /// Extra copies of an already received sequence number.
@@ -232,7 +232,7 @@ impl UdpAnalyzer {
             sent,
             received,
             lost,
-            loss_rate: if sent == 0 { 0.0 } else { lost as f64 / sent as f64 },
+            loss_rate: (sent > 0).then(|| lost as f64 / sent as f64),
             loss_bursts,
             duplicates: self.duplicates,
             reordering,
@@ -250,7 +250,22 @@ fn loss_bursts(seen: &[u64], sent: u64) -> LossBursts {
     };
     let mut histogram: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     let mut run = 0u64;
-    for seq in 0..sent {
+    let mut seq = 0u64;
+    while seq < sent {
+        // Whole words that are all received or all missing are skipped at once.
+        if seq.is_multiple_of(64) && sent - seq >= 64 {
+            let word = seen.get((seq / 64) as usize).copied().unwrap_or(0);
+            if word == u64::MAX || word == 0 {
+                if word == 0 {
+                    run += 64;
+                } else if run > 0 {
+                    *histogram.entry(run).or_insert(0) += 1;
+                    run = 0;
+                }
+                seq += 64;
+                continue;
+            }
+        }
         if is_seen(seq) {
             if run > 0 {
                 *histogram.entry(run).or_insert(0) += 1;
@@ -259,6 +274,7 @@ fn loss_bursts(seen: &[u64], sent: u64) -> LossBursts {
         } else {
             run += 1;
         }
+        seq += 1;
     }
     if run > 0 {
         *histogram.entry(run).or_insert(0) += 1;
@@ -300,7 +316,7 @@ mod tests {
     fn clean_run_has_no_loss_reordering_or_duplicates() {
         let a = analyze(&[(0, 5), (1, 5), (2, 5), (3, 5)], 4);
         assert_eq!((a.sent, a.received, a.lost), (4, 4, 0));
-        assert_eq!(a.loss_rate, 0.0);
+        assert_eq!(a.loss_rate, Some(0.0));
         assert_eq!(a.loss_bursts.count, 0);
         assert_eq!(a.loss_bursts.mean_length, None);
         assert!(a.loss_bursts.histogram.is_empty());
@@ -316,7 +332,7 @@ mod tests {
         // 0-1 (2), 4-5 (2), 7-8 (2), 12-14 (3, the tail).
         let a = analyze(&[(2, 1), (3, 1), (6, 1), (9, 1), (10, 1), (11, 1)], 15);
         assert_eq!((a.sent, a.received, a.lost), (15, 6, 9));
-        assert_eq!(a.loss_rate, 9.0 / 15.0);
+        assert_eq!(a.loss_rate, Some(9.0 / 15.0));
         assert_eq!(bursts(&a), vec![(2, 3), (3, 1)]);
         assert_eq!(a.loss_bursts.count, 4);
         assert_eq!(a.loss_bursts.max_length, 3);
@@ -391,7 +407,7 @@ mod tests {
     #[test]
     fn nothing_received() {
         let a = analyze(&[], 5);
-        assert_eq!((a.sent, a.received, a.lost, a.loss_rate), (5, 0, 5, 1.0));
+        assert_eq!((a.sent, a.received, a.lost, a.loss_rate), (5, 0, 5, Some(1.0)));
         assert_eq!(bursts(&a), vec![(5, 1)]);
         assert_eq!(a.delay, None);
         assert_eq!(a.inter_arrival, None);
@@ -401,7 +417,7 @@ mod tests {
     #[test]
     fn nothing_sent() {
         let a = analyze(&[], 0);
-        assert_eq!((a.sent, a.received, a.lost, a.loss_rate), (0, 0, 0, 0.0));
+        assert_eq!((a.sent, a.received, a.lost, a.loss_rate), (0, 0, 0, None));
         assert_eq!(a.loss_bursts.count, 0);
     }
 

@@ -84,13 +84,24 @@ impl Clock {
 /// Waits until `due`, sleeping for the long part and spinning for the end, so a
 /// paced sender neither wakes late nor burns a core while idle.
 pub(crate) fn wait_until(due: Instant) {
+    wait_until_unless(due, || false);
+}
+
+/// Like [`wait_until`], but gives up as soon as `cancelled` returns true, which
+/// it checks at least every 10 ms. Returns false if it gave up.
+pub(crate) fn wait_until_unless(due: Instant, cancelled: impl Fn() -> bool) -> bool {
     loop {
         let Some(remaining) = due.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
         else {
-            return;
+            return true;
         };
+        if cancelled() {
+            return false;
+        }
         if remaining > Duration::from_millis(2) {
-            std::thread::sleep(remaining - Duration::from_millis(1));
+            std::thread::sleep(
+                (remaining - Duration::from_millis(1)).min(Duration::from_millis(10)),
+            );
         } else {
             std::hint::spin_loop();
         }
@@ -130,6 +141,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let drift = clock.drift_ns();
         assert!(drift.abs() < 5_000_000, "{drift}");
+    }
+
+    #[test]
+    fn a_wait_can_be_cancelled() {
+        let began = Instant::now();
+        let finished = wait_until_unless(began + Duration::from_secs(60), || true);
+        assert!(!finished);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(wait_until_unless(Instant::now() + Duration::from_millis(5), || false));
     }
 
     #[test]

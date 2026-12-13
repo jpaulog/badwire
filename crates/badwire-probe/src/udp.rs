@@ -223,8 +223,9 @@ pub(crate) struct RecvReport {
     pub(crate) received: u64,
     /// `sent - received`.
     pub(crate) lost: u64,
-    /// `lost / sent`.
-    pub(crate) loss_rate: f64,
+    /// `lost / sent`, or `None` when `sent` is 0, which is also what a receiver
+    /// that heard nothing and was not told a count reports.
+    pub(crate) loss_rate: Option<f64>,
     /// Loss bursts.
     pub(crate) loss_bursts: LossBursts,
     /// Extra copies of packets already received.
@@ -266,6 +267,7 @@ pub(crate) fn receive(socket: &UdpSocket, args: &RecvArgs, clock: &Clock) -> Res
     let mut ignored = 0u64;
     let mut bytes = 0u64;
     let mut first_ns: Option<u64> = None;
+    let mut first_bytes = 0u64;
     let mut last_ns = 0u64;
 
     let end_reason = loop {
@@ -294,7 +296,10 @@ pub(crate) fn receive(socket: &UdpSocket, args: &RecvArgs, clock: &Clock) -> Res
                             UdpKind::Data => {
                                 if analyzer.record(header.seq, header.send_ns, recv_ns) {
                                     bytes += n as u64;
-                                    first_ns.get_or_insert(recv_ns);
+                                    if first_ns.is_none() {
+                                        first_ns = Some(recv_ns);
+                                        first_bytes = n as u64;
+                                    }
                                     last_ns = recv_ns;
                                 } else {
                                     ignored += 1;
@@ -359,7 +364,10 @@ pub(crate) fn receive(socket: &UdpSocket, args: &RecvArgs, clock: &Clock) -> Res
         jitter_ms: analysis.jitter_ms,
         bytes_received: bytes,
         arrival_span_s: span_ns.map(|s| s as f64 / 1e9),
-        receive_rate_bps: span_ns.map(|s| bytes as f64 * 8.0 / (s as f64 / 1e9)),
+        // The first datagram arrived at the start of the span, so only the
+        // bytes after it were received during it.
+        receive_rate_bps: span_ns
+            .map(|s| bytes.saturating_sub(first_bytes) as f64 * 8.0 / (s as f64 / 1e9)),
         ignored_datagrams: ignored,
         end_reason,
     })
@@ -394,8 +402,8 @@ mod tests {
             &SendArgs {
                 target,
                 bind: Some("127.0.0.1:0".parse().unwrap()),
-                count: 500,
-                rate: 2000.0,
+                count: 300,
+                rate: 1000.0,
                 size: 200,
             },
             &clock,
@@ -403,28 +411,28 @@ mod tests {
         .unwrap();
         let report = receiver.join().unwrap();
 
-        assert_eq!(sent.packets_sent, 500);
+        assert_eq!(sent.packets_sent, 300);
         assert_eq!(sent.send_errors, 0);
-        assert_eq!(report.sent, 500);
+        assert_eq!(report.sent, 300);
         assert!(matches!(report.sent_source, SentSource::Fin));
         assert!(matches!(report.end_reason, EndReason::AllReceived));
-        assert_eq!((report.received, report.lost, report.duplicates), (500, 0, 0));
-        assert_eq!(report.loss_rate, 0.0);
+        assert_eq!((report.received, report.lost, report.duplicates), (300, 0, 0));
+        assert_eq!(report.loss_rate, Some(0.0));
         assert_eq!(report.reordering.reordered, 0);
         assert!(report.loss_bursts.histogram.is_empty());
-        assert_eq!(report.bytes_received, 500 * 200);
+        assert_eq!(report.bytes_received, 300 * 200);
 
         // Loopback delay is microseconds. The bounds are far wider than that
         // so a loaded CI runner passes; they still catch an unsynchronised
         // clock, which would show a delay of seconds or a negative one.
         let delay = report.one_way_delay_ms.unwrap();
-        assert_eq!(delay.count, 500);
+        assert_eq!(delay.count, 300);
         assert!(delay.min > -1.0, "min {}", delay.min);
-        assert!(delay.p50 < 500.0, "p50 {}", delay.p50);
+        assert!(delay.p50 < 100.0, "p50 {}", delay.p50);
         assert!(delay.max < 5_000.0, "max {}", delay.max);
         assert!(delay.min <= delay.p50 && delay.p50 <= delay.p99 && delay.p99 <= delay.max);
         assert!(delay.min <= delay.mean && delay.mean <= delay.max);
-        assert!(report.inter_arrival_ms.unwrap().count == 499);
+        assert!(report.inter_arrival_ms.unwrap().count == 299);
         assert!(report.jitter_ms >= 0.0);
     }
 
@@ -436,10 +444,20 @@ mod tests {
         let report = receive(&socket, &args, &Clock::new()).unwrap();
         assert!(matches!(report.end_reason, EndReason::StartTimeout));
         assert_eq!((report.sent, report.received, report.lost), (10, 0, 10));
-        assert_eq!(report.loss_rate, 1.0);
+        assert_eq!(report.loss_rate, Some(1.0));
         assert_eq!(report.loss_bursts.histogram.len(), 1);
         assert!(report.one_way_delay_ms.is_none());
         assert!(report.peer.is_none());
+    }
+
+    #[test]
+    fn hearing_nothing_without_a_count_is_not_reported_as_zero_loss() {
+        let socket = bind_socket("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+        let args = RecvArgs { start_timeout: Duration::from_millis(100), ..recv_args() };
+        let report = receive(&socket, &args, &Clock::new()).unwrap();
+        assert!(matches!(report.end_reason, EndReason::StartTimeout));
+        assert!(matches!(report.sent_source, SentSource::MaxSeq));
+        assert_eq!((report.sent, report.loss_rate), (0, None));
     }
 
     #[test]

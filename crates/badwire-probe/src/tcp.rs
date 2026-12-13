@@ -8,13 +8,13 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::clock::{Clock, wait_until};
+use crate::clock::{Clock, wait_until_unless};
 use crate::error::{Error, Result, is_reset, is_timeout};
 use crate::stats::{Summary, diff_ns};
 use crate::wire::{TCP_HEADER_LEN, TcpHeader};
@@ -26,7 +26,9 @@ const MAX_FRAME: usize = 16 << 20;
 const POLL: Duration = Duration::from_millis(50);
 /// How long the reader waits, after an end of stream that leaves frames
 /// missing, for the writer to report a reset.
-const EOF_GRACE: Duration = Duration::from_millis(250);
+const EOF_GRACE: Duration = Duration::from_millis(500);
+/// How long the run waits for the writer to finish after the run is over.
+const WRITER_GRACE: Duration = Duration::from_millis(500);
 
 /// Settings of the TCP client.
 #[derive(Debug, Clone)]
@@ -179,6 +181,12 @@ struct Shared {
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     outcome: Mutex<Option<Outcome>>,
+    /// Set by the writer just before it half-closes, or when it gives up.
+    writer_done: AtomicBool,
+    /// What the writer has done so far. It is updated as it goes, so that the
+    /// report can be made even if the writer is stuck in a write that the
+    /// operating system will not abandon.
+    sent: Mutex<WriterResult>,
 }
 
 impl Shared {
@@ -217,31 +225,30 @@ fn bump(buckets: &mut Vec<u64>, second: usize, by: u64) {
     buckets[second] += by;
 }
 
-fn writer(
-    stream: &mut TcpStream,
-    args: &TcpArgs,
-    clock: &Clock,
-    shared: &Shared,
-    done: &AtomicBool,
-) -> WriterResult {
-    let mut result = WriterResult::default();
+/// The writer thread. It owns its half of the connection and shares only
+/// [`Shared`], so the run can end without it: a write blocked on a peer that
+/// has stopped reading cannot be woken on every operating system (Windows does
+/// not wake it on `shutdown`), and the report must not wait for it.
+fn writer(mut stream: TcpStream, args: TcpArgs, clock: Clock, shared: Arc<Shared>) {
     let mut frame = vec![0u8; args.size];
     let mut seq = 0u64;
+    let end = shared.start + args.duration;
+    let over = || shared.stop.load(Ordering::Relaxed) || Instant::now() >= end;
     loop {
-        if shared.stop.load(Ordering::Relaxed) || shared.start.elapsed() >= args.duration {
+        if over() {
             break;
         }
         if args.rate > 0.0 {
-            wait_until(shared.start + Duration::from_secs_f64(seq as f64 / args.rate));
-        }
-        // Do not run ahead of the echo by more than the window.
-        while shared.in_flight.load(Ordering::Relaxed) >= args.window {
-            if shared.stop.load(Ordering::Relaxed) || shared.start.elapsed() >= args.duration {
+            let due = shared.start + Duration::from_secs_f64(seq as f64 / args.rate);
+            if due >= end || !wait_until_unless(due, over) {
                 break;
             }
+        }
+        // Do not run ahead of the echo by more than the window.
+        while shared.in_flight.load(Ordering::Relaxed) >= args.window && !over() {
             std::thread::sleep(Duration::from_micros(100));
         }
-        if shared.stop.load(Ordering::Relaxed) || shared.start.elapsed() >= args.duration {
+        if over() {
             break;
         }
         let header = TcpHeader { len: args.size as u32, seq, send_ns: clock.now_ns() };
@@ -250,14 +257,16 @@ fn writer(
         match stream.write_all(&frame) {
             Ok(()) => {
                 seq += 1;
-                result.frames += 1;
-                result.bytes += args.size as u64;
                 shared.bytes_sent.fetch_add(args.size as u64, Ordering::Relaxed);
-                bump(
-                    &mut result.per_second,
-                    shared.start.elapsed().as_secs() as usize,
-                    args.size as u64,
-                );
+                if let Ok(mut sent) = shared.sent.lock() {
+                    sent.frames += 1;
+                    sent.bytes += args.size as u64;
+                    bump(
+                        &mut sent.per_second,
+                        shared.start.elapsed().as_secs() as usize,
+                        args.size as u64,
+                    );
+                }
             }
             Err(e) => {
                 let end = if is_reset(&e) { End::Reset } else { End::Error };
@@ -268,19 +277,12 @@ fn writer(
     }
     // Say so before half-closing: the server's close, which follows, must not
     // be mistaken for an early one.
-    done.store(true, Ordering::Release);
+    shared.writer_done.store(true, Ordering::Release);
     // Half-close so the echo server sees the end of the stream and closes too.
     let _ = stream.shutdown(Shutdown::Write);
-    result
 }
 
-fn reader(
-    stream: &mut TcpStream,
-    args: &TcpArgs,
-    clock: &Clock,
-    shared: &Shared,
-    writer_done: &AtomicBool,
-) -> ReaderResult {
+fn reader(stream: &mut TcpStream, args: &TcpArgs, clock: &Clock, shared: &Shared) -> ReaderResult {
     let mut result = ReaderResult::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending: Vec<u8> = Vec::new();
@@ -290,7 +292,9 @@ fn reader(
             break;
         }
         let elapsed = shared.start.elapsed();
-        if writer_done.load(Ordering::Acquire) && shared.in_flight.load(Ordering::Relaxed) == 0 {
+        if shared.writer_done.load(Ordering::Acquire)
+            && shared.in_flight.load(Ordering::Relaxed) == 0
+        {
             shared.record_end(End::Completed);
             break;
         }
@@ -300,7 +304,7 @@ fn reader(
         }
         match stream.read(&mut buf) {
             Ok(0) => {
-                let all_back = writer_done.load(Ordering::Acquire)
+                let all_back = shared.writer_done.load(Ordering::Acquire)
                     && shared.in_flight.load(Ordering::Relaxed) == 0;
                 if !all_back {
                     // A reset can be seen by the writer first and leave the
@@ -308,7 +312,7 @@ fn reader(
                     // so before calling this an orderly close.
                     let grace = Instant::now();
                     while !shared.has_outcome()
-                        && !writer_done.load(Ordering::Acquire)
+                        && !shared.writer_done.load(Ordering::Acquire)
                         && grace.elapsed() < EOF_GRACE
                     {
                         std::thread::sleep(Duration::from_millis(5));
@@ -321,7 +325,9 @@ fn reader(
                 let now_ns = clock.now_ns();
                 let second = shared.start.elapsed().as_secs() as usize;
                 shared.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
-                shared.in_flight.fetch_sub(n as u64, Ordering::Relaxed);
+                let _ = shared.in_flight.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(n as u64))
+                });
                 result.bytes += n as u64;
                 pending.extend_from_slice(&buf[..n]);
                 if result.per_second.len() <= second {
@@ -334,7 +340,7 @@ fn reader(
                     raw.copy_from_slice(&pending[head..head + TCP_HEADER_LEN]);
                     let header = TcpHeader::decode(&raw);
                     let len = header.len as usize;
-                    if !(TCP_HEADER_LEN..=MAX_FRAME).contains(&len) {
+                    if len != args.size {
                         let e = io::Error::new(
                             io::ErrorKind::InvalidData,
                             "the echo is not what was sent",
@@ -429,30 +435,37 @@ pub(crate) fn run(args: &TcpArgs, clock: &Clock) -> Result<TcpReport> {
         |e: io::Error| Error::Io { context: "configuring the connection".into(), source: e };
     stream.set_nodelay(true).map_err(setup)?;
     stream.set_read_timeout(Some(POLL)).map_err(setup)?;
-    let mut write_half = stream.try_clone().map_err(setup)?;
+    let write_half = stream.try_clone().map_err(setup)?;
 
-    let shared = Shared {
+    let shared = Arc::new(Shared {
         start: Instant::now(),
         stop: AtomicBool::new(false),
         in_flight: AtomicU64::new(0),
         bytes_sent: AtomicU64::new(0),
         bytes_received: AtomicU64::new(0),
         outcome: Mutex::new(None),
-    };
-    let writer_done = AtomicBool::new(false);
-    let (sent, received) = std::thread::scope(|scope| {
-        let writer_thread =
-            scope.spawn(|| writer(&mut write_half, args, clock, &shared, &writer_done));
-        let received = reader(&mut stream, args, clock, &shared, &writer_done);
-        // The run is over. If the writer is still blocked in a write that will
-        // never finish, closing the socket releases it.
-        shared.stop.store(true, Ordering::Relaxed);
-        let _ = stream.shutdown(Shutdown::Both);
-        (writer_thread.join().unwrap_or_default(), received)
+        writer_done: AtomicBool::new(false),
+        sent: Mutex::new(WriterResult::default()),
     });
+    let writer_thread = {
+        let (args, clock, shared) = (args.clone(), *clock, Arc::clone(&shared));
+        std::thread::spawn(move || writer(write_half, args, clock, shared))
+    };
+    let received = reader(&mut stream, args, clock, &shared);
+    // The run is over. Closing the socket releases a writer that can be
+    // released; one that cannot is left behind after a short wait, and ends
+    // with the process.
+    shared.stop.store(true, Ordering::Relaxed);
+    let _ = stream.shutdown(Shutdown::Both);
+    let waited = Instant::now();
+    while !shared.writer_done.load(Ordering::Acquire) && waited.elapsed() < WRITER_GRACE {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(writer_thread);
     let elapsed = shared.start.elapsed().as_secs_f64();
+    let sent = shared.sent.lock().map(|mut sent| std::mem::take(&mut *sent)).unwrap_or_default();
 
-    let outcome = shared.outcome.into_inner().ok().flatten();
+    let outcome = shared.outcome.lock().ok().and_then(|mut slot| slot.take());
     if let Some(outcome) = outcome {
         report.end = outcome.end;
         report.reset = outcome.reset;
@@ -468,7 +481,8 @@ pub(crate) fn run(args: &TcpArgs, clock: &Clock) -> Result<TcpReport> {
         report.receive_rate_bps = received.bytes as f64 * 8.0 / elapsed;
     }
     report.rtt_ms = Summary::from_ns(&received.all_rtt_ns);
-    let seconds = sent.per_second.len().max(received.per_second.len());
+    // One entry for every second of the run, quiet ones included.
+    let seconds = sent.per_second.len().max(received.per_second.len()).max(elapsed.ceil() as usize);
     report.per_second = (0..seconds)
         .map(|second| {
             let (bytes_received, frames_received, rtts) =
@@ -483,4 +497,95 @@ pub(crate) fn run(args: &TcpArgs, clock: &Clock) -> Result<TcpReport> {
         })
         .collect();
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::echo::{EchoArgs, Listeners, serve};
+    use std::net::TcpListener;
+
+    fn args(target: SocketAddr) -> TcpArgs {
+        TcpArgs {
+            target,
+            duration: Duration::from_millis(600),
+            size: 1024,
+            rate: 0.0,
+            window: 262_144,
+            connect_timeout: Duration::from_secs(10),
+            drain_timeout: Duration::from_millis(500),
+        }
+    }
+
+    #[test]
+    fn a_peer_that_never_reads_ends_the_run_as_stalled_and_does_not_hang() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Hold the connection open without reading until told to let go.
+            let _ = held.recv();
+            drop(stream);
+        });
+        // A window far above what the socket buffers hold, so the writer ends
+        // up blocked in a write the peer will never drain.
+        let mut a = args(addr);
+        a.size = 65_536;
+        a.window = 1 << 30;
+        let began = Instant::now();
+        let report = run(&a, &Clock::new()).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(30), "the run hung");
+        assert_eq!(report.end, End::Stalled, "{report:?}");
+        assert_eq!(report.frames_received, 0);
+        assert!(report.frames_sent > 0);
+        assert!(!report.per_second.is_empty());
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_rate_slower_than_the_duration_still_completes() {
+        let listeners = Listeners::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listeners.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                serve(listeners, &EchoArgs { duration: None }, &stop).unwrap();
+            })
+        };
+        let mut a = args(addr);
+        a.duration = Duration::from_secs(1);
+        a.rate = 0.1; // one frame every ten seconds
+        let began = Instant::now();
+        let report = run(&a, &Clock::new()).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(
+            (report.end, report.frames_sent, report.frames_received),
+            (End::Completed, 1, 1)
+        );
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_frame_of_the_wrong_length_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            // Answer with a frame that claims another length.
+            let mut reply = [0u8; TCP_HEADER_LEN];
+            TcpHeader { len: 77, seq: 0, send_ns: 0 }.encode(&mut reply);
+            let _ = stream.write_all(&reply);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let report = run(&args(addr), &Clock::new()).unwrap();
+        server.join().unwrap();
+        assert_eq!(report.end, End::Error);
+        assert!(report.error.is_some());
+    }
 }
