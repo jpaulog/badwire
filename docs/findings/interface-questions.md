@@ -24,7 +24,7 @@ Three principles decided the cases where the proposal was changed:
 - **Every loop on a fail-open path ends.** A shortage of buffers cannot block traffic, a refused packet cannot block a batch, and the watchdog's call is defined by its effect (Q5, Q20, Q22).
 - **The compiler checks what it can.** One receiver and one sender by ownership, complete `match`es on events and commands, and `no_std` for the engine (Q9, Q20, Q30).
 
-No decision weakens the fail-open behaviour of §10. Six strengthen or complete it: Q5, Q19, Q20, Q22, Q29 and Q31.
+No decision removes a fail-open behaviour of §10. Six strengthen or complete it: Q5, Q19, Q20, Q22, Q29 and Q31. One allowance goes the other way: under Q19 a fallback backend with a weaker filter may divert more traffic than the rule predicates ask for, though never exempted traffic.
 
 A review of the applied decisions found gaps in three of them, and they were closed the same day:
 
