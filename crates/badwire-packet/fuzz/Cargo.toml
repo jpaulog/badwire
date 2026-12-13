@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Fuzz targets for the badwire-packet parsers (specification, section 12).
+# Run with `cargo +nightly fuzz run <target> corpus/<target> seeds/<target>`
+# from this directory.
+#
+# This crate is its own workspace, outside the root one: cargo-fuzz needs a
+# nightly toolchain, and libfuzzer-sys is licensed "(MIT OR Apache-2.0) AND
+# NCSA", which the root deny.toml does not allow. It is never built by the
+# commit gate and never shipped.
+[package]
+name = "badwire-packet-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+badwire-packet = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "ip_packet"
+path = "fuzz_targets/ip_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipv4"
+path = "fuzz_targets/ipv4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipv6"
+path = "fuzz_targets/ipv6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp"
+path = "fuzz_targets/tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp"
+path = "fuzz_targets/udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icmp"
+path = "fuzz_targets/icmp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false

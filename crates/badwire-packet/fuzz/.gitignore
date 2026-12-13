@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Build output and what libFuzzer generates. The committed seed corpus lives
+# in seeds/; runs write new inputs to corpus/, which stays local.
+target
+corpus
+artifacts
+coverage
