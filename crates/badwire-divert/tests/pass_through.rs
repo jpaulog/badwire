@@ -12,7 +12,10 @@
 //! The loop follows the buffer rules of the specification (section 2,
 //! Buffer flow; section 3, Buffer sizes): it receives into small buffers,
 //! answers `BufferTooSmall` with its one large spare, and takes every
-//! buffer back from the engine's outbox.
+//! buffer back from the engine's outbox. It has no last-spare rule and no
+//! "pass only" mark: an engine with no rules holds nothing, so every buffer
+//! is back after the next poll and the pools never run dry, which the
+//! tests assert.
 
 #![allow(
     clippy::unwrap_used,

@@ -26,6 +26,7 @@ pub enum Recv {
 // packets the driver refused; M1 confirms this type with the WinDivert
 // backend, where the VM shows what a refused packet does to a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[must_use = "the host counts the refused packets as `send_refused`"]
 pub struct SendOutcome {
     /// How many packets of the batch the driver refused. They were skipped
     /// and every other packet was sent. The host counts them as
@@ -130,9 +131,13 @@ pub trait PacketReceiver: Send {
     /// place before the next call.
     ///
     /// The call may block until a packet arrives or the backend is shut
-    /// down or aborted; see [`Recv`]. With an empty `batch` it receives
-    /// and discards nothing, and reports [`Recv::Idle`], or
-    /// [`Recv::Closed`] if nothing more can come.
+    /// down or aborted; see [`Recv`].
+    ///
+    /// With an empty `batch` the call receives and discards nothing. It
+    /// reports [`Recv::Closed`] if the backend was aborted, or was shut
+    /// down and holds no packet, and [`Recv::Idle`] otherwise. A packet
+    /// the backend would discard still counts as held, so a loop that
+    /// receives until `Closed` must offer at least one spare.
     ///
     /// Receiving cannot stall (specification, section 3, Buffer sizes):
     ///
@@ -141,8 +146,15 @@ pub trait PacketReceiver: Send {
     ///   IP packet. The backend discards it, counts it as
     ///   `oversize_dropped` and goes on with the next one, before and after
     ///   a shutdown.
-    /// - Every other packet fits a spare of `MAX_PACKET_LEN` bytes, and the
-    ///   caller always has one at hand for the retry described below.
+    /// - Every other packet fits a spare of `MAX_PACKET_LEN` bytes. A
+    ///   packet that did not fit a smaller spare waits inside the backend
+    ///   for the retry described below.
+    /// - The caller can always offer a spare. The capture thread keeps one
+    ///   of each size in reserve. When its pool can supply no other, it
+    ///   receives into the reserved one and marks the packet "pass only":
+    ///   the engine passes that packet unmodified at once, so its buffer is
+    ///   back with the next poll. Running out of buffers lets traffic
+    ///   through unimpaired and never stalls it.
     ///
     /// # Errors
     ///
@@ -154,6 +166,11 @@ pub trait PacketReceiver: Send {
     /// front and calls again. The error is never reported for a spare of
     /// that size, so the retry succeeds, and a loop that receives until
     /// [`Recv::Closed`] ends.
+    ///
+    /// Any other [`BackendError`] means the backend has failed as a whole.
+    /// The host then calls [`abort`](BackendControl::abort), so that
+    /// diversion never stays on with nobody receiving (specification,
+    /// section 10).
     fn recv(&mut self, batch: &mut [Packet]) -> Result<Recv, BackendError>;
 }
 
@@ -177,7 +194,9 @@ pub trait PacketSender: Send {
     /// A [`BackendError`] only when the backend as a whole can no longer
     /// send, for example [`BackendError::Aborted`] after
     /// [`abort`](BackendControl::abort). None of the batch is then known
-    /// to have been sent.
+    /// to have been sent. The host answers such an error by calling
+    /// `abort`, which does nothing if the backend was aborted already
+    /// (specification, section 10).
     fn send(&mut self, packets: &[Packet]) -> Result<SendOutcome, BackendError>;
 }
 
@@ -189,10 +208,16 @@ pub trait PacketSender: Send {
 // TODO(interface-questions Q19): decided; `set_capture(&CaptureScope)`,
 // which tells the backend what to capture and which exemptions to hold in
 // the kernel, belongs to this part. It arrives with `CaptureScope` in M1.
-// TODO(interface-questions Q20): decided; M1 must show in the VM that
-// `abort` restores traffic on WinDivert, because the WinDivert
-// documentation does not say which call ends diversion. That test also
-// settles what the WinDivert backend does when the driver refuses the call.
+// TODO(interface-questions Q20): decided; M1 must show in the VM
+// (T-SAFE-4) that `abort` restores traffic on WinDivert, because the
+// WinDivert documentation does not say which call ends diversion. The
+// watchdog does not depend on `abort` returning: it bounds the call with a
+// timeout of 1 s and then ends the process, which closes every handle.
+// TODO(interface-questions Q20): for M1's review of `unsafe` code. `abort`
+// runs while another thread may be inside a call on the same handle. The
+// WinDivert backend must wake those calls, wait until no part is inside
+// one, and close each handle exactly once; dropping the last part must not
+// close it again. The same holds when `set_capture` swaps handles.
 pub trait BackendControl: Send + Sync {
     /// Stops capturing new packets. Packets already captured can still be
     /// received, after which [`recv`](PacketReceiver::recv) reports
@@ -212,9 +237,12 @@ pub trait BackendControl: Send + Sync {
     /// call does nothing.
     ///
     /// This is what the watchdog of the specification's section 10 calls
-    /// when the engine thread is stuck. The call cannot fail: its contract
-    /// is its effect, and an implementation must not return before
-    /// diversion has ended.
+    /// when the engine thread is stuck, and what the host calls when a
+    /// receive or a send fails as a whole or a data-path thread ends
+    /// without being asked to. The call cannot fail: its contract is its
+    /// effect, and an implementation must not return before diversion has
+    /// ended. The watchdog bounds it all the same: if the call has not
+    /// returned within 1 s, the watchdog ends the process.
     fn abort(&self);
 }
 

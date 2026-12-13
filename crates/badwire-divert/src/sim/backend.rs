@@ -767,6 +767,86 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_batch_after_shutdown_closes_only_when_nothing_is_held() {
+        let clock = VirtualClock::new();
+        let oversize = packet(1, MAX_PACKET_LEN + 1, 0);
+        let backend = SimBackend::from_packets(clock.clone(), [oversize]);
+        let handle = backend.handle();
+        let (mut receiver, _sender, control) = backend.split();
+
+        control.shutdown().unwrap();
+        // The oversize packet is still held: an empty batch discards
+        // nothing, so the backend cannot say yet that nothing more comes.
+        assert_eq!(receiver.recv(&mut []), Ok(Recv::Idle));
+        assert_eq!(handle.pending(), 1);
+        assert_eq!(handle.oversize_dropped(), 0);
+
+        // One spare is enough to end the drain.
+        assert_eq!(receiver.recv(&mut spares(1, 64)), Ok(Recv::Closed));
+        assert_eq!(handle.oversize_dropped(), 1);
+        assert_eq!(receiver.recv(&mut []), Ok(Recv::Closed));
+    }
+
+    #[test]
+    fn abort_from_another_thread_closes_both_data_parts() {
+        let clock = VirtualClock::new();
+        let backend = SimBackend::from_packets(clock.clone(), [packet(1, 4, 0)]);
+        let handle = backend.handle();
+        let (mut receiver, mut sender, control) = backend.split();
+        let batch = spares(1, 64);
+
+        // The control part moves to a thread of its own, as to a watchdog.
+        let watchdog = std::thread::spawn(move || {
+            control.abort();
+            control
+        });
+        let control = watchdog.join().unwrap();
+
+        assert!(!handle.is_diverting());
+        assert_eq!(receiver.recv(&mut spares(1, 64)), Ok(Recv::Closed));
+        assert_eq!(sender.send(&batch), Err(BackendError::Aborted));
+        assert!(handle.sent().is_empty());
+        drop(control);
+    }
+
+    #[test]
+    fn abort_ends_a_receive_loop_on_another_thread() {
+        let backend = SimBackend::new(VirtualClock::new());
+        let handle = backend.handle();
+        let (mut receiver, _sender, control) = backend.split();
+        let (running, is_running) = std::sync::mpsc::channel::<()>();
+
+        let turns = std::thread::scope(|scope| {
+            let capture = scope.spawn(move || {
+                let mut batch = spares(1, 64);
+                let mut turns: u64 = 0;
+                // Nothing is scripted, so the loop sees `Idle` until the
+                // abort, and only the abort ends it.
+                loop {
+                    match receiver.recv(&mut batch) {
+                        Ok(Recv::Closed) => return Some(turns),
+                        Ok(Recv::Idle) => {}
+                        Ok(Recv::Ready(_)) | Err(_) => return None,
+                    }
+                    if turns == 0 {
+                        let _ = running.send(());
+                    }
+                    turns = turns.saturating_add(1);
+                    std::thread::yield_now();
+                }
+            });
+            // The loop is running before the abort.
+            assert_eq!(is_running.recv(), Ok(()));
+            assert!(handle.is_diverting());
+            control.abort();
+            capture.join().ok().flatten()
+        });
+
+        assert!(turns.is_some_and(|turns| turns >= 1), "the loop ran and then saw `Closed`");
+        assert!(!handle.is_diverting());
+    }
+
+    #[test]
     fn diversion_ends_when_the_last_part_is_dropped() {
         let backend = SimBackend::from_packets(VirtualClock::new(), [packet(1, 4, 0)]);
         let handle = backend.handle();
@@ -796,36 +876,67 @@ mod tests {
     #[test]
     fn each_part_moves_to_its_own_thread() {
         let clock = VirtualClock::new();
-        let backend = SimBackend::from_packets(clock.clone(), [packet(1, 4, 0), packet(2, 4, 0)]);
+        // The first packet is captured and due before the shutdown. The
+        // second is captured before it and delivered after it. The third
+        // would be captured after it, so it is never diverted.
+        let backend = SimBackend::from_packets(
+            clock.clone(),
+            [packet(1, 4, 0), packet(2, 4, 10).delivered_at(Nanos::new(80)), packet(3, 4, 90)],
+        );
         let handle = backend.handle();
         let (mut receiver, mut sender, control) = backend.split();
         let (to_sender, from_receiver) = std::sync::mpsc::channel::<Vec<Packet>>();
+        clock.advance_to(Nanos::new(50));
 
-        let (received, sent) = std::thread::scope(|scope| {
-            // The receiving part and the sending part each have a thread
-            // of their own, and the packets cross between them.
-            let capture = scope.spawn(move || {
-                let mut batch = spares(4, 64);
-                let Ok(Recv::Ready(filled)) = receiver.recv(&mut batch) else { return 0 };
-                batch.truncate(filled);
-                to_sender.send(batch).map_or(0, |()| filled)
-            });
-            let inject = scope.spawn(move || {
-                let Ok(batch) = from_receiver.recv() else { return 0 };
-                sender.send(&batch).map_or(0, |_| batch.len())
-            });
+        let (drained, received, sent) = std::thread::scope(|scope| {
             // The control part is shared by reference, as a watchdog and a
-            // control thread would share it.
+            // control thread would share it. The shutdown is over before
+            // the other two threads start, so the order is fixed.
             let control = &control;
             let stopper = scope.spawn(move || control.shutdown());
             assert_eq!(stopper.join().ok(), Some(Ok(())));
-            (capture.join().unwrap_or(0), inject.join().unwrap_or(0))
+            assert!(!handle.is_diverting(), "the shutdown did something");
+            clock.advance_to(Nanos::new(100));
+
+            // The receiving part and the sending part each have a thread
+            // of their own, and the packets cross between them.
+            let capture = scope.spawn(move || {
+                let mut received = 0;
+                loop {
+                    let mut batch = spares(1, 64);
+                    match receiver.recv(&mut batch) {
+                        Ok(Recv::Ready(filled)) => {
+                            batch.truncate(filled);
+                            received += filled;
+                            if to_sender.send(batch).is_err() {
+                                return (false, received);
+                            }
+                        }
+                        Ok(Recv::Closed) => return (true, received),
+                        // Without the shutdown the drain would never end.
+                        Ok(Recv::Idle) | Err(_) => return (false, received),
+                    }
+                }
+            });
+            let inject = scope.spawn(move || {
+                let mut sent = 0;
+                while let Ok(batch) = from_receiver.recv() {
+                    if sender.send(&batch).is_ok() {
+                        sent += batch.len();
+                    }
+                }
+                sent
+            });
+            let (drained, received) = capture.join().unwrap_or((false, 0));
+            (drained, received, inject.join().unwrap_or(0))
         });
 
-        // Whichever thread ran first, both packets had been captured at
-        // time zero, so the shutdown lost neither.
+        // The shutdown kept both packets captured before it and nothing
+        // captured after it, and the drain ended with `Closed`.
+        assert!(drained);
         assert_eq!((received, sent), (2, 2));
-        assert_eq!(handle.sent().len(), 2);
+        let sent_first_bytes: Vec<u8> = handle.sent().iter().map(|sent| sent.bytes[0]).collect();
+        assert_eq!(sent_first_bytes, [1, 2]);
     }
 
     #[test]

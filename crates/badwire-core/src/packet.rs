@@ -182,6 +182,11 @@ impl core::error::Error for PacketError {}
 // TODO(interface-questions Q6): decided; the parsed layout from
 // `badwire-packet` is stored here once, at classification. It arrives with
 // M1, when this crate first depends on `badwire-packet`.
+// TODO(interface-questions Q5): decided; the "pass only" mark is not
+// drafted. The capture thread sets it on a packet it received into its
+// last spare, and the engine passes such a packet unmodified at once and
+// counts it as `buffer_bypass`. It arrives with the first engine that
+// holds packets (M1).
 pub struct Packet {
     /// The pooled buffer. Its length is the capacity.
     buf: Box<[u8]>,
@@ -359,6 +364,9 @@ impl Packet {
     /// a duplicate is not forged. The packets of
     /// [`Verdict::Replace`](crate::Verdict::Replace) are forged by
     /// definition, marked or not.
+    // TODO(interface-questions Q4): when the engine lends a module a spare
+    // from its reserve (M2), it removes both marks first. A reused buffer
+    // may still carry "forged" or "modified" from the packet it last held.
     pub fn mark_forged(&mut self) {
         self.forged = true;
     }

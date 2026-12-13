@@ -23,12 +23,19 @@ pub enum Command {
     /// [`Command::Resume`], and held packets are released as by
     /// [`Command::ReleaseHeld`]. Rules and their state are kept. A rule's
     /// `ttl` keeps running, so a paused rule still expires.
+    ///
+    /// The host sends this before the system suspends, so that no packet
+    /// is held across sleep, and [`Command::Resume`] on wake unless the
+    /// user had paused (specification, section 10).
     Pause,
     /// `engine.resume`: impair again after [`Command::Pause`].
     Resume,
     /// Release every held packet at once, in order, straight to the wire,
-    /// and keep rules and their state. The host sends this before the
-    /// system suspends (specification, section 10).
+    /// and keep rules and their state. [`Command::Pause`] includes it.
+    ///
+    /// The rules stay on, so the next packet can be held again. Before
+    /// the system suspends the host therefore sends `Pause`, not this
+    /// alone (specification, section 2, Commands).
     ReleaseHeld,
     /// `engine.stop_all`, `badwire stop`: remove every rule and let go of
     /// every held packet (specification, sections 3 and 7).
@@ -66,7 +73,8 @@ pub enum Reply {
     },
 }
 
-/// Why the engine refused a [`Command`]. A refused command changes nothing.
+/// Why the engine refused a [`Command`]. A refused command changes nothing
+/// but the engine's time: `now` is the time of the call, refused or not.
 ///
 /// Errors for a rule that does not validate or a parameter path that does
 /// not exist arrive with the commands that raise them.

@@ -69,8 +69,8 @@ pub struct EngineConfig {
     ///
     /// The default is all zeroes, which is right for tests only.
     // TODO(interface-questions Q9): decided; the hasher that takes this
-    // key arrives with the flow table in M1, which also confirms the key's
-    // width.
+    // key arrives with the first hash map in `badwire-core`, which also
+    // confirms the key's width.
     pub hash_key: [u8; 16],
 }
 
@@ -163,9 +163,13 @@ pub struct Engine {
     /// Packets waiting for the next poll, in the order they were ingested,
     /// each with the time from which it may be sent. The times never
     /// decrease along the queue, because `now` never does.
-    // TODO(interface-questions Q5): nothing bounds this queue yet; the
-    // held-packet memory cap of section 11 arrives with the first module
-    // that holds packets.
+    // TODO(interface-questions Q10, Q31): decided; the engine's heap of
+    // held packets and the queues it keeps for modules arrive with the
+    // first module that holds a packet. Until then this queue is all the
+    // engine has.
+    // TODO(interface-questions Q31): nothing bounds this queue yet; the
+    // held-packet memory cap of section 11, which the engine counts over
+    // its heap and every queue, arrives with them.
     due: VecDeque<(Nanos, Packet)>,
     /// The largest `now` any call has passed: the engine's time.
     now: Nanos,
@@ -246,8 +250,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// An [`EngineError`] if the command is refused. The engine is then
-    /// unchanged.
+    /// An [`EngineError`] if the command is refused. A refused command
+    /// changes nothing but the engine's time: `now` is the time of the
+    /// call for every call, refused or not.
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError> {
         let _ = self.advance(now);
         // Validate everything before anything changes, so that a batch is
@@ -540,6 +545,36 @@ mod tests {
 
         // The valid first command of the refused batch was not applied.
         assert_eq!(engine.apply(Command::Resume, Nanos::ZERO), Ok(Reply::Done { generation: 0 }));
+    }
+
+    #[test]
+    fn a_refused_command_changes_nothing_but_the_time() {
+        let mut engine = engine();
+        let nested =
+            Command::Batch(vec![Command::StopAll { discard: true }, Command::Batch(Vec::new())]);
+        assert_eq!(engine.apply(nested, Nanos::new(900)), Err(EngineError::NestedBatch));
+
+        // The time of the refused call is the engine's time now: a packet
+        // ingested with an earlier time is due from 900.
+        ingest(&mut engine, 1, 400);
+        assert_eq!(engine.next_deadline(), Some(Nanos::new(900)));
+
+        // Nothing else changed: the generation is where it was.
+        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), Ok(Reply::Done { generation: 0 }));
+    }
+
+    #[test]
+    fn the_sequence_number_skips_zero_when_it_wraps() {
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        engine.next_seq = u64::MAX;
+        ingest(&mut engine, 1, 0);
+        ingest(&mut engine, 2, 0);
+        ingest(&mut engine, 3, 0);
+
+        engine.poll(Nanos::ZERO, &mut outbox);
+        let numbers: Vec<u64> = outbox.packets().iter().map(|e| e.packet().seq()).collect();
+        assert_eq!(numbers, [u64::MAX, 1, 2], "zero marks a packet that was never ingested");
     }
 
     #[test]
