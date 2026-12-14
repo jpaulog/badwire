@@ -250,15 +250,15 @@ $answer"#,
     Script { name, body, timeout }
 }
 
-/// Asks the guest for its name, build, account, elevation and clock. The host reads its own
-/// clock just before and after one call into an already open session, so the session's setup
-/// does not widen the interval the guest's reading falls in.
+/// Asks the guest for its name, build, account, elevation and clock. The clock is read in a
+/// second call into the already open session that does nothing else, and the host reads its own
+/// clock just before and after that call, so neither the session's setup nor the other queries
+/// widen the interval the guest's reading falls in.
 pub(crate) fn ping(vm_id: &str, target: &str) -> Script {
     let body = format!(
         r#"{credential}$session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
 $credential = $null
 try {{
-    $before = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $answer = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {{
         $ErrorActionPreference = 'Stop'
         $os = Get-CimInstance -ClassName Win32_OperatingSystem
@@ -269,9 +269,11 @@ try {{
             build = [string]$os.BuildNumber
             user = [string]$identity.Name
             elevated = [bool]$principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
-            utc_ms = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
         }}
     }}
+    # The clock is read alone in a second, minimal call, so the interval holds nothing else.
+    $before = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $guestMs = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {{ [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }}
     $after = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 }} finally {{
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
@@ -281,7 +283,7 @@ try {{
     build = [string]$answer.build
     user = [string]$answer.user
     elevated = [bool]$answer.elevated
-    utc_ms = [long]$answer.utc_ms
+    utc_ms = [long]$guestMs
     host_before_ms = [long]$before
     host_after_ms = [long]$after
 }}"#,
@@ -612,6 +614,12 @@ mod tests {
         assert!(script.body.contains("$name = 'it''s'"));
         assert!(script.body.contains("if ($snapshot.Name -eq $name)"));
         assert!(!script.body.contains("-Name $name"));
+        let ping = ping(VM_ID, "badwire-vm");
+        let before = ping.body.find("$before = ").unwrap();
+        let clock = ping.body.find("$guestMs = Invoke-Command").unwrap();
+        let after = ping.body.find("$after = ").unwrap();
+        assert!(before < clock && clock < after, "only the clock call is bracketed");
+        assert!(ping.body.find("Get-CimInstance").unwrap() < before);
         // The checkpoint is confirmed before the VM is turned off.
         let found = script.body.find("$matching.Count -ne 1").unwrap();
         let turned_off = script.body.find("Stop-VM").unwrap();

@@ -224,9 +224,10 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
    up to 5 minutes. A guest that never answers fails the run as "PowerShell Direct did not answer
    within 300 s after the restore"; the watchdog does not restore again here, because the VM has
    just been restored.
-10. **Guest clock.** The ping opens a PowerShell Direct session first, then reads the host's clock
-    just before and just after one call into it, which returns the guest's UTC time in milliseconds;
-    so neither PowerShell's start nor the session's setup lies between the two readings. The guest
+10. **Guest clock.** The ping opens a PowerShell Direct session and asks the guest for its name,
+    build and account first. Then it reads the host's clock just before and just after a second
+    call that only returns the guest's UTC time in milliseconds, so neither PowerShell's start,
+    the session's setup nor the other queries lie between the two readings. The guest
     read its clock at some moment between them, so the true offset is at most the larger distance
     from the guest's reading to either host reading. That bound, not the estimate from the midpoint,
     must be within the tolerance: a slow round trip cannot hide a guest that is behind. Tolerance is
@@ -387,9 +388,17 @@ Without touching the VM:
   environment, the build still used `+crt-static`.
 - `cargo xtask vm-test --suite smoke --config <file naming a VM that does not exist>` refused in
   7 s with exit 1, wrote `summary.json`, `junit.xml`, `harness.log`, `powershell.log` (four calls,
-  each with its stderr) and `setup-check.txt`, and made `latest` a junction. The real
-  `xtask.toml` was never used with `vm-test`.
+  each with its stderr) and `setup-check.txt`, and made `latest` a junction. Run again after
+  the review fixes: the same, and the junction call is in `powershell.log` too. Then
+  `vm-test --filter T-DRV-1` exited 1 with "nothing to run" and removed `latest`, leaving the
+  run folders. The real `xtask.toml` was never used with `vm-test`.
 - The process-tree test and the junction test pass on this host.
+- The `ping` script, run three times against the running `Win11` through the real runner (a
+  read-only query; nothing in the VM changed, nothing restored): Windows build 26300, session
+  elevated, the bracketed clock call took 24-38 ms, the guest's clock was 19-26 ms behind (at
+  most 43 ms counting the round trip), while each whole call took 2.3-2.9 s. So the bound is
+  far inside the 2 s tolerance, and bracketing the whole call, as the first version did, would
+  have spent most of the tolerance on PowerShell's start and the session's setup.
 - `cargo xtask vm-setup --check` against `Win11` (read-only) at the end of the second part: see
   the next section.
 
