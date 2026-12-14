@@ -1,0 +1,107 @@
+# Hyper-V harness: decisions and open questions (task M0-08, first part)
+
+The first part of task M0-08 built `xtask.toml` and `cargo xtask vm-setup --check`. It did not
+build `vm-test`. This file records where §12 is silent and what the check decided. It also lists
+what could not be verified on the development host, because Hyper-V refused this session's logon.
+
+## What was built
+
+- `xtask.toml` at the repository root holds `vm.name`, `vm.checkpoint`, `vm.credential`,
+  `network.switch`, `network.host_address` and `network.vm_address`. The two addresses carry a
+  prefix length. A missing, unknown or malformed key is an error that names the key. The two
+  addresses must differ and lie in one network with one prefix length. Names must be non-empty,
+  without control characters or surrounding spaces, and at most 100 characters long.
+- `cargo xtask vm-setup --check` runs 13 checks. Each ends as `ok`, `warning`, `missing`,
+  `could not check` or `skipped`. Every outcome except `ok` and `skipped` carries one instruction
+  line. A skipped check names the check it waits for, and that check carries the instruction. The
+  run exits 0 when every check is `ok` or `warning`, and 1 otherwise, including when `xtask.toml`
+  cannot be used. `vm-setup` without `--check` and `vm-test` still exit 2 with "not implemented
+  yet".
+- The PowerShell layer is in `xtask/src/powershell.rs`, behind the `Runner` trait. It runs Windows
+  PowerShell 5.1 by absolute path, with `-NoLogo -NoProfile -NonInteractive -OutputFormat Text
+  -EncodedCommand`, stdin closed and a time limit on every call. Values from `xtask.toml` reach a
+  script only as single-quoted literals. All five single-quote characters that PowerShell
+  recognises are doubled; a Windows test round-trips such a value through the real
+  `powershell.exe`.
+- Each script prints one JSON envelope on stdout. Errors are caught inside the script, because
+  Windows PowerShell writes its error stream as CLIXML when the stream is redirected. A refusal
+  is recognised by exception type and error code, not by its translated message.
+
+## Decisions where §12 is silent
+
+1. **Which reference-VM settings are required.** §12 lists the reference VM without saying which
+   properties are mandatory. The check fails on Generation 1 and on Secure Boot off. T-DRV-1 and
+   T-DRV-2 test whether the driver loads with Secure Boot on, so a VM without it cannot answer
+   M0's first question, and only a Generation 2 VM has Secure Boot. The check warns, and still
+   exits 0, when the VM has other than 4 virtual processors, other than 8192 MB of startup
+   memory, or dynamic memory on. These affect timing and soak results, not whether the harness
+   works.
+2. **What counts as the `clean` checkpoint.** §12 asks for "a standard checkpoint of the running
+   VM, so a restore returns a running machine". The check requires exactly one checkpoint with
+   the configured name. Its `SnapshotType` must be `Standard`, and its WMI settings
+   (`Msvm_VirtualSystemSettingData.IsSaved`) must refer to a saved state. A production
+   checkpoint, or a standard one taken while the VM was off, has no saved state and fails. Two
+   checkpoints with the name fail too, because a restore by name would be ambiguous.
+3. **Two VMs or two switches with one name.** Hyper-V allows duplicate names. The check fails and
+   asks the user to rename all but one, so the harness never picks one silently.
+4. **Static addresses.** §12 says "static addresses" without naming them. The values are the
+   user's choice: 192.168.77.1/24 on the host and 192.168.77.2/24 in the VM. The check requires
+   the configured address and prefix length with `PrefixOrigin` `Manual`. A DHCP or link-local
+   address fails. Inside the VM the address must be on the adapter whose MAC address matches the
+   VM's adapter on the internal switch.
+5. **The credential.** §12 says the password is read from Windows Credential Manager, without
+   giving the credential's form. The check expects a generic credential (`CRED_TYPE_GENERIC`)
+   whose target name is `vm.credential` and whose user name is the VM's local administrator
+   account. It can be created with `cmdkey /generic:badwire-vm /user:<account> /pass`. The
+   existence check calls `CredReadW` and reads only the user name and whether the password is
+   empty.
+6. **Reading the password.** The task says to never read the credential's password, and
+   PowerShell Direct cannot log on without it. Only the PowerShell Direct script reads it. That
+   script copies it character by character into a read-only `SecureString` inside its own
+   `powershell.exe`, builds the `PSCredential` there, and never prints, logs or stores it.
+   Nothing reaches Rust or stdout. A test checks that no other script calls the password
+   function. Please confirm that this reading of the rule is the intended one.
+7. **Who may use Hyper-V.** §12 says the harness needs Hyper-V Administrators. The check also
+   accepts an elevated administrator, which Hyper-V allows, and says which applies. When Hyper-V
+   refuses the logon, the instruction depends on two facts. One is whether the account is listed
+   in the group (`Get-LocalGroupMember -SID S-1-5-32-578`). The other is whether this logon's
+   token carries the group. Listed but not in the token means "sign out and sign in again". Not
+   listed means "ask an administrator to add you, then sign out and in".
+8. **Time limits.** A host query may take 60 s. PowerShell Direct may take 60 s too, which matches
+   §12's 60-second limit for a VM that does not answer. A call past its limit is ended and
+   reported, and is never retried silently.
+9. **A VM that is not running.** `--check` never starts a VM. When the VM is not `Running`, the
+   PowerShell Direct and VM-address checks are skipped with an instruction to start the VM.
+   Because a check did not run, the run exits 1.
+10. **The checkpoint's name is configurable.** The task puts the checkpoint name in `xtask.toml`,
+    while §12 names it `clean`. The file sets `clean`, and the spec is unchanged.
+
+## Not verified on this host
+
+On 14 December 2026 Hyper-V refused this logon. The account is listed in Hyper-V Administrators,
+but the session started before it was added. The real run therefore stopped at the access check,
+as intended. The following steps ran only against the fake runner and the PowerShell parser, and
+need a run on the host after the user signs out and in again:
+
+- the VM, network and PowerShell Direct scripts against a real VM;
+- that `Msvm_VirtualSystemSettingData.InstanceID` contains the checkpoint ID reported by
+  `Get-VMSnapshot`, and that `IsSaved` is true for a standard checkpoint of a running VM and false
+  for a production one. When the ID does not match, the check falls back to the checkpoint's name.
+  When neither matches, it reports `could not check` instead of guessing;
+- that `Get-VMNetworkAdapter -ManagementOS` finds the host's adapter on an internal switch and
+  that its MAC address matches `Get-NetAdapter`.
+
+The access script, the credential lookup (for a name that does not exist) and the parsing of
+every script were run for real.
+
+## Open questions for the rest of M0-08
+
+- **The VM's state after a restore.** §12 says a restore of the `clean` checkpoint "returns a
+  running machine in seconds". Microsoft's documentation implies that applying a standard
+  checkpoint resumes the saved running state, but does not say so outright. `vm-test` should
+  check the VM's state after `Restore-VMCheckpoint`, and call `Start-VM` if it is `Saved` or
+  `Off`, before it waits for PowerShell Direct. Confirm this on the host.
+- **Further reference-VM checks.** §12 also asks for a second adapter on the Default Switch and for
+  OpenSSH Server in the VM, which the protected-port test T-SAFE-2 uses (§10, protected ports).
+  `--check` does not verify either yet. PowerShell Direct runs over VMBus, so the protected-port
+  exemptions do not affect the harness's own control channel.

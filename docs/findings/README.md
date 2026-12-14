@@ -9,5 +9,6 @@ Milestone M0 adds:
   Windows Driver Policy (task M0-01, tests T-DRV-1 and T-DRV-2).
 - `capture-backend-options.md`: fallbacks if it does not (task M0-02).
 - `interface-questions.md`: open questions about the core interfaces (task M0-06).
+- `vm-harness.md`: decisions and open questions of the Hyper-V harness (task M0-08).
 - `hosted-ci-driver.md`: whether a hosted CI runner can load the driver (task M0-10).
 - `m0-exit-report.md`: the M0 exit review (task M0-11).

@@ -68,8 +68,8 @@ cargo xtask vm-test --suite smoke|full|soak
 cargo xtask vm-test --filter <test-id>
 ```
 
-- Until task M0-08 lands, both commands exit with code 2 and "not implemented yet". If your task
-  needs them and they are missing, stop and report it. Do not work around it.
+- `vm-test`, and `vm-setup` without `--check`, exit with code 2 and "not implemented yet" until
+  M0-08 is finished. If your task needs them, stop and report it. Do not work around it.
 - `vm-setup --check` reports what is missing and changes nothing. The VM name, addresses and
   credential name come from `xtask.toml`. The suite needs Hyper-V Administrators on the host.
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last. Failures exit non-zero.

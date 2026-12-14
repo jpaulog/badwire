@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Settings of the Hyper-V test VM that `cargo xtask vm-setup` and `cargo xtask vm-test`
+# drive (specification, section 12, Tier 2). This file holds no secrets: the password
+# of the VM's test account stays in Windows Credential Manager, under `vm.credential`.
+
+[vm]
+# Name of the Hyper-V VM, exactly as Get-VM shows it.
+name = "win11"
+# Standard checkpoint of the running VM that every run restores.
+checkpoint = "clean"
+# Target name of the generic credential in Windows Credential Manager that holds the
+# VM's local administrator account. Create it with:
+#   cmdkey /generic:badwire-vm /user:<account> /pass
+credential = "badwire-vm"
+
+[network]
+# Internal virtual switch that carries the test network between host and VM.
+switch = "badwire-test"
+# Static IPv4 address, with prefix length, of the host's adapter on that switch.
+host_address = "192.168.77.1/24"
+# Static IPv4 address, with prefix length, of the VM's adapter on that switch.
+vm_address = "192.168.77.2/24"

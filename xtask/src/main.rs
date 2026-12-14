@@ -5,6 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
+mod powershell;
+mod vm_scripts;
+mod vm_setup;
+
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "\
@@ -14,7 +19,9 @@ Usage: cargo xtask <command>
 
 Commands:
   check-deps   Fail if badwire-gui depends on badwire-core or badwire-divert
-  vm-setup     Check the Hyper-V test VM (not implemented yet: task M0-08)
+  vm-setup --check
+               Report whether the Hyper-V test VM in xtask.toml is ready; changes nothing
+               (vm-setup without --check is not implemented yet: task M0-08)
   vm-test      Run the driver test suites in the VM (not implemented yet: task M0-08)
   help         Show this message";
 
@@ -30,15 +37,44 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check-deps") => check_deps(),
-        Some(command @ ("vm-setup" | "vm-test")) => {
-            eprintln!("cargo xtask {command}: not implemented yet (task M0-08).");
-            ExitCode::from(2)
+        Some("vm-setup") => {
+            let rest: Vec<String> = args.collect();
+            match rest.as_slice() {
+                [flag] if flag == "--check" => vm_setup_check(),
+                [] => not_implemented("vm-setup"),
+                _ => {
+                    eprintln!("usage: cargo xtask vm-setup --check\n\n{HELP}");
+                    ExitCode::from(2)
+                }
+            }
         }
+        Some("vm-test") => not_implemented("vm-test"),
         Some(other) => {
             eprintln!("unknown command `{other}`\n\n{HELP}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Reports that `command` is not built yet.
+fn not_implemented(command: &str) -> ExitCode {
+    eprintln!("cargo xtask {command}: not implemented yet (task M0-08).");
+    ExitCode::from(2)
+}
+
+/// `cargo xtask vm-setup --check`: exit code 0 when every check is ok or a warning, 1
+/// otherwise, including when `xtask.toml` cannot be used.
+fn vm_setup_check() -> ExitCode {
+    let config = match config::load(&config::default_path()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("vm-setup --check: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = vm_setup::check(&powershell::WindowsPowerShell::new(), &config);
+    println!("{}", report.render(&config));
+    if report.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Runs `cargo tree` for `badwire-gui` and fails if a forbidden crate appears
