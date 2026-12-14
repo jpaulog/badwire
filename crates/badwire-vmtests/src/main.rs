@@ -174,7 +174,10 @@ fn report_for(
     guest::refusal(entry, guest).unwrap_or_else(|| run(entry, probe, out))
 }
 
-/// Runs one test, or reports it skipped if it is not built yet.
+/// Runs one test, or reports it skipped if it is not built yet. Call it only through
+/// [`report_for`], which refuses a driver test outside a Hyper-V guest; and never call either
+/// with a catalog entry that loads a driver and a faked guest, in a test or elsewhere, since
+/// once that test is built it would load the driver wherever this runs.
 fn run(entry: &Entry, probe: &std::path::Path, out: &std::path::Path) -> TestReport {
     match entry.id {
         smoke::ID => smoke::loopback(probe, out),
@@ -224,15 +227,25 @@ mod tests {
         assert!(args(&["--bogus"]).is_err());
     }
 
+    /// A driver test that no arm of [`run`] can match, unlike the catalog's: these tests must
+    /// never send a real driver test to [`run`], which would load the driver once it is built.
+    const NO_SUCH_TEST: Entry = Entry {
+        id: "T-NONE-0",
+        title: "not in the catalog",
+        suites: &[Suite::Full],
+        implemented: false,
+        parts: catalog::Parts::Guest,
+        loads_driver: true,
+    };
+
     #[test]
     fn a_test_that_is_not_built_is_skipped() {
-        let entry = catalog::find("T-DRV-1").unwrap();
-        let report = run(entry, std::path::Path::new("x"), std::path::Path::new("y"));
-        assert_eq!(report.result, TestResult::Skipped);
-        // Inside a guest, the same goes through the driver check.
+        assert!(catalog::find(NO_SUCH_TEST.id).is_none());
+        // Inside a guest, a driver test goes through the check to `run`.
         let guest = Ok(String::from("Win11"));
-        let report = report_for(entry, Some(&guest), Path::new("x"), Path::new("y"));
+        let report = report_for(&NO_SUCH_TEST, Some(&guest), Path::new("x"), Path::new("y"));
         assert_eq!(report.result, TestResult::Skipped);
+        assert_eq!(report.message.as_deref(), Some("not implemented yet"));
     }
 
     #[test]

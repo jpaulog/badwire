@@ -1613,7 +1613,8 @@ pub(crate) fn junit_cases(summary: &Summary) -> Vec<TestReport> {
 /// files, and points `latest` at the run. Returns what became of `latest`, as found afterwards:
 /// how it was made; or that there is none, when it could not be made or the run's files could
 /// not be written; or that it is stale, when it then could not be removed either. If either
-/// file cannot be written, the run fails, saying so, and `latest` is not pointed at it.
+/// file cannot be written, the run fails, saying so, `junit.xml` is written again, if it can
+/// be, with that failure, and `latest` is not pointed at the run.
 ///
 /// The guest's files under `vm/` are listed only if the tests started; before that, the
 /// guest's results folder may hold files from the checkpoint, and only `vm/eventlog.json` is
@@ -1669,6 +1670,9 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
             Some(reason) => format!("{reason}; {problem}"),
             None => problem,
         });
+        // junit.xml may have been written before summary.json failed: it must fail too. Best
+        // effort, since what failed may be the folder itself.
+        let _ = fs::write(dir.join("junit.xml"), report::junit(&suite, &junit_cases(summary)));
         return match host.remove_latest(root) {
             Ok(()) => String::from("latest was removed: this run's files are incomplete"),
             Err(error) => {

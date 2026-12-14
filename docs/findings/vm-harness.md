@@ -339,7 +339,9 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     although no test failed or ended in an error, for example because `results.json` does not
     show elevation or a step failed, one more test case `harness` as an error with the run's
     `reason`, or the failed steps when there is none, so a CI system that reads only
-    `junit.xml` does not report a pass), `harness.log` (every
+    `junit.xml` does not report a pass; `junit.xml` is written before `summary.json`, and if
+    `summary.json` then cannot be written it is written again with that failure, if it can
+    be), `harness.log` (every
     line the run printed), `powershell.log` (every PowerShell call: its name, time limit, time
     taken, result and its stderr, also on success and on timeout; after a timeout, also how the
     script that ended the call's process tree ended and its stderr, and the same for a host
@@ -441,7 +443,9 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     `badwire-vmtests` runs `%SystemRoot%\System32\reg.exe query
     "HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters" /v VirtualMachineName /reg:64`
     by absolute path, with a 30 s limit, and if that fails the same for `...\Guest\Parameter`
-    (Microsoft's documentation spells the key that way; Windows writes `Parameters`). The crate
+    (Microsoft's documentation spells the key that way; which spelling the VM has is not yet
+    read). The key comes from the VM's Data Exchange integration service, so with that service
+    off it may be missing and every driver test refused (unverified). The crate
     forbids `unsafe`, so the registry API is out, and `reg.exe` is documented and present in
     every Windows. Only the value line is read (name, `REG_SZ`, non-empty data, which may hold
     spaces), never `reg.exe`'s messages, which Windows translates. It fails closed: a missing
@@ -680,8 +684,10 @@ process-tree kill (no call timed out), the refusal of a changed checkpoint, the 
 after a quick error, the STALE message, and the results no verdict used. The elevation check
 was exercised on the fourth and sixth runs, and passed.
 
-Observed on the five passing runs (two at 74b39d5, one at da4485d, two at 25d7a14), read from
-their `summary.json`, on all five unless values are given per run:
+Observed on the five passing runs (two at 74b39d5, one at da4485d, two at 25d7a14), on all
+five unless values are given per run. The step details and test times are those of each run's
+`summary.json`, all read again for this list; the `Get-VMSnapshot` reading and `latest` are as
+stated in their bullets:
 
 - **Check.** The setup checks gave the two warnings above and the run went on, which it does
   only when every other check is ok.

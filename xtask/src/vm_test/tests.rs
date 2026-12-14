@@ -1964,6 +1964,18 @@ fn a_run_that_fails_outside_its_verdicts_fails_in_junit_too() {
     let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
     assert_eq!(junit_cases(&bench.dir).1, ["T-SMOKE-1"]);
 
+    // junit.xml is written before summary.json: if summary.json then cannot be written, the
+    // run fails, and junit.xml is written again to say so.
+    let bench = Bench::healthy();
+    let mut summary = bench.smoke();
+    assert!(summary.passed());
+    fs::create_dir_all(bench.dir.join("summary.json")).unwrap();
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(!summary.passed());
+    let (xml, names) = junit_cases(&bench.dir);
+    assert_eq!(names, ["T-SMOKE-1", "harness"], "{xml}");
+    assert!(xml.contains("<error message=\"summary.json could not be written"), "{xml}");
+
     // A run that passed has none either.
     let bench = Bench::healthy();
     let mut summary = bench.smoke();

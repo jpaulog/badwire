@@ -5,10 +5,10 @@
 //! AGENTS.md forbids loading a driver on the host, and `badwire-vmtests` is an ordinary program
 //! that anyone can start there. So before a test marked [`Entry::loads_driver`] runs, it must
 //! be shown that the process runs inside a Hyper-V guest. Hyper-V's Data Exchange integration
-//! service (KVP) writes, in every guest where it runs, the key
-//! `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters` with the value
-//! `VirtualMachineName`, the VM's name on the host. Microsoft's documentation spells the key
-//! `...\Guest\Parameter`, so both spellings are read. The host has no such key.
+//! service (KVP) gives a guest the VM's name on the host as the value `VirtualMachineName`
+//! under `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters`. Microsoft's documentation
+//! spells the key `...\Guest\Parameter`; which spelling the test VM has is not yet read, so
+//! both are tried. The development host has neither.
 //!
 //! The crate forbids `unsafe` code, so the registry is read with
 //! `%SystemRoot%\System32\reg.exe query <key> /v VirtualMachineName /reg:64`, by absolute path
@@ -25,8 +25,8 @@ use crate::report::{TestReport, TestResult};
 /// The Data Exchange key's value that names the VM.
 pub const VM_NAME_VALUE: &str = "VirtualMachineName";
 
-/// The keys that hold [`VM_NAME_VALUE`] in a Hyper-V guest, in the order they are read: the
-/// spelling Windows uses, then the one Microsoft's documentation gives.
+/// The keys that may hold [`VM_NAME_VALUE`] in a Hyper-V guest, in the order they are read:
+/// `Parameters`, then `Parameter`, the spelling of Microsoft's documentation.
 pub const DATA_EXCHANGE_KEYS: [&str; 2] = [
     "HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters",
     "HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameter",
@@ -36,13 +36,19 @@ pub const DATA_EXCHANGE_KEYS: [&str; 2] = [
 pub const REG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The non-empty `REG_SZ` data of [`VM_NAME_VALUE`] in the output of `reg query <key> /v
-/// VirtualMachineName`, or `None`. Only the value line is read, never `reg.exe`'s messages,
-/// which Windows translates. The data may hold spaces.
+/// VirtualMachineName`, or `None`.
 pub fn vm_name_from_query(output: &str) -> Option<String> {
+    string_value_from_query(output, VM_NAME_VALUE)
+}
+
+/// The non-empty `REG_SZ` data of the value `value` in the output of `reg query <key> /v
+/// <value>`, or `None`. Only the value line is read, never `reg.exe`'s messages, which Windows
+/// translates. The data may hold spaces; the value's name may not.
+pub fn string_value_from_query(output: &str, value: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let line = line.trim_start();
         let (name, rest) = line.split_once(char::is_whitespace)?;
-        if !name.eq_ignore_ascii_case(VM_NAME_VALUE) {
+        if !name.eq_ignore_ascii_case(value) {
             return None;
         }
         let rest = rest.trim_start();
@@ -188,5 +194,21 @@ mod tests {
                 assert!(!why.contains("could not start") && !why.contains("no answer"), "{why}");
             }
         }
+    }
+
+    /// The parser against what the real `reg.exe` prints for a `REG_SZ` value that every
+    /// Windows has, whose data holds spaces ("Windows 10 Pro", say), read the way
+    /// [`hyperv_guest`] reads the Data Exchange key. It only reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_parser_reads_what_the_real_reg_exe_prints() {
+        let key = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+        let args = ["query", key, "/v", "ProductName", "/reg:64"];
+        let (status, output) = run_system32("reg.exe", &args, REG_TIMEOUT).unwrap();
+        assert!(status.success(), "{status}");
+        let output = String::from_utf8_lossy(&output);
+        let name = string_value_from_query(&output, "ProductName");
+        assert!(name.as_deref().is_some_and(|name| name.starts_with("Windows ")), "{output:?}");
+        assert_eq!(string_value_from_query(&output, VM_NAME_VALUE), None);
     }
 }
