@@ -211,7 +211,7 @@ if ($module) {{
         $null = Get-VMHost -ErrorAction Stop
         $probe = 'ok'
     }} catch {{
-        if (Test-BadwireAccessDenied $_.Exception) {{ $probe = 'access_denied' }}
+        if ((Test-BadwireAccessDenied $_.Exception) -or ([string]$_.CategoryInfo.Category -eq 'PermissionDenied')) {{ $probe = 'access_denied' }}
         else {{ $probe = 'error'; $probeError = [string]$_.Exception.Message }}
     }}
 }}
@@ -307,7 +307,7 @@ $switches = @(foreach ($switch in @(Get-VMSwitch)) {{
         [pscustomobject]@{{ name = [string]$switch.Name; switch_type = [string]$switch.SwitchType }}
     }}
 }})
-$netAdapters = @(Get-NetAdapter -IncludeHidden)
+$netAdapters = @(Get-NetAdapter)
 $hostAdapters = @(foreach ($vnic in @(Get-VMNetworkAdapter -ManagementOS)) {{
     if ($vnic.SwitchName -eq $switchName) {{
         $mac = [string]$vnic.MacAddress
@@ -340,10 +340,12 @@ $hostAdapters = @(foreach ($vnic in @(Get-VMNetworkAdapter -ManagementOS)) {{
 
 /// C# that reads a generic credential through `CredReadW`.
 ///
-/// `Describe` reports whether the credential exists, its account name and whether its password
-/// is empty; it never touches the password's bytes. `Password` copies the password into a
-/// read-only `SecureString` one character at a time, so it never becomes a managed string; only
-/// the PowerShell Direct script calls it, and the password never leaves that process.
+/// `CredReadW` always returns the decrypted password in the caller's memory. `Describe` reports
+/// whether the credential exists, its account name and whether its password is empty; it never
+/// inspects or returns the password's bytes. `Password` copies the password into a read-only
+/// `SecureString` one character at a time, so it never becomes a managed string; only the
+/// PowerShell Direct script calls it, and the password never leaves that process. Both zero the
+/// returned buffer before they free it.
 const CREDENTIAL_TYPE: &str = r#"Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -369,6 +371,13 @@ public static class BadwireCredential {
     private static extern bool CredRead(string target, int type, int flags, out IntPtr credential);
     [DllImport("advapi32.dll")]
     private static extern void CredFree(IntPtr buffer);
+    private static void ZeroAndFree(IntPtr pointer) {
+        Credential credential = (Credential)Marshal.PtrToStructure(pointer, typeof(Credential));
+        for (int offset = 0; offset < credential.CredentialBlobSize; offset++) {
+            Marshal.WriteByte(credential.CredentialBlob, offset, 0);
+        }
+        CredFree(pointer);
+    }
     public static int Describe(string target, out string userName, out bool hasPassword) {
         userName = null;
         hasPassword = false;
@@ -379,7 +388,7 @@ public static class BadwireCredential {
             userName = Marshal.PtrToStringUni(credential.UserName);
             hasPassword = credential.CredentialBlobSize > 0;
             return 0;
-        } finally { CredFree(pointer); }
+        } finally { ZeroAndFree(pointer); }
     }
     public static SecureString Password(string target) {
         IntPtr pointer;
@@ -394,7 +403,7 @@ public static class BadwireCredential {
             }
             password.MakeReadOnly();
             return password;
-        } finally { CredFree(pointer); }
+        } finally { ZeroAndFree(pointer); }
     }
 }
 '@
@@ -431,7 +440,7 @@ $answer = Invoke-Command -VMId ([guid]{vm_id}) -Credential $credential -ErrorAct
     $ErrorActionPreference = 'Stop'
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
     $macs = @{{}}
-    foreach ($adapter in @(Get-NetAdapter -IncludeHidden)) {{ $macs[[int]$adapter.ifIndex] = [string]$adapter.MacAddress }}
+    foreach ($adapter in @(Get-NetAdapter)) {{ $macs[[int]$adapter.ifIndex] = [string]$adapter.MacAddress }}
     $addresses = @(foreach ($ip in @(Get-NetIPAddress -AddressFamily IPv4)) {{
         [pscustomobject]@{{
             address = [string]$ip.IPAddress

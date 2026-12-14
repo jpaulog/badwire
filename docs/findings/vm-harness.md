@@ -9,8 +9,10 @@ what could not be verified on the development host, because Hyper-V refused this
 - `xtask.toml` at the repository root holds `vm.name`, `vm.checkpoint`, `vm.credential`,
   `network.switch`, `network.host_address` and `network.vm_address`. The two addresses carry a
   prefix length. A missing, unknown or malformed key is an error that names the key. The two
-  addresses must differ and lie in one network with one prefix length. Names must be non-empty,
-  without control characters or surrounding spaces, and at most 100 characters long.
+  addresses must differ, must lie in one network with one prefix length, and up to /30 must not
+  be the network's first or last address. Names must be non-empty and at most 100 characters
+  long. They must not contain control characters, surrounding spaces or a double quote; the
+  instructions print names inside double quotes.
 - `cargo xtask vm-setup --check` runs 13 checks. Each ends as `ok`, `warning`, `missing`,
   `could not check` or `skipped`. Every outcome except `ok` and `skipped` carries one instruction
   line. A skipped check names the check it waits for, and that check carries the instruction. The
@@ -25,7 +27,10 @@ what could not be verified on the development host, because Hyper-V refused this
   `powershell.exe`.
 - Each script prints one JSON envelope on stdout. Errors are caught inside the script, because
   Windows PowerShell writes its error stream as CLIXML when the stream is redirected. A refusal
-  is recognised by exception type and error code, not by its translated message.
+  is recognised by exception type, error code or the `PermissionDenied` category, not by its
+  translated message. On this host, `Get-VMHost` threw `VirtualizationException`, which wraps a
+  `ServerConnectionException`, which wraps a `CimException` with `NativeErrorCode`
+  `AccessDenied`; the check recognised it. A test replays the access script's real output.
 
 ## Decisions where §12 is silent
 
@@ -53,8 +58,9 @@ what could not be verified on the development host, because Hyper-V refused this
    giving the credential's form. The check expects a generic credential (`CRED_TYPE_GENERIC`)
    whose target name is `vm.credential` and whose user name is the VM's local administrator
    account. It can be created with `cmdkey /generic:badwire-vm /user:<account> /pass`. The
-   existence check calls `CredReadW` and reads only the user name and whether the password is
-   empty.
+   existence check calls `CredReadW`, which always returns the decrypted password in the calling
+   process's memory. The check reads only the user name and whether the password is empty. It
+   never inspects or returns the password, and it zeroes the buffer before freeing it.
 6. **Reading the password.** The task says to never read the credential's password, and
    PowerShell Direct cannot log on without it. Only the PowerShell Direct script reads it. That
    script copies it character by character into a read-only `SecureString` inside its own
@@ -73,7 +79,14 @@ what could not be verified on the development host, because Hyper-V refused this
 9. **A VM that is not running.** `--check` never starts a VM. When the VM is not `Running`, the
    PowerShell Direct and VM-address checks are skipped with an instruction to start the VM.
    Because a check did not run, the run exits 1.
-10. **The checkpoint's name is configurable.** The task puts the checkpoint name in `xtask.toml`,
+10. **Names are compared without regard to case.** Hyper-V matches VM, checkpoint and switch
+    names without regard to case, and so does PowerShell's `-eq` in the scripts. The Rust side
+    therefore compares them the same way. `clean` and `Clean` on one VM count as two checkpoints
+    with one name.
+11. **The VM's address must be on the internal-switch adapter.** The check compares MAC
+    addresses, so a VM with no adapter on the switch skips this check, and a guest interface
+    without a MAC address gives `could not check`.
+12. **The checkpoint's name is configurable.** The task puts the checkpoint name in `xtask.toml`,
     while §12 names it `clean`. The file sets `clean`, and the spec is unchanged.
 
 ## Not verified on this host
@@ -101,6 +114,10 @@ every script were run for real.
   checkpoint resumes the saved running state, but does not say so outright. `vm-test` should
   check the VM's state after `Restore-VMCheckpoint`, and call `Start-VM` if it is `Saved` or
   `Off`, before it waits for PowerShell Direct. Confirm this on the host.
+- **Wildcards in printed commands.** The scripts never pass a name to a cmdlet parameter that
+  takes wildcards, but the printed instructions use `-Name` and `-VMName`. For a name that
+  contains `*`, `?` or `[`, a pasted command could act on other VMs. The instructions could use
+  `Get-VM -Id '<guid>' | ...` instead.
 - **Further reference-VM checks.** §12 also asks for a second adapter on the Default Switch and for
   OpenSSH Server in the VM, which the protected-port test T-SAFE-2 uses (§10, protected ports).
   `--check` does not verify either yet. PowerShell Direct runs over VMBus, so the protected-port

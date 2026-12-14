@@ -262,14 +262,19 @@ fn every_outcome_but_ok_and_skipped_has_an_instruction() {
         FakeRunner::healthy().answer("vm", json!({ "vms": [] })),
         FakeRunner::healthy().fail("direct", RunError::TimedOut { after: Duration::from_secs(60) }),
         FakeRunner::healthy().answer("network", json!({ "switches": [], "host_adapters": [] })),
+        FakeRunner::healthy().answer("vm", vm_with(|vm| vm["state"] = json!("Off"))),
     ];
     for runner in &runners {
         let report = run(runner);
         assert!(!report.passed());
         for outcome in &report.outcomes {
             let has = outcome.instruction.as_deref().is_some_and(|text| !text.is_empty());
-            let needs = !matches!(outcome.status, Status::Ok | Status::Skipped);
-            assert_eq!(has, needs, "{outcome:?}");
+            match outcome.status {
+                Status::Ok => assert!(!has, "{outcome:?}"),
+                // A skip carries an instruction only when no earlier check failed.
+                Status::Skipped => {}
+                _ => assert!(has, "{outcome:?}"),
+            }
         }
     }
 }
@@ -505,7 +510,7 @@ fn a_missing_checkpoint_says_how_to_take_a_standard_one() {
     assert_status(&report, Check::Checkpoint, Status::Missing);
     assert_eq!(
         outcome(&report, Check::Checkpoint).detail,
-        "'win11' has no checkpoint named 'clean'"
+        "'win11' has no checkpoint named 'clean' (it takes Standard checkpoints)"
     );
     let text = instruction(&report, Check::Checkpoint);
     assert!(text.contains("-CheckpointType Standard"), "{text}");
@@ -659,7 +664,7 @@ fn a_missing_credential_says_how_to_store_it() {
     let report = run(&runner);
     assert_status(&report, Check::Credential, Status::Missing);
     let text = instruction(&report, Check::Credential);
-    assert!(text.contains("cmdkey /generic:badwire-vm /user:<account> /pass"), "{text}");
+    assert!(text.contains("cmdkey /generic:\"badwire-vm\" /user:<account> /pass"), "{text}");
     assert_status(&report, Check::PowerShellDirect, Status::Skipped);
     assert!(outcome(&report, Check::PowerShellDirect).detail.contains("needs the credential"));
     assert!(!runner.called("direct"));
@@ -695,7 +700,7 @@ fn a_vm_that_is_off_is_not_started() {
     assert_status(&report, Check::PowerShellDirect, Status::Skipped);
     assert_eq!(
         outcome(&report, Check::PowerShellDirect).detail,
-        "the VM is Off; --check never starts a VM"
+        "the VM is Off; --check never starts or resumes a VM"
     );
     assert!(instruction(&report, Check::PowerShellDirect).contains("Start-VM -Name 'win11'"));
     assert_status(&report, Check::VmAddress, Status::Skipped);
@@ -902,4 +907,158 @@ mod windows {
         assert_eq!(report.user_name, None);
         assert!(!report.has_password);
     }
+}
+
+#[test]
+fn the_access_output_captured_on_a_refused_host_gives_the_sign_out_instruction() {
+    // The access script's real output on the development host on 14 December 2026, where the
+    // account had been added to Hyper-V Administrators after the logon began. Get-VMHost threw
+    // VirtualizationException wrapping a CimException with NativeErrorCode AccessDenied.
+    let captured = r#"{"ok":true,"result":{"module_present":true,"token_has_group":false,"elevated":false,"listed_member":true,"user":"HOST\\dev","vmms":"Running","probe":"access_denied","probe_error":null},"error":null}"#;
+    let runner = FakeRunner::healthy().raw("access", captured);
+    let report = run(&runner);
+    assert_status(&report, Check::HyperV, Status::Missing);
+    assert!(instruction(&report, Check::HyperV).contains("Sign out of Windows and sign in again"));
+}
+
+#[test]
+fn a_nested_membership_does_not_contradict_itself() {
+    let report = run(&refused(json!(false), true));
+    let detail = &outcome(&report, Check::HyperV).detail;
+    assert!(detail.contains("carries Hyper-V Administrators"), "{detail}");
+    assert!(!detail.contains("is not a member"), "{detail}");
+    assert!(instruction(&report, Check::HyperV).contains("vmms"));
+}
+
+#[test]
+fn a_probe_error_with_vmms_running_or_absent_is_reported() {
+    let mut access = access_ok();
+    access["probe"] = json!("error");
+    access["probe_error"] = json!("Something odd.");
+    let report = run(&FakeRunner::healthy().answer("access", access.clone()));
+    assert_status(&report, Check::HyperV, Status::CouldNotCheck);
+    assert_eq!(outcome(&report, Check::HyperV).detail, "Get-VMHost failed: Something odd.");
+
+    access["vmms"] = Value::Null;
+    let report = run(&FakeRunner::healthy().answer("access", access));
+    assert_status(&report, Check::HyperV, Status::Missing);
+    assert!(outcome(&report, Check::HyperV).detail.contains("does not exist"));
+    assert!(instruction(&report, Check::HyperV).contains("Microsoft-Hyper-V-All"));
+}
+
+#[test]
+fn names_differing_only_in_case_match_as_hyper_v_matches_them() {
+    let mut network = network_ok();
+    network["switches"][0]["name"] = json!("Badwire-Test");
+    let runner = FakeRunner::healthy().answer("network", network).answer(
+        "vm",
+        vm_with(|vm| {
+            vm["adapters"][1]["switch_name"] = json!("Badwire-Test");
+            vm["checkpoints"][0]["name"] = json!("Clean");
+        }),
+    );
+    let report = run(&runner);
+    for outcome in &report.outcomes {
+        assert_eq!(outcome.status, Status::Ok, "{outcome:?}");
+    }
+}
+
+#[test]
+fn checkpoints_differing_only_in_case_are_ambiguous() {
+    let runner = FakeRunner::healthy().answer(
+        "vm",
+        vm_with(|vm| {
+            let mut other = vm["checkpoints"][0].clone();
+            other["name"] = json!("CLEAN");
+            other["id"] = json!("99999999-2222-3333-4444-555555555555");
+            vm["checkpoints"].as_array_mut().unwrap().push(other);
+        }),
+    );
+    let report = run(&runner);
+    assert_status(&report, Check::Checkpoint, Status::Missing);
+    assert!(outcome(&report, Check::Checkpoint).detail.contains("2 checkpoints are named"));
+}
+
+#[test]
+fn a_checkpoint_of_another_type_says_to_take_it_again() {
+    let runner = FakeRunner::healthy()
+        .answer("vm", vm_with(|vm| vm["checkpoints"][0]["snapshot_type"] = json!("Recovery")));
+    let text = instruction(&run(&runner), Check::Checkpoint).to_owned();
+    assert!(text.contains("Remove-VMCheckpoint"), "{text}");
+    assert!(text.contains("-CheckpointType Standard"), "{text}");
+}
+
+#[test]
+fn a_switch_that_is_not_internal_says_to_use_an_internal_one() {
+    let mut network = network_ok();
+    network["switches"][0]["switch_type"] = json!("Private");
+    let report = run(&FakeRunner::healthy().answer("network", network));
+    let text = instruction(&report, Check::Switch);
+    assert!(text.starts_with("Use an internal switch"), "{text}");
+    assert!(text.contains("-SwitchType Internal"), "{text}");
+}
+
+#[test]
+fn two_switches_with_the_name_are_ambiguous() {
+    let mut network = network_ok();
+    let first = network["switches"][0].clone();
+    network["switches"] = json!([first.clone(), first]);
+    let report = run(&FakeRunner::healthy().answer("network", network));
+    assert_status(&report, Check::Switch, Status::Missing);
+    assert!(instruction(&report, Check::Switch).contains("Rename-VMSwitch"));
+    assert_status(&report, Check::VmAdapter, Status::Skipped);
+}
+
+#[test]
+fn a_paused_vm_is_told_to_resume() {
+    let runner = FakeRunner::healthy().answer("vm", vm_with(|vm| vm["state"] = json!("Paused")));
+    let report = run(&runner);
+    assert_status(&report, Check::PowerShellDirect, Status::Skipped);
+    assert!(instruction(&report, Check::PowerShellDirect).contains("Resume-VM -Name 'win11'"));
+}
+
+#[test]
+fn a_refused_powershell_direct_call_gets_the_access_instruction() {
+    let runner = FakeRunner::healthy().throw("direct", "Access is denied.", true);
+    let report = run(&runner);
+    assert_status(&report, Check::PowerShellDirect, Status::Missing);
+    assert!(instruction(&report, Check::PowerShellDirect).contains("Hyper-V Administrators"));
+}
+
+#[test]
+fn a_powershell_direct_error_mentions_start_up_and_the_credential() {
+    let runner = FakeRunner::healthy().throw("direct", "The virtual machine is not ready.", false);
+    let text = instruction(&run(&runner), Check::PowerShellDirect).to_owned();
+    assert!(text.contains("finished starting"), "{text}");
+    assert!(text.contains("cmdkey /generic:\"badwire-vm\""), "{text}");
+}
+
+#[test]
+fn the_vm_address_needs_the_adapter_on_the_switch() {
+    let runner = FakeRunner::healthy()
+        .answer("vm", vm_with(|vm| vm["adapters"][1]["switch_name"] = Value::Null));
+    let report = run(&runner);
+    assert_status(&report, Check::PowerShellDirect, Status::Ok);
+    assert_status(&report, Check::VmAddress, Status::Skipped);
+    assert_eq!(
+        outcome(&report, Check::VmAddress).detail,
+        "needs the VM's adapter on the internal switch"
+    );
+}
+
+#[test]
+fn a_vm_address_without_a_reported_mac_is_could_not_check() {
+    let mut direct = direct_ok();
+    direct["addresses"][2]["mac"] = Value::Null;
+    let report = run(&FakeRunner::healthy().answer("direct", direct));
+    assert_status(&report, Check::VmAddress, Status::CouldNotCheck);
+}
+
+#[test]
+fn a_credential_query_timeout_does_not_blame_hyper_v() {
+    let runner = FakeRunner::healthy()
+        .fail("credential", RunError::TimedOut { after: Duration::from_secs(60) });
+    let report = run(&runner);
+    assert_status(&report, Check::Credential, Status::CouldNotCheck);
+    assert!(!instruction(&report, Check::Credential).contains("vmms"));
 }

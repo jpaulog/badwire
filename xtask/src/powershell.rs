@@ -73,7 +73,8 @@ const EPILOGUE: &str = r#"    $badwireOut = [pscustomobject]@{ ok = $true; resul
             message = [string]$_.Exception.Message
             type = [string]$_.Exception.GetType().FullName
             id = [string]$_.FullyQualifiedErrorId
-            access_denied = [bool](Test-BadwireAccessDenied $_.Exception)
+            access_denied = [bool]((Test-BadwireAccessDenied $_.Exception) -or
+                ([string]$_.CategoryInfo.Category -eq 'PermissionDenied'))
         }
     }
 }
@@ -136,6 +137,8 @@ impl fmt::Display for RunError {
     }
 }
 
+impl std::error::Error for RunError {}
+
 /// An error the script itself caught and reported in its envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ScriptError {
@@ -173,6 +176,8 @@ impl fmt::Display for CallError {
         }
     }
 }
+
+impl std::error::Error for CallError {}
 
 /// The JSON document every script prints.
 #[derive(Debug, Deserialize)]
@@ -278,7 +283,9 @@ fn unescape_clixml(text: &str) -> String {
         let candidate = &rest[start..];
         let decoded = candidate
             .get(2..6)
-            .filter(|hex| candidate.get(6..7) == Some("_") && hex.len() == 4)
+            .filter(|hex| {
+                candidate.get(6..7) == Some("_") && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
             .and_then(char::from_u32);
         match decoded {
@@ -382,7 +389,12 @@ impl Runner for WindowsPowerShell {
         // A process the script started could keep the pipes open after PowerShell ends, so
         // reading is bounded too.
         let grace = Duration::from_secs(5);
-        let stdout = stdout.recv_timeout(grace).unwrap_or_default();
+        let held = |_| RunError::Io {
+            message: String::from(
+                "PowerShell ended, but a process it started still holds its output open",
+            ),
+        };
+        let stdout = stdout.recv_timeout(grace).map_err(held)?;
         let stderr = stderr.recv_timeout(grace).unwrap_or_default();
         let stdout = String::from_utf8_lossy(&stdout).into_owned();
         let stderr = decode_stderr(&String::from_utf8_lossy(&stderr));
@@ -482,6 +494,7 @@ mod tests {
         );
         assert_eq!(decode_stderr("  plain error \r\n"), "plain error");
         assert_eq!(unescape_clixml("a_xZZ_b_x0041_"), "a_xZZ_bA");
+        assert_eq!(unescape_clixml("_x+041_"), "_x+041_");
     }
 
     #[test]
@@ -513,6 +526,13 @@ mod tests {
             assert!(matches!(error, CallError::Malformed { .. }), "{output:?} gave {error:?}");
             assert!(error.to_string().starts_with("unexpected output from PowerShell"));
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_json_is_ignored() {
+        let runner =
+            Canned(Ok("\u{feff}{\"ok\":true,\"result\":{\"value\":1},\"error\":null}".into()));
+        assert_eq!(call::<Answer>(&runner, &script("x")), Ok(Answer { value: 1 }));
     }
 
     #[test]

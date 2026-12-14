@@ -2,9 +2,11 @@
 //! `cargo xtask vm-setup --check`: reports whether the Hyper-V test VM of section 12 is ready,
 //! and changes nothing.
 //!
-//! Each check ends as ok, warning, missing, could not check, or skipped. Every outcome other
-//! than ok carries one line that tells the user what to do. A check that depends on one that
-//! did not pass is skipped with the reason, so one problem is reported once.
+//! Each check ends as ok, warning, missing, could not check, or skipped. Every warning, missing
+//! and could-not-check outcome carries one line that tells the user what to do. A check that
+//! depends on one that did not pass is skipped with the reason and no instruction, so one
+//! problem is reported once; the one skip with an instruction is PowerShell Direct on a VM that
+//! is not running, because no earlier check failed.
 //!
 //! `--check` never starts, stops, restores, checkpoints or changes the VM, never changes a host
 //! network setting, and never prints, logs or stores the credential's password.
@@ -15,7 +17,7 @@ use std::fmt::Write as _;
 use crate::config::{Config, Ipv4Prefix};
 use crate::powershell::{CallError, RunError, Runner, call, first_line, quote};
 use crate::vm_scripts::{
-    self, AccessReport, AddressInfo, CredentialReport, DirectReport, ERROR_NOT_FOUND,
+    self, AccessReport, AdapterInfo, AddressInfo, CredentialReport, DirectReport, ERROR_NOT_FOUND,
     HYPER_V_ADMINISTRATORS_SID, NetworkReport, VmInfo, VmReport,
 };
 
@@ -119,7 +121,7 @@ pub(crate) struct Outcome {
     pub(crate) status: Status,
     /// What was found.
     pub(crate) detail: String,
-    /// What the user should do; `None` only for ok.
+    /// What the user should do; `None` for ok, and for a check skipped because another failed.
     pub(crate) instruction: Option<String>,
 }
 
@@ -292,12 +294,20 @@ fn access_instruction(report: Option<&AccessReport>) -> String {
 
 /// Turns a failed call into an outcome for `check`.
 fn call_failure(check: Check, what: &str, error: &CallError) -> Outcome {
+    let hyper_v = check != Check::Credential;
     match error {
-        CallError::Script(script) if script.access_denied => Outcome::not_ok(
+        CallError::Script(script) if script.access_denied && hyper_v => Outcome::not_ok(
             check,
             Status::Missing,
             format!("Hyper-V refused {what}: {}", first_line(&script.message)),
             access_instruction(None),
+        ),
+        CallError::Script(script) if script.access_denied => Outcome::not_ok(
+            check,
+            Status::CouldNotCheck,
+            format!("{what} was refused: {}", first_line(&script.message)),
+            "Run this check from your own Windows session, not as another user or service, \
+             then run it again.",
         ),
         CallError::Run(RunError::NotWindows) => Outcome::not_ok(
             check,
@@ -309,8 +319,13 @@ fn call_failure(check: Check, what: &str, error: &CallError) -> Outcome {
             check,
             Status::CouldNotCheck,
             format!("{what} gave no answer within {} s and was ended", after.as_secs()),
-            "Check that the Hyper-V Virtual Machine Management service (vmms) responds \
-             (Get-Service vmms), then run this check again.",
+            if hyper_v {
+                "Check that the Hyper-V Virtual Machine Management service (vmms) responds \
+                 (Get-Service vmms), then run this check again."
+            } else {
+                "Run this check again; if it repeats, check that Windows PowerShell 5.1 starts \
+                 promptly (powershell.exe -NoProfile -Command 1)."
+            },
         ),
         CallError::Run(error) => Outcome::not_ok(
             check,
@@ -370,8 +385,11 @@ fn check_access(runner: &dyn Runner) -> Outcome {
                     "is listed in Hyper-V Administrators, but this logon's token does not carry \
                      the group yet"
                 }
-                (Some(false), _) => "is not a member of Hyper-V Administrators",
-                (_, true) => "carries Hyper-V Administrators",
+                (_, true) => {
+                    "carries Hyper-V Administrators in this logon's token, perhaps through a \
+                     nested group"
+                }
+                (Some(false), false) => "is not a member of Hyper-V Administrators",
                 (None, false) => {
                     "does not carry Hyper-V Administrators (the member list could not be read)"
                 }
@@ -561,13 +579,18 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
         vm = quote(&vm.name),
         name = quote(name)
     );
-    let matching: Vec<_> = vm.checkpoints.iter().filter(|c| c.name == name).collect();
+    let matching: Vec<_> = vm.checkpoints.iter().filter(|c| same_name(&c.name, name)).collect();
     let checkpoint = match matching.as_slice() {
         [] => {
             return Outcome::not_ok(
                 Check::Checkpoint,
                 Status::Missing,
-                format!("{} has no checkpoint named {}", quote(&vm.name), quote(name)),
+                format!(
+                    "{} has no checkpoint named {} (it takes {} checkpoints)",
+                    quote(&vm.name),
+                    quote(name),
+                    vm.checkpoint_type
+                ),
                 take_it,
             );
         }
@@ -612,7 +635,8 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
         .iter()
         .find(|state| !id.is_empty() && state.instance_id.to_ascii_lowercase().contains(&id))
         .or_else(|| {
-            let by_name: Vec<_> = states.iter().filter(|state| state.name == name).collect();
+            let by_name: Vec<_> =
+                states.iter().filter(|state| same_name(&state.name, name)).collect();
             if by_name.len() == 1 { by_name.first().copied() } else { None }
         });
     match state.and_then(|state| state.is_saved) {
@@ -696,7 +720,7 @@ fn check_network(runner: &dyn Runner, config: &Config, vm: Option<&VmInfo>) -> V
         (false, _) => Outcome::skipped(Check::VmAdapter, "needs the internal switch"),
         (true, None) => Outcome::skipped(Check::VmAdapter, "needs the VM"),
         (true, Some(vm)) => {
-            if vm.adapters.iter().any(|adapter| adapter.switch_name.as_deref() == Some(switch)) {
+            if vm.adapters.iter().any(|adapter| on_switch(adapter, switch)) {
                 Outcome::ok(
                     Check::VmAdapter,
                     format!("{} has an adapter on {}", quote(&vm.name), quote(switch)),
@@ -822,20 +846,43 @@ fn address_outcome(
             instruction,
         );
     }
-    if let (Some(expected_mac), Some(found_mac)) = (mac, found.mac.as_deref())
-        && normalise_mac(expected_mac) != normalise_mac(found_mac)
-    {
-        return Outcome::not_ok(
-            check,
-            Status::Missing,
-            format!(
-                "{expected} is on interface {}, which is not the adapter on the internal switch",
-                quote(&found.interface)
-            ),
-            instruction,
-        );
+    if let Some(expected_mac) = mac {
+        let Some(found_mac) = found.mac.as_deref() else {
+            return Outcome::not_ok(
+                check,
+                Status::CouldNotCheck,
+                format!(
+                    "{expected} is on interface {}, whose MAC address the VM did not report",
+                    quote(&found.interface)
+                ),
+                "Run this check again; if it repeats, report it as a harness bug with this output.",
+            );
+        };
+        if normalise_mac(expected_mac) != normalise_mac(found_mac) {
+            return Outcome::not_ok(
+                check,
+                Status::Missing,
+                format!(
+                    "{expected} is on interface {}, which is not the adapter on the internal \
+                     switch",
+                    quote(&found.interface)
+                ),
+                instruction,
+            );
+        }
     }
     Outcome::ok(check, format!("{expected}, static, on {}", quote(&found.interface)))
+}
+
+/// True if two Hyper-V names are equal. Hyper-V, and PowerShell's `-eq` in the scripts, compare
+/// names without regard to case, so the checks do too.
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// True if `adapter` is connected to the switch named `switch`.
+fn on_switch(adapter: &AdapterInfo, switch: &str) -> bool {
+    adapter.switch_name.as_deref().is_some_and(|name| same_name(name, switch))
 }
 
 /// A MAC address as twelve upper-case hex digits.
@@ -845,11 +892,9 @@ fn normalise_mac(mac: &str) -> String {
 
 /// The instruction that creates the credential.
 fn credential_instruction(target: &str) -> String {
-    let target = if target.contains(char::is_whitespace) {
-        format!("\"{target}\"")
-    } else {
-        target.to_owned()
-    };
+    // Double quotes keep the name one argument in both cmd and PowerShell; xtask.toml rejects
+    // a name that contains one.
+    let target = format!("\"{target}\"");
     format!(
         "Store the VM's local administrator account: cmdkey /generic:{target} \
          /user:<account> /pass (cmdkey asks for the password, so it stays out of your shell \
@@ -933,10 +978,10 @@ fn check_direct(
         return skip("needs the credential");
     }
     if vm.state != "Running" {
-        let reason = format!("the VM is {}; --check never starts a VM", vm.state);
+        let reason = format!("the VM is {}; --check never starts or resumes a VM", vm.state);
+        let cmdlet = if vm.state == "Paused" { "Resume-VM" } else { "Start-VM" };
         let instruction = format!(
-            "Start it (Start-VM -Name {}), wait until Windows has started, then run this check \
-             again.",
+            "Run {cmdlet} -Name {}, wait until Windows has started, then run this check again.",
             quote(&vm.name)
         );
         // Not a failure of an earlier check, so this skip carries its own instruction.
@@ -976,13 +1021,14 @@ fn check_direct(
                             quote(&vm.name)
                         ),
                     ),
-                    CallError::Script(script) => Outcome::not_ok(
+                    CallError::Script(script) if !script.access_denied => Outcome::not_ok(
                         Check::PowerShellDirect,
                         Status::Missing,
                         format!("PowerShell Direct failed: {}", first_line(&script.message)),
                         format!(
-                            "Check that the credential {} holds a local administrator account of \
-                             the VM and its current password. {}",
+                            "Make sure Windows inside the VM has finished starting, and that the \
+                             credential {} holds a local administrator account of the VM with its \
+                             current password. {}",
                             quote(&config.vm.credential),
                             credential_instruction(&config.vm.credential)
                         ),
@@ -1000,15 +1046,20 @@ fn check_direct(
     let switch_mac = vm
         .adapters
         .iter()
-        .find(|adapter| adapter.switch_name.as_deref() == Some(config.network.switch.as_str()))
+        .find(|adapter| on_switch(adapter, &config.network.switch))
         .and_then(|adapter| adapter.mac.as_deref())
         .filter(|mac| normalise_mac(mac).chars().any(|c| c != '0'));
+    let Some(switch_mac) = switch_mac else {
+        // Without the adapter's MAC address, an address on any other adapter would pass.
+        outcomes.push(address_skipped("needs the VM's adapter on the internal switch"));
+        return outcomes;
+    };
     let addresses: Vec<&AddressInfo> = report.addresses.iter().collect();
-    let alias = switch_mac
-        .and_then(|mac| {
-            report.addresses.iter().find(|address| {
-                address.mac.as_deref().map(normalise_mac) == Some(normalise_mac(mac))
-            })
+    let alias = report
+        .addresses
+        .iter()
+        .find(|address| {
+            address.mac.as_deref().map(normalise_mac) == Some(normalise_mac(switch_mac))
         })
         .map_or_else(|| String::from("<adapter on the internal switch>"), |a| a.interface.clone());
     let instruction = format!(
@@ -1024,7 +1075,7 @@ fn check_direct(
         "the VM",
         config.network.vm_address,
         &addresses,
-        switch_mac,
+        Some(switch_mac),
         instruction,
     ));
     outcomes

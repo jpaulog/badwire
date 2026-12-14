@@ -29,37 +29,52 @@ Commands:
 /// control API (specification, section 9).
 const FORBIDDEN_FOR_GUI: [&str; 2] = ["badwire-core", "badwire-divert"];
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        None | Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
-            ExitCode::SUCCESS
-        }
-        Some("check-deps") => check_deps(),
-        Some("vm-setup") => {
-            let rest: Vec<String> = args.collect();
-            match rest.as_slice() {
-                [flag] if flag == "--check" => vm_setup_check(),
-                [] => not_implemented("vm-setup"),
-                _ => {
-                    eprintln!("usage: cargo xtask vm-setup --check\n\n{HELP}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        Some("vm-test") => not_implemented("vm-test"),
-        Some(other) => {
-            eprintln!("unknown command `{other}`\n\n{HELP}");
-            ExitCode::from(2)
-        }
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    /// Print the help text.
+    Help,
+    /// `check-deps`.
+    CheckDeps,
+    /// `vm-setup --check`.
+    VmSetupCheck,
+    /// A command that is not built yet (task M0-08): exit 2.
+    NotImplemented(&'static str),
+    /// A usage error, with its message: exit 2.
+    Usage(String),
+}
+
+/// Reads the arguments after `cargo xtask`.
+fn parse_args(args: &[String]) -> Request {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["help" | "--help" | "-h"] => Request::Help,
+        ["check-deps"] => Request::CheckDeps,
+        ["vm-setup", "--check"] => Request::VmSetupCheck,
+        ["vm-setup"] => Request::NotImplemented("vm-setup"),
+        ["vm-setup", ..] => Request::Usage(String::from("usage: cargo xtask vm-setup --check")),
+        ["vm-test", ..] => Request::NotImplemented("vm-test"),
+        [command, ..] => Request::Usage(format!("unknown command or arguments `{command}`")),
     }
 }
 
-/// Reports that `command` is not built yet.
-fn not_implemented(command: &str) -> ExitCode {
-    eprintln!("cargo xtask {command}: not implemented yet (task M0-08).");
-    ExitCode::from(2)
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args) {
+        Request::Help => {
+            println!("{HELP}");
+            ExitCode::SUCCESS
+        }
+        Request::CheckDeps => check_deps(),
+        Request::VmSetupCheck => vm_setup_check(),
+        Request::NotImplemented(command) => {
+            eprintln!("cargo xtask {command}: not implemented yet (task M0-08).");
+            ExitCode::from(2)
+        }
+        Request::Usage(message) => {
+            eprintln!("{message}\n\n{HELP}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// `cargo xtask vm-setup --check`: exit code 0 when every check is ok or a warning, 1
@@ -137,7 +152,30 @@ fn forbidden_in(tree: &str) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::forbidden_in;
+    use super::{Request, forbidden_in, parse_args};
+
+    fn parse(args: &[&str]) -> Request {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        parse_args(&args)
+    }
+
+    #[test]
+    fn only_vm_setup_check_is_built_of_the_vm_commands() {
+        assert_eq!(parse(&["vm-setup", "--check"]), Request::VmSetupCheck);
+        assert_eq!(parse(&["vm-setup"]), Request::NotImplemented("vm-setup"));
+        assert_eq!(parse(&["vm-test", "--suite", "smoke"]), Request::NotImplemented("vm-test"));
+        assert_eq!(parse(&["vm-test"]), Request::NotImplemented("vm-test"));
+        assert!(matches!(parse(&["vm-setup", "--bogus"]), Request::Usage(_)));
+        assert!(matches!(parse(&["vm-setup", "--check", "x"]), Request::Usage(_)));
+    }
+
+    #[test]
+    fn other_commands_parse() {
+        assert_eq!(parse(&[]), Request::Help);
+        assert_eq!(parse(&["--help"]), Request::Help);
+        assert_eq!(parse(&["check-deps"]), Request::CheckDeps);
+        assert!(matches!(parse(&["nope"]), Request::Usage(_)));
+    }
 
     #[test]
     fn clean_tree_has_no_forbidden_crates() {

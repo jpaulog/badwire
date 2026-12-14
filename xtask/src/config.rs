@@ -51,7 +51,8 @@ pub(crate) struct NetworkConfig {
 pub(crate) struct Ipv4Prefix {
     /// The address.
     pub(crate) address: Ipv4Addr,
-    /// The prefix length, 1 to 32.
+    /// The prefix length, 1 to 32. Up to /30 the address is neither the network's first nor its
+    /// last.
     pub(crate) prefix_length: u8,
 }
 
@@ -67,13 +68,23 @@ impl Ipv4Prefix {
         if !(1..=32).contains(&prefix_length) {
             return None;
         }
-        Some(Self { address, prefix_length })
+        let prefix = Self { address, prefix_length };
+        // Up to /30 a network has a network and a broadcast address, and neither is a host's.
+        let host_bits = u32::from(address) & !prefix.mask();
+        if prefix_length <= 30 && (host_bits == 0 || host_bits == !prefix.mask()) {
+            return None;
+        }
+        Some(prefix)
+    }
+
+    /// The network mask.
+    fn mask(self) -> u32 {
+        u32::MAX << (32 - u32::from(self.prefix_length))
     }
 
     /// The network part of the address.
     fn network(self) -> u32 {
-        let mask = u32::MAX << (32 - u32::from(self.prefix_length));
-        u32::from(self.address) & mask
+        u32::from(self.address) & self.mask()
     }
 }
 
@@ -271,6 +282,10 @@ fn name(table: &toml::Table, section: &str, key: &str) -> Result<String, ConfigE
     if value.chars().count() > MAX_NAME_CHARS {
         return Err(invalid("must be at most 100 characters long"));
     }
+    if value.contains('"') {
+        // Instructions print names inside double quotes for cmd and PowerShell.
+        return Err(invalid("must not contain a double quote"));
+    }
     Ok(value.to_owned())
 }
 
@@ -280,7 +295,7 @@ fn prefix(table: &toml::Table, section: &str, key: &str) -> Result<Ipv4Prefix, C
     Ipv4Prefix::parse(value).ok_or_else(|| ConfigError::Invalid {
         key: format!("{section}.{key}"),
         reason: format!(
-            "must be an IPv4 address with a prefix length from 1 to 32, such as \
+            "must be an IPv4 host address with a prefix length from 1 to 32, such as \
              192.168.77.1/24, not {value:?}"
         ),
     })
@@ -310,14 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn the_committed_file_parses_to_the_agreed_values() {
-        let config = load(&default_path()).unwrap();
-        assert_eq!(config.vm.name, "win11");
-        assert_eq!(config.vm.checkpoint, "clean");
-        assert_eq!(config.vm.credential, "badwire-vm");
-        assert_eq!(config.network.switch, "badwire-test");
-        assert_eq!(config.network.host_address.to_string(), "192.168.77.1/24");
-        assert_eq!(config.network.vm_address.to_string(), "192.168.77.2/24");
+    fn the_repository_file_parses() {
+        // Only that it parses: the values are the user's to change.
+        if let Err(error) = load(&default_path()) {
+            panic!("{error}");
+        }
     }
 
     #[test]
@@ -375,17 +387,35 @@ mod tests {
         let long = "x".repeat(101);
         let error = error_of(&GOOD.replace("\"badwire-vm\"", &format!("\"{long}\"")));
         assert!(error.contains("`vm.credential` must be at most 100"), "{error}");
+        let error = error_of(&GOOD.replace("\"badwire-vm\"", "'bad\"wire'"));
+        assert!(error.contains("`vm.credential` must not contain a double quote"), "{error}");
     }
 
     #[test]
     fn bad_addresses_are_rejected_with_the_key() {
-        for bad in ["192.168.77.1", "192.168.77.1/33", "192.168.77.1/0", "192.168.77/24", "x/24"] {
+        for bad in [
+            "192.168.77.1",
+            "192.168.77.1/33",
+            "192.168.77.1/0",
+            "192.168.77/24",
+            "x/24",
+            "192.168.77.1/+24",
+        ] {
             let error = error_of(&GOOD.replace("192.168.77.1/24", bad));
             assert!(
                 error.starts_with("xtask.toml: `network.host_address` must be an IPv4"),
                 "{error}"
             );
         }
+        for bad in ["192.168.77.0/24", "192.168.77.255/24"] {
+            let error = error_of(&GOOD.replace("192.168.77.2/24", bad));
+            assert!(
+                error.starts_with("xtask.toml: `network.vm_address` must be an IPv4 host"),
+                "{error}"
+            );
+        }
+        assert!(Ipv4Prefix::parse("10.0.0.0/31").is_some());
+        assert!(Ipv4Prefix::parse("10.0.0.0/32").is_some());
         let error = error_of(&GOOD.replace("192.168.77.2/24", "192.168.77.1/24"));
         assert!(error.contains("must be two different addresses"), "{error}");
         let error = error_of(&GOOD.replace("192.168.77.2/24", "192.168.78.2/24"));
