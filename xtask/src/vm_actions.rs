@@ -686,6 +686,8 @@ mod tests {
     /// and check every command against the list of what this module may run.
     #[cfg(windows)]
     mod windows {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
         use serde::Deserialize;
 
         use super::*;
@@ -764,8 +766,14 @@ mod tests {
 
         /// The commands that change a network setting, processes or files, which the allow-list
         /// admits only for the guest.
-        const GUEST_ONLY: [&str; 4] =
-            ["New-NetFirewallRule", "Remove-NetFirewallRule", "Stop-Process", "Remove-Item"];
+        const GUEST_ONLY: [&str; 6] = [
+            "New-NetFirewallRule",
+            "Remove-NetFirewallRule",
+            "Stop-Process",
+            "Remove-Item",
+            "Invoke-CimMethod",
+            "Set-Content",
+        ];
 
         #[derive(Debug, Deserialize)]
         struct Placed {
@@ -774,24 +782,85 @@ mod tests {
             inside: Vec<String>,
             /// Uses anywhere else, which would run on the host.
             outside: Vec<String>,
+            /// Each `New-PSSession` that names the VM by `-VMId` and nothing else.
+            sessions: u32,
+            /// The text of each other `New-PSSession`.
+            bad_sessions: Vec<String>,
         }
 
-        /// Parses `text` with the real PowerShell parser, without running it, and sorts each use
-        /// of a [`GUEST_ONLY`] command by where it is. A use counts as inside the guest only if
-        /// one of the script blocks around it is the argument of `-ScriptBlock` of an
-        /// `Invoke-Command` that names the VM (`-VMId`) or a session (`-Session`; every session
-        /// in these scripts is opened with `New-PSSession -VMId`). Without either,
-        /// `Invoke-Command` runs on the host.
+        /// Parses `text` with the real PowerShell parser, without running it, and checks two
+        /// things by the syntax tree alone.
+        ///
+        /// Every `New-PSSession` must name the VM with `-VMId` and take no parameter but
+        /// `-VMId`, `-Credential` and `-ErrorAction`, each with its value; anything else
+        /// (`-ComputerName`, a positional or splatted argument, no `-VMId`) is a bad session.
+        ///
+        /// Each use of a [`GUEST_ONLY`] command is sorted by where it is. It counts as inside the
+        /// guest only if one of the script blocks around it is the argument of `-ScriptBlock` of
+        /// an `Invoke-Command` that either names the VM (`-VMId`) or names a session
+        /// (`-Session $variable`) held in a variable that is assigned only, and at least once,
+        /// the result of a `New-PSSession` that passes the rule above. Anything else, such as
+        /// `Invoke-Command` with no target or a session from `Get-PSSession`, runs on the host.
+        ///
+        /// What it does not check: commands other than those named, so .NET method calls such
+        /// as `[IO.File]::Delete(...)` or `$process.Kill()` pass unseen; a variable set other
+        /// than by plain assignment (a `foreach` or `param` variable, `-OutVariable`); and
+        /// abbreviated parameter names, which simply fail the check. Host-level `Copy-Item`
+        /// and `New-Item` are by design and not in [`GUEST_ONLY`]: `prepare` copies into the
+        /// guest through its session, `collect` copies into the run folder on the host, and the
+        /// junction `latest` is made under the results folder.
         fn placed(text: &str) -> Placed {
+            // The text goes through a file: inside the command line it would make it too long.
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let file = std::env::temp_dir().join(format!(
+                "badwire-xtask-placed-{}-{}.ps1",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&file, text).unwrap();
             let guarded: Vec<String> = GUEST_ONLY.iter().map(|name| quote(name)).collect();
             let body = format!(
                 r#"$errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseInput({text}, [ref]$null, [ref]$errors)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({file}, [ref]$null, [ref]$errors)
 $guarded = @({guarded})
+$parameterType = [System.Management.Automation.Language.CommandParameterAst]
+$sessionParameters = @('VMId', 'Credential', 'ErrorAction')
+$isVmSession = {{
+    param($command)
+    $elements = @($command.CommandElements)
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $i = 1
+    while ($i -lt $elements.Count) {{
+        $e = $elements[$i]
+        if ($e -isnot $parameterType -or $sessionParameters -notcontains $e.ParameterName) {{ return $false }}
+        $names.Add($e.ParameterName)
+        if ($null -ne $e.Argument) {{ $i += 1 }} elseif ($i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot $parameterType) {{ $i += 2 }} else {{ return $false }}
+    }}
+    return ($names -contains 'VMId')
+}}
+$sessions = 0
+$badSessions = New-Object 'System.Collections.Generic.List[string]'
+$commands = @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true))
+foreach ($command in $commands) {{
+    if ($command.GetCommandName() -ne 'New-PSSession') {{ continue }}
+    if (& $isVmSession $command) {{ $sessions += 1 }} else {{ $badSessions.Add($command.Extent.Text) }}
+}}
+# A variable is a VM session if every assignment to it is a good New-PSSession, and one is.
+$vmSession = @{{}}
+foreach ($assignment in @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }}, $true))) {{
+    if ($assignment.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) {{ continue }}
+    $variable = $assignment.Left.VariablePath.UserPath
+    $good = $false
+    $right = $assignment.Right
+    if ($assignment.Operator -eq 'Equals' -and $right -is [System.Management.Automation.Language.PipelineAst] -and $right.PipelineElements.Count -eq 1) {{
+        $first = $right.PipelineElements[0]
+        $good = $first -is [System.Management.Automation.Language.CommandAst] -and $first.GetCommandName() -eq 'New-PSSession' -and (& $isVmSession $first)
+    }}
+    if ($vmSession.ContainsKey($variable)) {{ $vmSession[$variable] = $vmSession[$variable] -and $good }} else {{ $vmSession[$variable] = $good }}
+}}
 $inside = New-Object 'System.Collections.Generic.List[string]'
 $outside = New-Object 'System.Collections.Generic.List[string]'
-$found = $ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true)
-foreach ($command in @($found)) {{
+foreach ($command in $commands) {{
     $name = $command.GetCommandName()
     if ($null -eq $name -or $guarded -notcontains $name) {{ continue }}
     $inGuest = $false
@@ -802,11 +871,20 @@ foreach ($command in @($found)) {{
             $call.GetCommandName() -eq 'Invoke-Command')) {{ continue }}
         $elements = @($call.CommandElements)
         $at = [array]::IndexOf($elements, $node)
-        $names = @(foreach ($e in $elements) {{ if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {{ $e.ParameterName }} }})
         $before = if ($at -gt 0) {{ $elements[$at - 1] }} else {{ $null }}
-        if ($before -is [System.Management.Automation.Language.CommandParameterAst] -and
-            $before.ParameterName -eq 'ScriptBlock' -and
-            ($names -contains 'VMId' -or $names -contains 'Session')) {{ $inGuest = $true; break }}
+        if (-not ($before -is $parameterType -and $before.ParameterName -eq 'ScriptBlock')) {{ continue }}
+        $target = $false
+        for ($i = 1; $i -lt $elements.Count; $i++) {{
+            $e = $elements[$i]
+            if ($e -isnot $parameterType) {{ continue }}
+            if ($e.ParameterName -eq 'VMId') {{ $target = $true }}
+            if ($e.ParameterName -eq 'Session') {{
+                $value = if ($null -ne $e.Argument) {{ $e.Argument }} elseif ($i + 1 -lt $elements.Count) {{ $elements[$i + 1] }} else {{ $null }}
+                if ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                    $vmSession[$value.VariablePath.UserPath] -eq $true) {{ $target = $true }}
+            }}
+        }}
+        if ($target) {{ $inGuest = $true; break }}
     }}
     if ($inGuest) {{ $inside.Add($name) }} else {{ $outside.Add($name) }}
 }}
@@ -814,24 +892,41 @@ foreach ($command in @($found)) {{
     errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }})
     inside = @($inside)
     outside = @($outside)
+    sessions = [int]$sessions
+    bad_sessions = @($badSessions)
 }}"#,
-                text = quote(text),
+                file = quote(&file.display().to_string()),
                 guarded = guarded.join(", ")
             );
             let parser = Script { name: "parse", body, timeout: Duration::from_secs(60) };
-            call(&WindowsPowerShell::new(), &parser).unwrap()
+            let found = call(&WindowsPowerShell::new(), &parser);
+            let _ = std::fs::remove_file(&file);
+            found.unwrap()
         }
 
-        /// The check itself: it must catch a host-level use and an `Invoke-Command` that runs on
-        /// the host, and accept the guest's forms. These are only parsed, never run.
+        /// The check itself: it must catch a host-level use, an `Invoke-Command` that runs on
+        /// the host and a session that is not the VM's, and accept the guest's forms. These are
+        /// only parsed, never run.
         #[test]
         fn the_guest_only_check_tells_the_host_from_the_guest() {
+            let vm_session =
+                "$s = New-PSSession -VMId ([guid]'x') -Credential $c -ErrorAction Stop";
+            let replaced = format!(
+                "{vm_session}\n$s = Get-PSSession\nInvoke-Command -Session $s -ScriptBlock {{ Remove-Item x }}"
+            );
             let host = [
                 "Remove-Item -LiteralPath 'C:\\x' -Recurse -Force",
                 "Invoke-Command -ScriptBlock { New-NetFirewallRule -Name x }",
                 "& { Stop-Process -Id 1 }",
                 "Invoke-Command -VMId ([guid]'x') -ArgumentList 1 { Remove-NetFirewallRule -Name x }",
                 "Invoke-Command -VMId ([guid]'x') -ScriptBlock { 1 }; Remove-Item x",
+                "Invoke-CimMethod -ClassName Win32_Process -MethodName Create",
+                "'x' | Set-Content -LiteralPath 'C:\\x'",
+                // A session that is not the VM's, or not known to be: its script block runs on
+                // the host, or on another computer.
+                "$s = Get-PSSession; Invoke-Command -Session $s -ScriptBlock { Stop-Process -Id 1 }",
+                "Invoke-Command -Session $t -ScriptBlock { Stop-Process -Id 1 }",
+                replaced.as_str(),
             ];
             for text in host {
                 let found = placed(text);
@@ -839,20 +934,45 @@ foreach ($command in @($found)) {{
                 assert_eq!(found.outside.len(), 1, "{text}: {found:?}");
                 assert!(found.inside.is_empty(), "{text}: {found:?}");
             }
+            // Every New-PSSession must name the VM, and nothing else; a session from one that
+            // does not is not the VM's either.
+            let sessions = [
+                "$s = New-PSSession; Invoke-Command -Session $s -ScriptBlock { Stop-Process -Id 1 }",
+                "$s = New-PSSession -ComputerName h\nInvoke-Command -Session $s -ScriptBlock { Remove-Item x }",
+                "$s = New-PSSession -VMId ([guid]'x') -ComputerName h; Invoke-Command -Session $s -ScriptBlock { Remove-Item x }",
+                "$s = New-PSSession 'h' -VMId ([guid]'x'); Invoke-Command -Session $s -ScriptBlock { Remove-Item x }",
+                "$s = New-PSSession @p; Invoke-Command -Session $s -ScriptBlock { Remove-Item x }",
+            ];
+            for text in sessions {
+                let found = placed(text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.bad_sessions.len(), 1, "{text}: {found:?}");
+                assert_eq!(found.sessions, 0, "{text}: {found:?}");
+                assert_eq!(found.outside.len(), 1, "{text}: {found:?}");
+            }
+            let found = placed("New-PSSession -ComputerName h");
+            assert_eq!(found.bad_sessions, ["New-PSSession -ComputerName h"]);
             let guest = [
-                "Invoke-Command -VMId ([guid]'x') -ArgumentList 1 -ScriptBlock { param($a) Remove-Item $a }",
-                "Invoke-Command -Session $s -ErrorAction Stop -ScriptBlock { & { Stop-Process -Id 1 } }",
+                String::from(
+                    "Invoke-Command -VMId ([guid]'x') -ArgumentList 1 -ScriptBlock { param($a) Remove-Item $a }",
+                ),
+                format!(
+                    "{vm_session}\nInvoke-Command -Session $s -ErrorAction Stop -ScriptBlock {{ & {{ Stop-Process -Id 1 }} }}"
+                ),
             ];
             for text in guest {
-                let found = placed(text);
+                let found = placed(&text);
                 assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
                 assert_eq!(found.inside.len(), 1, "{text}: {found:?}");
                 assert!(found.outside.is_empty(), "{text}: {found:?}");
+                assert!(found.bad_sessions.is_empty(), "{text}: {found:?}");
             }
         }
 
         /// The allow-list below admits commands that change network settings, processes and
-        /// files. Each of them may run only in the guest: a host-level use fails this test.
+        /// files. Each of [`GUEST_ONLY`] may run only in the guest, and every session must be
+        /// the VM's: a host-level use or another session fails this test. [`placed`] says what
+        /// this does not check.
         #[test]
         fn network_process_and_file_changes_run_only_in_the_guest() {
             let launched = Launched { pid: 7, created: String::new() };
@@ -872,6 +992,7 @@ foreach ($command in @($found)) {{
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
             ];
             let mut seen = Vec::new();
+            let mut with_sessions = Vec::new();
             for script in scripts {
                 let found = placed(&script.full_text());
                 assert!(found.errors.is_empty(), "{}: {:?}", script.name, found.errors);
@@ -881,8 +1002,19 @@ foreach ($command in @($found)) {{
                     script.name,
                     found.outside
                 );
+                assert!(
+                    found.bad_sessions.is_empty(),
+                    "{} opens a session that is not the VM's: {:?}",
+                    script.name,
+                    found.bad_sessions
+                );
+                if found.sessions > 0 {
+                    with_sessions.push(script.name);
+                }
                 seen.extend(found.inside);
             }
+            // The session rule saw the sessions the scripts open.
+            assert_eq!(with_sessions, ["ping", "prepare", "collect"]);
             // The check saw every one of them where the scripts use it.
             for name in GUEST_ONLY {
                 assert!(seen.iter().any(|found| found == name), "{name} was not found: {seen:?}");

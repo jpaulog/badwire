@@ -73,7 +73,8 @@ pub(crate) struct Bounded {
     pub(crate) stderr: Drained,
     /// How long it ran.
     pub(crate) elapsed: Duration,
-    /// After a timeout or a failed wait, what [`kill_tree`] reported, for the caller's log.
+    /// After a timeout, what [`kill_tree`] reported, for the caller's log; `None` otherwise. (A
+    /// failed wait returns an error instead, which carries that report.)
     pub(crate) kill: Option<String>,
 }
 

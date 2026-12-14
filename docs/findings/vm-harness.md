@@ -508,12 +508,23 @@ Firewall design (the spec is silent):
   the host's, every profile (`-Profile Any`). A rule of that name is removed first. The rule
   stays in the VM until the next restore removes it; nothing depends on a rule in the
   checkpoint. The step records the guest's connection profiles.
-- `New-NetFirewallRule`, `Remove-NetFirewallRule`, `Stop-Process` and `Remove-Item` are on the
-  scripts' allow-list for the guest's sake. A Windows test parses every action script with the
-  real PowerShell parser and fails if any of them appears other than inside the `-ScriptBlock`
-  of an `Invoke-Command` that names the VM (`-VMId`) or a session (`-Session`); negative
-  controls (a host-level `Remove-Item`, an `Invoke-Command` without a target, a positional
-  script block) show that the check catches them.
+- `New-NetFirewallRule`, `Remove-NetFirewallRule`, `Stop-Process`, `Remove-Item`,
+  `Invoke-CimMethod` and `Set-Content` are on the scripts' allow-list for the guest's sake. A
+  Windows test parses every action script with the real PowerShell parser, without running
+  it, and fails if any of these named cmdlets appears other than inside the `-ScriptBlock` of
+  an `Invoke-Command` that names the VM (`-VMId`) or a session (`-Session $variable`) whose
+  variable is assigned only from a `New-PSSession` that names the VM. The same test requires
+  every `New-PSSession` in every action script to carry `-VMId` and no parameter other than
+  `-VMId`, `-Credential` and `-ErrorAction` (so no `-ComputerName`, positional or splatted
+  argument), and checks that it saw the sessions of `ping`, `prepare` and `collect`. Negative
+  controls show that the check catches a host-level use of each kind, an `Invoke-Command`
+  without a target, a positional script block, a session from `Get-PSSession` or from an
+  unassigned variable, and `New-PSSession` without `-VMId` or with `-ComputerName`. What it
+  does not check: .NET method calls such as `[IO.File]::Delete(...)` or `$process.Kill()`,
+  which are not cmdlets; a variable set other than by plain assignment; and the host-level
+  `Copy-Item` and `New-Item`, which write on the host by design: `collect` copies into the
+  run folder, the junction `latest` is made under the results folder, and `prepare`'s
+  `Copy-Item -ToSession` writes into the guest from the host.
 - UDP across the switch is not tested yet; the rule is TCP only.
 
 ### Verified on this host (14 December 2026)
@@ -553,8 +564,10 @@ stays off, a copy that differs, the suite limit, the watchdog, a failed collecti
 error followed by the collection, results that do not show elevation or hold a failure no
 verdict used) have run only against the fake runner: the 62 tier 1 tests in
 `xtask/src/vm_test/tests.rs` cover the healthy run and every failure mode above. Every script
-parses in the real Windows PowerShell and runs only allowed commands, and the commands that
-change a network setting, a process or a file appear only inside guest script blocks.
+parses in the real Windows PowerShell and runs only allowed commands; the named cmdlets that
+change a network setting, a process or a file in the guest appear only inside guest script
+blocks, and every session names the VM (see "Firewall design" for what that parser check
+does not cover).
 
 ### `--check` on 14 December 2026
 
