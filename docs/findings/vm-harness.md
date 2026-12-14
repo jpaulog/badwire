@@ -201,9 +201,8 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
    and in the one-screen summary. Anything `missing` or `could not check`, and any check skipped
    for want of another, blocks. Because the PowerShell Direct checks need a running VM, `vm-test`
    refuses to restore a VM that is off; that is how "fails cleanly when the VM is off" is meant
-   to be met. So far it is met only by a tier 1 test
-   (`a_vm_that_is_off_is_refused_without_a_restore`, through the fake runner); no run has been
-   made against the real VM while it was off.
+   to be met. It is tested in tier 1 (`a_vm_that_is_off_is_refused_without_a_restore`) and
+   was seen on the real VM on 14 December 2026 ("Real runs" below).
 3. **Automatic checkpoints are `missing`, not a warning.** With them on, every `Start-VM` creates
    a checkpoint, and the harness starts the VM after each restore. The check fails, and the
    instruction is to turn them off and then take `clean` again (the setting may be part of what
@@ -573,8 +572,8 @@ Run twice while the user was still setting the VM up; both runs only read.
 
 ### Real runs (14 December 2026)
 
-The smoke suite (`cargo xtask vm-test --suite smoke`) has passed three times against the real
-VM. The VM: Windows build 26300, 16 virtual processors and dynamic memory on, hence two setup
+The smoke suite (`cargo xtask vm-test --suite smoke`) has passed five times against the real
+VM, and refused once, as intended, with the VM off. The VM: Windows build 26300, 16 virtual processors and dynamic memory on, hence two setup
 warnings.
 
 - **First and second runs**, at commit 74b39d5: twice in a row, passed both times, in about
@@ -586,14 +585,26 @@ warnings.
   junction to that run folder under the new flow, which removes `latest` when a run opens and
   makes it again at the end (the junction was seen afterwards with `dir /AL`). At da4485d the
   suite has therefore passed once, not twice in a row.
-- **The final HEAD** of this branch, with the changes of the third review (elevation, the
-  collection after quick errors, the results no verdict used, the STALE message in the log,
-  the kill script's output), has **not** run against the VM. Its runs will be added here
-  after these commits.
+- **Fourth to sixth runs**, at commit 25d7a14, with the changes of the third review
+  (elevation, the collection after quick errors, the results no verdict used, the STALE
+  message in the log, the kill script's output):
+  - `2026-12-14T22-32-24Z`: passed in 103 s; `results.json` reported `"elevated": true`.
+  - `2026-12-14T22-34-28Z`, **with the VM off**: the VM was turned off by hand
+    (`Stop-VM -TurnOff`) before the run. The run failed at the `check` step after 7 s, with
+    exit code 1, "the VM is not ready (PowerShell Direct: the VM is Off ...); nothing was
+    changed", and T-SMOKE-1 as an error, not run. Afterwards the VM was still `Off`, and
+    `Get-VMSnapshot` listed the same two checkpoints with the same IDs. This meets "fails
+    cleanly when the VM is off" of task M0-08 on the real VM. The VM was then started by hand
+    (`Start-VM`, automatic checkpoints off).
+  - `2026-12-14T22-35-15Z`: passed in 96 s; `"elevated": true`.
+
+  The two passing runs at 25d7a14 have no other run between them except the refused one,
+  which made no change; this meets "passes twice in a row" at the branch's final code.
 
 Not exercised by any real run so far: the exit-code rule of decision 15, the reworked
-process-tree kill (no call timed out), the refusal of a changed checkpoint, and everything of
-the third review.
+process-tree kill (no call timed out), the refusal of a changed checkpoint, the collection
+after a quick error, the STALE message, and the results no verdict used. The elevation check
+was exercised on the fourth and sixth runs, and passed.
 
 Observed on the runs, on all three unless values are given per run:
 
@@ -633,15 +644,9 @@ Not observed on those runs:
 - **Any failure path against the real VM:** a restore that fails or times out, a timeout of
   any call, the watchdog (a VM that stops answering is restored and the run fails), and the
   collection after a quick error.
-- **A run with the VM off beforehand.** Only the tier 1 tests say it refuses and changes
-  nothing (decision 2).
 - **Ctrl-C** during a run (see "The timeout and the process tree").
 - How long PowerShell Direct takes to answer after the start, and how long time
   synchronisation takes after a resume: the runs recorded offsets, not these durations.
-- **Whether the detached `badwire-vmtests` runs elevated.** It now reports it in
-  `results.json` and the harness fails the run unless it says so (decision 24), but no run
-  with that change has been made. If the detached process turns out not to be elevated, the
-  next run fails with that reason.
 - That the host's `connect` and `tcp` raise no prompt on the host. None was reported, and none
   is expected for outbound connections, but nobody watched for one.
 - Whether `Restore-VMCheckpoint` puts back `AutomaticCheckpointsEnabled` as it was at the
