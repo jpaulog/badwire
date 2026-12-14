@@ -1188,17 +1188,20 @@ fn a_restore_that_times_out_or_a_start_that_fails_stops_the_run() {
         vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(300) })],
     );
     let summary = bench.smoke();
-    assert_eq!(summary.reason.as_deref(), Some("restoring 'clean' failed: no answer within 300 s"));
+    // A timeout says that the VM's state is unknown: Hyper-V may still be restoring it.
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("restoring 'clean' failed: no answer within 300 s; "), "{reason}");
+    assert!(reason.contains("may be off or part-way restored"), "{reason}");
     assert_eq!(bench.runner.count("restore"), 1);
     assert_eq!(bench.runner.count("start"), 0);
 
     let bench = Bench::healthy();
     bench.runner.set("start", vec![Answer::Throw("The virtual machine could not be started.")]);
     let summary = bench.smoke();
-    assert_eq!(
-        summary.reason.as_deref(),
-        Some("starting the VM failed: The virtual machine could not be started.")
-    );
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    let start = "starting the VM failed: The virtual machine could not be started.; the restore";
+    assert!(reason.starts_with(start), "{reason}");
+    assert!(reason.ends_with("so it may not be running"), "{reason}");
     assert_eq!(bench.runner.count("ping"), 0);
 
     let bench = Bench::healthy();

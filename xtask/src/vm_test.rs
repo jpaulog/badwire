@@ -571,7 +571,15 @@ impl Run<'_> {
         let report: RestoreReport = match call(self.runner, &script) {
             Ok(report) => report,
             Err(error) => {
-                let reason = format!("restoring {checkpoint} failed: {error}");
+                // A timeout ends only powershell.exe: Hyper-V may still be turning the VM off
+                // or restoring it, so the report must not read as if nothing happened.
+                let unknown = if matches!(error, CallError::Run(RunError::TimedOut { .. })) {
+                    "; Hyper-V may still be working on it, and the VM may be off or part-way \
+                     restored: check its state before the next run"
+                } else {
+                    ""
+                };
+                let reason = format!("restoring {checkpoint} failed: {error}{unknown}");
                 return Err(self.fail("restore", since, reason, Halt::Failed));
             }
         };
@@ -608,7 +616,11 @@ impl Run<'_> {
                         Err(self.fail("start", since, reason, Halt::Failed))
                     }
                     Err(error) => {
-                        let reason = format!("starting the VM failed: {error}");
+                        let reason = format!(
+                            "starting the VM failed: {error}; the restore left it {}, so it may \
+                             not be running",
+                            report.state
+                        );
                         Err(self.fail("start", since, reason, Halt::Failed))
                     }
                 }

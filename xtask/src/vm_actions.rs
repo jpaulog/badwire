@@ -182,11 +182,18 @@ $name = {checkpoint}
 $matching = @(foreach ($snapshot in @(Get-VMSnapshot -VM $vm)) {{ if ($snapshot.Name -eq $name) {{ $snapshot }} }})
 if ($matching.Count -ne 1) {{ throw ('Expected one checkpoint named ' + $name + ', found ' + $matching.Count + '; the VM was left as it was.') }}
 $turnedOff = $false
-if ($before -eq 'Running' -or $before -eq 'Paused') {{
-    Stop-VM -VM $vm -TurnOff -Force -Confirm:$false
-    $turnedOff = $true
+try {{
+    if ($before -eq 'Running' -or $before -eq 'Paused') {{
+        Stop-VM -VM $vm -TurnOff -Force -Confirm:$false
+        $turnedOff = $true
+    }}
+    Restore-VMCheckpoint -VMSnapshot $matching[0] -Confirm:$false
+}} catch {{
+    $now = 'unknown'
+    try {{ $now = [string](Get-VM -Id ([guid]{id})).State }} catch {{ $now = 'unknown' }}
+    $off = if ($turnedOff) {{ 'was turned off by the harness' }} else {{ 'was not turned off' }}
+    throw ($_.Exception.Message + ' The VM was ' + $before + ', ' + $off + ', and is now ' + $now + '.')
 }}
-Restore-VMCheckpoint -VMSnapshot $matching[0] -Confirm:$false
 $vm = Get-VM -Id ([guid]{id})
 [pscustomobject]@{{
     state_before = $before
