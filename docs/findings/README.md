@@ -11,3 +11,8 @@ Milestone M0 adds:
 - `interface-questions.md`: open questions about the core interfaces (task M0-06).
 - `hosted-ci-driver.md`: whether a hosted CI runner can load the driver (task M0-10).
 - `m0-exit-report.md`: the M0 exit review (task M0-11).
+
+Other findings:
+
+- `probe-port-sharing.md`: when `badwire-probe echo` with port 0 can share a
+  port with another program, and why `SO_EXCLUSIVEADDRUSE` does not prevent it.
