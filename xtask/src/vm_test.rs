@@ -217,7 +217,8 @@ pub(crate) struct Summary {
     pub(crate) duration_s: f64,
     /// `passed` or `failed`.
     pub(crate) result: RunResult,
-    /// Why the run stopped before its tests could finish, or `null`.
+    /// Why the run failed apart from its tests' own results: it stopped before they could
+    /// finish, or `badwire-vmtests` contradicted the results it wrote. Otherwise `null`.
     pub(crate) reason: Option<String>,
     /// The guest's Windows build, once PowerShell Direct answered; otherwise `null`.
     pub(crate) windows_build: Option<String>,
@@ -1273,8 +1274,8 @@ impl Run<'_> {
         match (self.vmtests_exit, guest) {
             (Some(Some(1)), Some(Ok(results))) if results.passed() => Some(format!(
                 "badwire-vmtests exited with 1, but vm/{RESULTS_FILE} holds no failed or errored \
-                 test: it failed after it wrote its results, so they are not taken as the \
-                 verdict (vm/vmtests.stderr.txt says why)"
+                 test: it failed after writing it (see vm/vmtests.stderr.txt), so the results \
+                 are not taken as the verdict"
             )),
             _ => None,
         }

@@ -228,8 +228,10 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
    that ID. If it does not, it stops before `Stop-VM` with "the checkpoint changed since the
    check; the VM was left as it was". A checkpoint whose ID is not a GUID is refused before the
    build. The watchdog therefore leaves a hung VM alone when the checkpoint was replaced during
-   the run, and says so. The ID comparison has run only as a parsed script and against the
-   fake runner, not against Hyper-V.
+   the run, and says so; whether it should rather restore the new checkpoint of that name is
+   for the user to decide. The comparison itself runs in a Windows test through the real
+   PowerShell, on a stand-in for the checkpoint (same ID in another case passes, another ID
+   throws); it has not run against Hyper-V.
 8. **State after the restore.** `Running` goes on; `Saved` or `Off` gets `Start-VM`; anything else
    fails. Verified on the first real runs: the Standard checkpoint taken of the running VM
    restored to `Saved`, and `Start-VM` resumed it to `Running`.
@@ -324,9 +326,11 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     reports what was done, not what was tried: only if that removal fails too, or the removal
     at the start fails and the end cannot replace it, does `latest` still show an older run,
     and then the run says "latest is STALE: ... do not read it as this run's result", at the
-    start and as the last line of its output. That is the one case left in which an older run
-    can be read as this run's result. The failures are injected in tier 1 tests; none was
-    provoked on a real file system. A usage error (exit 2) leaves `latest` alone.
+    start and as the last line of its output. The failures are injected in tier 1 tests; none
+    was provoked on a real file system. `latest` can show another run in two more cases. A
+    usage error (exit 2) leaves `latest` alone, because nothing ran. And two runs at once
+    (decision 22: there is no lock) each remove and make `latest`, so while the later one is
+    still running, or after it was interrupted, `latest` can be the earlier one's.
 20. **`summary.json` keys** are fixed in §12 and AGENTS.md: `schema_version`, `suite`, `filter`,
     `started_at`, `ended_at`, `duration_s`, `result`, `reason`, `windows_build`, `vm` (`name`,
     `checkpoint`), `warnings`, `steps[]` (`name`, `result`, `duration_s`, `detail`), `tests[]`
@@ -471,7 +475,7 @@ The healthy path of `vm-test` (restore, start, wait, clock, copy, firewall, laun
 switch part, collect, `latest`) has since run against the real VM: see "First real runs". Its
 failure paths (a restore that fails or times out, a guest that never answers, a clock that
 stays off, a copy that differs, the suite limit, the watchdog, a failed collection) have run
-only against the fake runner: about 60 tier 1 tests in `xtask/src/vm_test/tests.rs` cover the
+only against the fake runner: the 55 tier 1 tests in `xtask/src/vm_test/tests.rs` cover the
 healthy run and every failure mode above. Every script parses in the real Windows PowerShell
 and runs only allowed commands.
 
@@ -543,8 +547,7 @@ Not observed on those runs:
 - That the host's `connect` and `tcp` raise no prompt on the host. None was reported, and none
   is expected for outbound connections, but nobody watched for one.
 - Whether `Restore-VMCheckpoint` puts back `AutomaticCheckpointsEnabled` as it was at the
-  checkpoint (see "Open questions"). The runs show only that it was off after the restore of a
-  checkpoint taken with it off.
+  checkpoint (see "Open questions"). The runs show only that it was off after the restore.
 - The Event Log excerpt when the guest wakes with a clock far behind the host's: on these runs
   the two clocks were milliseconds apart at the first reading.
 

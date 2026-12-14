@@ -728,6 +728,40 @@ mod tests {
                 .contains(&command)
         }
 
+        /// Runs the restore script's ID comparison alone, on a stand-in for the checkpoint
+        /// that has the ID `found`, and returns what it threw. No Hyper-V cmdlet runs.
+        fn id_comparison(found: &str) -> Result<String, String> {
+            let script = restore(VM_ID, "clean", CHECKPOINT_ID);
+            let from = script.body.find("if ([guid][string]$matching[0].Id").unwrap();
+            let to = script.body.find("$turnedOff = $false").unwrap();
+            let comparison = &script.body[from..to];
+            assert!(!comparison.contains("-VM"), "{comparison}");
+            let body = format!(
+                "$name = 'clean'\n$matching = @([pscustomobject]@{{ Id = [guid]{} }})\n\
+                 {comparison}'the same checkpoint'",
+                quote(found)
+            );
+            let script = Script { name: "compare", body, timeout: Duration::from_secs(60) };
+            call::<String>(&WindowsPowerShell::new(), &script).map_err(|error| error.to_string())
+        }
+
+        #[test]
+        fn the_restore_accepts_only_the_checkpoint_id_that_was_checked() {
+            assert_eq!(id_comparison(CHECKPOINT_ID).as_deref(), Ok("the same checkpoint"));
+            assert_eq!(
+                id_comparison(&CHECKPOINT_ID.to_uppercase()).as_deref(),
+                Ok("the same checkpoint")
+            );
+            let other = "8c659387-1111-2222-3333-444455556667";
+            assert_eq!(
+                id_comparison(other),
+                Err(format!(
+                    "The checkpoint named clean now has the ID {other}, not {CHECKPOINT_ID}: the \
+                     checkpoint changed since the check; the VM was left as it was."
+                ))
+            );
+        }
+
         #[test]
         fn every_action_script_parses_and_runs_only_allowed_commands() {
             let launched = Launched { pid: 7, created: String::new() };
