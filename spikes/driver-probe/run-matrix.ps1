@@ -286,7 +286,7 @@ if ($null -ne $guest -and -not [string]::IsNullOrEmpty($guestName) -and $guestNa
     $vmCheck = "test VM: Hyper-V guest named '$guestName' ($($guest.key))"
 } elseif (-not [string]::IsNullOrEmpty($ApproveRunOutsideTestVm)) {
     if ($ApproveRunOutsideTestVm -cne $env:COMPUTERNAME) {
-        Stop-Refused "-ApproveRunOutsideTestVm must be this computer's name exactly, '$($env:COMPUTERNAME)'."
+        Stop-Refused "the value given to -ApproveRunOutsideTestVm is not this computer's name, spelled exactly."
     }
     $vmCheck = "outside the test VM, approved with -ApproveRunOutsideTestVm $($env:COMPUTERNAME)"
     Write-Warning "Running outside the test VM on $($env:COMPUTERNAME): the probe will load a kernel driver here."
@@ -298,7 +298,9 @@ if ($null -ne $guest -and -not [string]::IsNullOrEmpty($guestName) -and $guestNa
     } else {
         $why = "this is the Hyper-V guest '$guestName', not '$VmName'"
     }
-    Stop-Refused "$why. driver-probe runs only inside the test VM. With the user's explicit approval, pass -ApproveRunOutsideTestVm $($env:COMPUTERNAME)."
+    # The refusal names neither the override nor its value: a caller that hits it by mistake must
+    # not be one paste away from loading a driver here. The help block documents the override.
+    Stop-Refused "$why. driver-probe runs only inside the test VM. Anywhere else it loads a kernel driver, which needs the user's explicit approval."
 }
 Write-Host "run-matrix: $vmCheck"
 

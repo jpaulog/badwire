@@ -182,6 +182,15 @@ fn run_matrix_checks_the_vm_before_it_changes_anything() {
     .min()
     .unwrap_or(0);
     assert!(guest < override_check && override_check < refusal && refusal < elevated);
+    // No refusal prints the override or this computer's name, so a caller that is refused by
+    // mistake is not handed the command that loads a driver outside the test VM.
+    for line in text.lines().filter(|line| line.trim_start().starts_with("Stop-Refused ")) {
+        assert!(!line.contains("$env:COMPUTERNAME"), "{script} refusal names the computer: {line}");
+        assert!(
+            !line.contains("pass -Approve"),
+            "{script} refusal hands over the override: {line}"
+        );
+    }
     assert!(elevated < first_change);
     // Results are never overwritten: the check comes before the first change too.
     assert!(position(script, &text, "results are never overwritten") < first_change);
