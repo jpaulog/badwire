@@ -483,13 +483,10 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     since no test may send one). Changing `admit` to let every test through, the ID comparison
     to ignore a difference, the Windows-folder check to accept any last folder, or the output
     wait to ignore its deadline was tried by hand: the tests failed each time.
-    **Not verified.** That Hyper-V writes `VirtualMachineId` under the Data Exchange key in this
-    VM, and that it equals `Get-VM`'s `Id`, has not been read: the runs at 8a52d2d only show
-    that one of the keys held `VirtualMachineName` (the old check reported "inside the Hyper-V
-    guest \"Win11\"", "Real runs" below), not which spelling, nor whether an ID is there. The
-    next real run shows it on stderr; if the ID is absent there, every driver test is refused
-    (fail closed), and the guard needs another source of the VM's identity. The key comes from
-    the VM's Data Exchange integration service, so with that service off it may be missing too.
+    **Verified on the real VM** on the runs at 972425b ("Real runs" below): Hyper-V writes
+    `VirtualMachineId` under `...\Guest\Parameters`, and it equals `Get-VM`'s `Id`. The key
+    comes from the VM's Data Exchange integration service, so with that service off it may be
+    missing; the guard then refuses every driver test (fail closed).
     No switch skips the check, but it guards against starting the binary on the wrong machine
     by mistake, not against a caller who reads its own machine's ID and passes it. Verified on
     this host, at the commit that made this change: both keys are absent, and
@@ -701,16 +698,23 @@ Run twice while the user was still setting the VM up; both runs only read.
 
 ### Real runs (14 December 2026)
 
-The smoke suite (`cargo xtask vm-test --suite smoke`) has passed seven times against the real
-VM (two at 74b39d5, one at da4485d, two at 25d7a14, two at 8a52d2d), and refused once, as
+The smoke suite (`cargo xtask vm-test --suite smoke`) has passed nine times against the real
+VM (two at 74b39d5, one at da4485d, two at 25d7a14, two at 8a52d2d, two at 972425b), and refused once, as
 intended, with the VM off. The VM: Windows build 26300, 16 virtual processors and dynamic
 memory on, hence two setup warnings.
 
-**The changes after 8a52d2d have not run on the VM.** They are the driver guard's check of
-the VM's ID and its reading of the registry (decision 25), `--vm-id` on `badwire-vmtests`'s
-command line, the new rules of the action scripts' guard test, and the removal of a
-`junit.xml` that cannot be rewritten. The owner's agent runs the smoke suite after these
-commits; until then, nothing below shows them.
+- **Ninth and tenth runs**, at commit 972425b, the branch's final code (the driver guard
+  pinned to the VM's ID, the registry read through `winreg`, `--vm-id`, the new guard-test
+  rules, the `junit.xml` removal), back to back with nothing in between:
+  `2026-12-14T23-51-47Z` passed in 106 s and `2026-12-14T23-53-40Z` in 100 s; T-SMOKE-1 in
+  52.8 s and 52.6 s; guest clock -1 ms and -3 ms (at most 15 ms each with the round trip);
+  `"elevated": true` both times, so reading `SystemRoot` from the registry to find
+  `whoami.exe` works in the VM. The `build` step passed, so the static build with `winreg`
+  imports no C runtime DLL. On both runs `vm/vmtests.stderr.txt` reads "inside the test VM:
+  HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters answered and its
+  VirtualMachineId matched --vm-id": Hyper-V writes `VirtualMachineId` under that key, with
+  the spelling `Parameters`, and it equals the ID `Get-VM` gives on the host. No driver test
+  exists yet, so the guard has admitted nothing on the real VM; it has only proved its check.
 
 - **First and second runs**, at commit 74b39d5: twice in a row, passed both times, in about
   96 s each. This met "the smoke suite passes twice in a row" of task M0-08 at 74b39d5.
@@ -872,9 +876,9 @@ Not observed on those runs:
     `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters` (or `...\Parameter`) holds a
     `VirtualMachineId` equal to the `--vm-id` the harness passes (the VM it restored), read
     from the registry without starting a program or trusting the environment; anything else
-    refuses every driver test, which fails the run. Two things need the owner: the ID check is
-    **unverified on the real VM** (nobody has read `VirtualMachineId` there; if Hyper-V does not
-    write it, every driver test is refused until another identity source is chosen), and every
+    refuses every driver test, which fails the run. Two things need the owner: the ID check was
+    **verified on the real VM** on the runs at 972425b (the VM's `VirtualMachineId` matched
+    `--vm-id`), but no driver test exists yet to be admitted; and every
     planned test **defaults to `loads_driver` true**, so whoever implements one decides whether
     to clear it, and a wrong `false` would let that test run anywhere. The guard also does not
     stop a caller who passes its own machine's ID on purpose.
