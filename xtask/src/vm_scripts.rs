@@ -348,7 +348,8 @@ $hostAdapters = @(foreach ($vnic in @(Get-VMNetworkAdapter -ManagementOS)) {{
 /// inspects or returns the password's bytes. `Password` copies the password into a read-only
 /// `SecureString` one character at a time, so it never becomes a managed string; only the
 /// PowerShell Direct script calls it, and the password never leaves that process. Both zero the
-/// returned buffer before they free it.
+/// returned buffer and free it in `finally` blocks, and `Password` disposes a partly built
+/// `SecureString` when it fails.
 const CREDENTIAL_TYPE: &str = r#"Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -374,24 +375,31 @@ public static class BadwireCredential {
     private static extern bool CredRead(string target, int type, int flags, out IntPtr credential);
     [DllImport("advapi32.dll")]
     private static extern void CredFree(IntPtr buffer);
-    private static void ZeroAndFree(IntPtr pointer) {
-        Credential credential = (Credential)Marshal.PtrToStructure(pointer, typeof(Credential));
-        for (int offset = 0; offset < credential.CredentialBlobSize; offset++) {
-            Marshal.WriteByte(credential.CredentialBlob, offset, 0);
-        }
-        CredFree(pointer);
+    private static void Zero(IntPtr blob, int size) {
+        if (blob == IntPtr.Zero) { return; }
+        for (int offset = 0; offset < size; offset++) { Marshal.WriteByte(blob, offset, 0); }
     }
+    // Each method marshals the structure once and keeps the password buffer's address and size.
+    // The buffer is zeroed in a finally block and the credential freed in an outer one, so an
+    // exception cannot skip either. If marshalling itself fails, the buffer's address is not
+    // known and only the free runs.
     public static int Describe(string target, out string userName, out bool hasPassword) {
         userName = null;
         hasPassword = false;
         IntPtr pointer;
         if (!CredRead(target, CredTypeGeneric, 0, out pointer)) { return Marshal.GetLastWin32Error(); }
         try {
-            Credential credential = (Credential)Marshal.PtrToStructure(pointer, typeof(Credential));
-            userName = Marshal.PtrToStringUni(credential.UserName);
-            hasPassword = credential.CredentialBlobSize > 0;
-            return 0;
-        } finally { ZeroAndFree(pointer); }
+            IntPtr blob = IntPtr.Zero;
+            int size = 0;
+            try {
+                Credential credential = (Credential)Marshal.PtrToStructure(pointer, typeof(Credential));
+                blob = credential.CredentialBlob;
+                size = credential.CredentialBlobSize;
+                userName = Marshal.PtrToStringUni(credential.UserName);
+                hasPassword = size > 0;
+                return 0;
+            } finally { Zero(blob, size); }
+        } finally { CredFree(pointer); }
     }
     public static SecureString Password(string target) {
         IntPtr pointer;
@@ -399,14 +407,25 @@ public static class BadwireCredential {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         }
         try {
-            Credential credential = (Credential)Marshal.PtrToStructure(pointer, typeof(Credential));
+            IntPtr blob = IntPtr.Zero;
+            int size = 0;
             SecureString password = new SecureString();
-            for (int offset = 0; offset + 1 < credential.CredentialBlobSize; offset += 2) {
-                password.AppendChar((char)Marshal.ReadInt16(credential.CredentialBlob, offset));
+            bool built = false;
+            try {
+                Credential credential = (Credential)Marshal.PtrToStructure(pointer, typeof(Credential));
+                blob = credential.CredentialBlob;
+                size = credential.CredentialBlobSize;
+                for (int offset = 0; offset + 1 < size; offset += 2) {
+                    password.AppendChar((char)Marshal.ReadInt16(blob, offset));
+                }
+                password.MakeReadOnly();
+                built = true;
+                return password;
+            } finally {
+                Zero(blob, size);
+                if (!built) { password.Dispose(); }
             }
-            password.MakeReadOnly();
-            return password;
-        } finally { ZeroAndFree(pointer); }
+        } finally { CredFree(pointer); }
     }
 }
 '@

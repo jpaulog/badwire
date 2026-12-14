@@ -9,6 +9,9 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+/// Characters a name must not contain, because a printed command would expand or end on them.
+const UNSAFE_IN_COMMANDS: [char; 7] = ['"', '\u{201c}', '\u{201d}', '\u{201e}', '$', '`', '%'];
+
 /// The longest name accepted for a VM, checkpoint, switch or credential.
 ///
 /// Hyper-V limits VM and checkpoint names to 100 characters; the other names have no smaller
@@ -282,9 +285,14 @@ fn name(table: &toml::Table, section: &str, key: &str) -> Result<String, ConfigE
     if value.chars().count() > MAX_NAME_CHARS {
         return Err(invalid("must be at most 100 characters long"));
     }
-    if value.contains('"') {
-        // Instructions print names inside double quotes for cmd and PowerShell.
-        return Err(invalid("must not contain a double quote"));
+    // The report prints names in commands for the user to paste, some inside double quotes,
+    // where cmd expands `%` and PowerShell expands `$` and backticks and also ends the string at
+    // a typographic double quote.
+    if let Some(character) = value.chars().find(|c| UNSAFE_IN_COMMANDS.contains(c)) {
+        return Err(invalid(&format!(
+            "must not contain {character:?}: double quotes (straight or typographic), `$`, \
+             backticks and `%` would change a printed command"
+        )));
     }
     Ok(value.to_owned())
 }
@@ -387,8 +395,20 @@ mod tests {
         let long = "x".repeat(101);
         let error = error_of(&GOOD.replace("\"badwire-vm\"", &format!("\"{long}\"")));
         assert!(error.contains("`vm.credential` must be at most 100"), "{error}");
-        let error = error_of(&GOOD.replace("\"badwire-vm\"", "'bad\"wire'"));
-        assert!(error.contains("`vm.credential` must not contain a double quote"), "{error}");
+        for bad in [
+            "bad\"wire",
+            "bad\u{201c}wire",
+            "bad\u{201d}wire",
+            "bad\u{201e}wire",
+            "$env",
+            "a`b",
+            "%PATH%",
+        ] {
+            let error = error_of(&GOOD.replace("\"badwire-vm\"", &format!("'{bad}'")));
+            assert!(error.starts_with("xtask.toml: `vm.credential` must not contain"), "{error}");
+            let error = error_of(&GOOD.replace("\"win11\"", &format!("'{bad}'")));
+            assert!(error.starts_with("xtask.toml: `vm.name` must not contain"), "{error}");
+        }
     }
 
     #[test]

@@ -25,6 +25,14 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+/// The most bytes kept from one output stream of a call.
+pub(crate) const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// `CREATE_NO_WINDOW`: the child gets a console of its own, without a window, so a script that
+/// sets its console's code page cannot change the caller's.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// A PowerShell script with a name for reports and a time limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Script {
@@ -113,6 +121,12 @@ pub(crate) enum RunError {
         /// The error output, decoded from CLIXML where needed.
         stderr: String,
     },
+    /// The call printed more than [`OUTPUT_LIMIT`] bytes on one stream. The `direct` script's
+    /// output comes from the guest, so it is not trusted to be small.
+    OutputTooLarge {
+        /// `stdout` or `stderr`.
+        stream: &'static str,
+    },
     /// Waiting for or reading from the process failed.
     Io {
         /// What failed.
@@ -132,6 +146,11 @@ impl fmt::Display for RunError {
                 let code = code.map_or_else(|| String::from("none"), |code| code.to_string());
                 write!(f, "PowerShell failed (exit code {code}): {}", first_line(stderr))
             }
+            Self::OutputTooLarge { stream } => write!(
+                f,
+                "PowerShell printed more than {} MiB on {stream}",
+                OUTPUT_LIMIT / (1024 * 1024)
+            ),
             Self::Io { message } => write!(f, "{message}"),
         }
     }
@@ -344,7 +363,13 @@ impl Runner for WindowsPowerShell {
         if !cfg!(windows) {
             return Err(RunError::NotWindows);
         }
-        let mut child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -363,8 +388,8 @@ impl Runner for WindowsPowerShell {
                 message: error.to_string(),
             })?;
 
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let stdout = drain(child.stdout.take(), OUTPUT_LIMIT);
+        let stderr = drain(child.stderr.take(), OUTPUT_LIMIT);
 
         let deadline = Instant::now() + script.timeout;
         let status = loop {
@@ -395,7 +420,15 @@ impl Runner for WindowsPowerShell {
             ),
         };
         let stdout = stdout.recv_timeout(grace).map_err(held)?;
-        let stderr = stderr.recv_timeout(grace).unwrap_or_default();
+        let stderr = stderr.recv_timeout(grace).unwrap_or(Drained::Complete(Vec::new()));
+        let stdout = match stdout {
+            Drained::Complete(bytes) => bytes,
+            Drained::TooLarge => return Err(RunError::OutputTooLarge { stream: "stdout" }),
+        };
+        let stderr = match stderr {
+            Drained::Complete(bytes) => bytes,
+            Drained::TooLarge => return Err(RunError::OutputTooLarge { stream: "stderr" }),
+        };
         let stdout = String::from_utf8_lossy(&stdout).into_owned();
         let stderr = decode_stderr(&String::from_utf8_lossy(&stderr));
 
@@ -407,15 +440,39 @@ impl Runner for WindowsPowerShell {
     }
 }
 
-/// Reads `pipe` to its end on a thread and sends the bytes when done.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+/// What [`drain`] read from one stream.
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// Everything, within the limit.
+    Complete(Vec<u8>),
+    /// More than the limit; the rest was read and dropped so the child never blocks on it.
+    TooLarge,
+}
+
+/// Reads `pipe` to its end on a thread, keeping at most `limit` bytes, and sends the result.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>, limit: usize) -> mpsc::Receiver<Drained> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
+        let mut too_large = false;
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+            let mut chunk = [0_u8; 64 * 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let read = &chunk[..read.min(chunk.len())];
+                        if too_large || bytes.len() + read.len() > limit {
+                            too_large = true;
+                            bytes = Vec::new();
+                        } else {
+                            bytes.extend_from_slice(read);
+                        }
+                    }
+                }
+            }
         }
-        let _ = sender.send(bytes);
+        let _ = sender.send(if too_large { Drained::TooLarge } else { Drained::Complete(bytes) });
     });
     receiver
 }
@@ -536,6 +593,20 @@ mod tests {
     }
 
     #[test]
+    fn drain_keeps_output_within_the_limit_and_refuses_more() {
+        let small = drain(Some(std::io::Cursor::new(vec![7_u8; 10])), 10);
+        assert_eq!(small.recv().unwrap(), Drained::Complete(vec![7; 10]));
+        let large = drain(Some(std::io::Cursor::new(vec![7_u8; 11])), 10);
+        assert_eq!(large.recv().unwrap(), Drained::TooLarge);
+        let none = drain(None::<std::io::Cursor<Vec<u8>>>, 10);
+        assert_eq!(none.recv().unwrap(), Drained::Complete(Vec::new()));
+        assert_eq!(
+            RunError::OutputTooLarge { stream: "stdout" }.to_string(),
+            "PowerShell printed more than 16 MiB on stdout"
+        );
+    }
+
+    #[test]
     fn run_errors_pass_through() {
         let runner = Canned(Err(RunError::TimedOut { after: Duration::from_secs(60) }));
         let error = call::<Answer>(&runner, &script("x")).unwrap_err();
@@ -583,6 +654,31 @@ mod tests {
                 }
                 other => panic!("unexpected {other:?}"),
             }
+        }
+
+        #[test]
+        fn output_held_open_by_a_grandchild_is_an_error_not_empty_output() {
+            // The grandchild inherits PowerShell's stdout and outlives it, longer than the 5 s
+            // the runner waits for the pipes after PowerShell ends. It writes its process ID to
+            // a file first, so the test can end it and leave nothing running.
+            let pid_file = std::env::temp_dir()
+                .join(format!("badwire-xtask-grandchild-{}.txt", std::process::id()));
+            let body = format!(
+                "$info = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 60 127.0.0.1'\n\
+                 $info.UseShellExecute = $false\n\
+                 $child = [System.Diagnostics.Process]::Start($info)\n\
+                 [System.IO.File]::WriteAllText({}, [string]$child.Id)\n\
+                 [pscustomobject]@{{ value = 1 }}",
+                quote(&pid_file.display().to_string())
+            );
+            let result = WindowsPowerShell::new().run(&script(&body));
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = Command::new("taskkill.exe").args(["/F", "/PID", pid.trim()]).output();
+                let _ = std::fs::remove_file(&pid_file);
+            }
+            let error = result.unwrap_err();
+            assert!(matches!(error, RunError::Io { .. }), "{error:?}");
+            assert!(error.to_string().contains("still holds its output open"), "{error}");
         }
 
         #[test]

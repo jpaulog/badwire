@@ -271,8 +271,13 @@ fn every_outcome_but_ok_and_skipped_has_an_instruction() {
             let has = outcome.instruction.as_deref().is_some_and(|text| !text.is_empty());
             match outcome.status {
                 Status::Ok => assert!(!has, "{outcome:?}"),
-                // A skip carries an instruction only when no earlier check failed.
-                Status::Skipped => {}
+                // A check skipped because another failed has no instruction; the only skip with
+                // one is PowerShell Direct on a VM that is not running.
+                Status::Skipped => {
+                    let documented = outcome.check == Check::PowerShellDirect
+                        && outcome.detail.contains("never starts or resumes a VM");
+                    assert_eq!(has, documented, "{outcome:?}");
+                }
                 _ => assert!(has, "{outcome:?}"),
             }
         }
@@ -781,6 +786,46 @@ fn names_reach_every_script_quoted() {
     assert!(text("credential").contains("$target = 'cred''; Stop-VM *; '''"));
     assert!(text("network").contains("$switchName = 'sw''itch'"));
     assert!(text("direct").contains(&format!("[guid]'{VM_ID}'")));
+    assert!(text("direct").contains("$target = 'cred''; Stop-VM *; '''"));
+}
+
+#[test]
+fn checkpoint_states_that_are_empty_or_unknown_are_could_not_check() {
+    for (state, shown) in
+        [(json!(""), "empty"), (Value::Null, "unknown"), (json!("Other"), "Other")]
+    {
+        let runner = FakeRunner::healthy()
+            .answer("vm", vm_with(|vm| vm["checkpoints"][0]["state"] = state.clone()));
+        let report = run(&runner);
+        assert_status(&report, Check::Checkpoint, Status::CouldNotCheck);
+        let detail = &outcome(&report, Check::Checkpoint).detail;
+        assert!(detail.contains(&format!("IsSaved true, recorded state {shown}")), "{detail}");
+    }
+}
+
+#[test]
+fn a_refused_credential_query_is_could_not_check_without_hyper_v_advice() {
+    let runner = FakeRunner::healthy().throw("credential", "Access is denied.", true);
+    let report = run(&runner);
+    assert_status(&report, Check::Credential, Status::CouldNotCheck);
+    assert_eq!(
+        outcome(&report, Check::Credential).detail,
+        "the Credential Manager query was refused: Access is denied."
+    );
+    assert!(!instruction(&report, Check::Credential).contains("Hyper-V"));
+}
+
+#[test]
+fn control_characters_from_the_guest_are_not_printed() {
+    let mut direct = direct_ok();
+    direct["computer"] = json!("WIN11\u{1b}[2J\nok VM address");
+    direct["build"] = json!("26100\r");
+    direct["addresses"][2]["interface"] = json!("Eth\u{7}ernet");
+    let report = run(&FakeRunner::healthy().answer("direct", direct));
+    let text = report.render(&config());
+    assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
+    assert!(text.contains("answered as WIN11\u{fffd}[2J\u{fffd}ok VM address"), "{text}");
+    assert!(text.contains("on 'Eth\u{fffd}ernet'"), "{text}");
 }
 
 #[test]
@@ -876,8 +921,27 @@ mod windows {
     use crate::vm_scripts;
 
     #[derive(Deserialize)]
-    struct ParseErrors {
+    struct Parsed {
         errors: Vec<String>,
+        commands: Vec<String>,
+    }
+
+    /// The commands a script may run: queries, and what the envelope and the credential lookup
+    /// need. `<ScriptBlockExpressionAst>` is the envelope's `& { ... }`.
+    fn allowed(command: &str) -> bool {
+        command.starts_with("Get-")
+            || [
+                "Import-Module",
+                "New-Object",
+                "Where-Object",
+                "ForEach-Object",
+                "Add-Type",
+                "Invoke-Command",
+                "ConvertTo-Json",
+                "Test-BadwireAccessDenied",
+                "<ScriptBlockExpressionAst>",
+            ]
+            .contains(&command)
     }
 
     #[test]
@@ -891,15 +955,24 @@ mod windows {
         ];
         for script in scripts {
             let body = format!(
-                "$errors = $null\n\
-                 $null = [System.Management.Automation.Language.Parser]::ParseInput({}, \
-                 [ref]$null, [ref]$errors)\n\
-                 [pscustomobject]@{{ errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }}) }}",
+                r#"$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput({}, [ref]$null, [ref]$errors)
+$found = $ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true)
+$commands = @(foreach ($command in @($found)) {{
+    $name = $command.GetCommandName()
+    if ($null -eq $name) {{ $name = '<' + $command.CommandElements[0].GetType().Name + '>' }}
+    [string]$name
+}})
+[pscustomobject]@{{ errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }}); commands = $commands }}"#,
                 quote(&script.full_text())
             );
             let parser = Script { name: "parse", body, timeout: Duration::from_secs(60) };
-            let result: ParseErrors = call(&WindowsPowerShell::new(), &parser).unwrap();
+            let result: Parsed = call(&WindowsPowerShell::new(), &parser).unwrap();
             assert!(result.errors.is_empty(), "{}: {:?}", script.name, result.errors);
+            assert!(!result.commands.is_empty(), "{}", script.name);
+            for command in &result.commands {
+                assert!(allowed(command), "{} runs {command}", script.name);
+            }
         }
     }
 

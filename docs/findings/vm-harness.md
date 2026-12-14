@@ -11,8 +11,10 @@ what could not be verified on the development host, because Hyper-V refused this
   prefix length. A missing, unknown or malformed key is an error that names the key. The two
   addresses must differ, must lie in one network with one prefix length, and up to /30 must not
   be the network's first or last address. Names must be non-empty and at most 100 characters
-  long. They must not contain control characters, surrounding spaces or a double quote; the
-  instructions print names inside double quotes.
+  long. They must not contain control characters, surrounding spaces, double quotes (straight or
+  typographic: U+201C, U+201D, U+201E), `$`, backticks or `%`. The report prints names in
+  commands to paste, one inside double quotes, where cmd expands `%` and PowerShell expands `$`
+  and backticks and ends the string at any double quote.
 - `cargo xtask vm-setup --check` runs 13 checks. Each ends as `ok`, `warning`, `missing`,
   `could not check` or `skipped`. Every outcome except `ok` and `skipped` carries one instruction
   line. A skipped check names the check it waits for, and that check carries the instruction. The
@@ -21,10 +23,15 @@ what could not be verified on the development host, because Hyper-V refused this
   yet".
 - The PowerShell layer is in `xtask/src/powershell.rs`, behind the `Runner` trait. It runs Windows
   PowerShell 5.1 by absolute path, with `-NoLogo -NoProfile -NonInteractive -OutputFormat Text
-  -EncodedCommand`, stdin closed and a time limit on every call. Values from `xtask.toml` reach a
+  -EncodedCommand`, stdin closed, a hidden console of its own (`CREATE_NO_WINDOW`, so a script
+  cannot change the caller's console code page), at most 16 MiB kept from each output stream,
+  and a time limit on every call. Values from `xtask.toml` reach a
   script only as single-quoted literals. All five single-quote characters that PowerShell
   recognises are doubled; a Windows test round-trips such a value through the real
-  `powershell.exe`.
+  `powershell.exe`. Another Windows test parses every script and checks that each command it
+  runs is on an allow-list: `Get-*`, `Import-Module`, `New-Object`, `Where-Object`,
+  `ForEach-Object`, `Add-Type`, `Invoke-Command`, `ConvertTo-Json` and the envelope's own helper.
+  Text from the guest or from Windows is printed with control characters replaced.
 - Each script prints one JSON envelope on stdout. Errors are caught inside the script, because
   Windows PowerShell writes its error stream as CLIXML when the stream is redirected. A refusal
   is recognised by exception type, error code or the `PermissionDenied` category, not by its
@@ -45,8 +52,9 @@ what could not be verified on the development host, because Hyper-V refused this
    VM, so a restore returns a running machine". The check requires exactly one checkpoint with
    the configured name, and its `SnapshotType` must be `Standard`. Two signals must then agree:
    its WMI settings (`Msvm_VirtualSystemSettingData.IsSaved`) and the VM state that
-   `Get-VMSnapshot` recorded. Saved state with a state other than `Off` passes. No saved state
-   with state `Off` fails as a production checkpoint, or one taken while the VM was off; only
+   `Get-VMSnapshot` recorded. Saved state with recorded state `Running` passes; no other state
+   counts, so an empty or unknown state gives `could not check`. No saved state with state `Off`
+   fails as a production checkpoint, or one taken while the VM was off; only
    then is the user told to remove it. When the signals disagree, the check reports `could not
    check` with both values. Two
    checkpoints with the name fail too, because a restore by name would be ambiguous.
@@ -109,8 +117,10 @@ need a run on the host after the user signs out and in again:
 - how `Invoke-Command -VMId` reports a wrong password or an account that is not an
   administrator. The check treats an access-denied error there as the VM refusing the account,
   because Hyper-V has already accepted this logon;
-- the success path of the credential code (`Describe` on a stored credential, `Password` and the
-  zeroing of the buffer). Only a lookup of a missing name was run.
+- the success path of the credential code: `Describe` on a stored credential, `Password`, and the
+  zeroing and freeing of the buffer. Only a lookup of a missing name was run. No test creates or
+  deletes a credential in the user's Credential Manager, so this path first runs when the user
+  has created `badwire-vm`.
 
 The access script, the credential lookup (for a name that does not exist) and the parsing of
 every script were run for real.
@@ -122,6 +132,11 @@ every script were run for real.
   checkpoint resumes the saved running state, but does not say so outright. `vm-test` should
   check the VM's state after `Restore-VMCheckpoint`, and call `Start-VM` if it is `Saved` or
   `Off`, before it waits for PowerShell Direct. Confirm this on the host.
+- **Descendant processes on a timeout.** When a call passes its time limit, only
+  `powershell.exe` is ended, not processes it started, such as `csc.exe` from `Add-Type`. Reading
+  their output is bounded, so `--check` cannot hang, but a descendant may keep running. A Windows
+  Job Object with kill-on-close is the full fix; `vm-test`, which starts longer-lived processes,
+  should build it.
 - **Wildcards in printed commands.** The scripts never pass a name to a cmdlet parameter that
   takes wildcards, but the printed instructions use `-Name` and `-VMName`. For a name that
   contains `*`, `?` or `[`, a pasted command could act on other VMs. The instructions could use

@@ -182,10 +182,10 @@ impl Report {
                 "{:<16} {:<18} {}",
                 outcome.status.label(),
                 outcome.check.title(),
-                outcome.detail
+                printable(&outcome.detail)
             );
             if let Some(instruction) = &outcome.instruction {
-                let _ = writeln!(text, "{:<16} {:<18} -> {instruction}", "", "");
+                let _ = writeln!(text, "{:<16} {:<18} -> {}", "", "", printable(instruction));
             }
         }
         let count = |status: Status| {
@@ -643,13 +643,18 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
     // Get-VMSnapshot records. Only when they agree does the check call the checkpoint good or
     // tell the user to remove it.
     let is_saved = state.and_then(|state| state.is_saved);
-    let recorded = checkpoint.state.as_deref().unwrap_or("unknown");
+    let recorded = match checkpoint.state.as_deref() {
+        None => "unknown",
+        Some("") => "empty",
+        Some(state) => state,
+    };
     let signals = format!(
         "IsSaved {}, recorded state {recorded}",
         is_saved.map_or("unknown", |saved| if saved { "true" } else { "false" })
     );
     match (is_saved, recorded) {
-        (Some(true), state) if state != "Off" => Outcome::ok(
+        // Only a state known to hold a running VM counts; an empty or unknown one does not.
+        (Some(true), "Running") => Outcome::ok(
             Check::Checkpoint,
             format!("{} is a Standard checkpoint of the running VM ({signals})", quote(name)),
         ),
@@ -873,7 +878,7 @@ fn address_outcome(
                 Status::CouldNotCheck,
                 format!(
                     "{expected} is on interface {}, whose MAC address the VM did not report",
-                    quote(&found.interface)
+                    quote(&printable(&found.interface))
                 ),
                 "Run this check again; if it repeats, report it as a harness bug with this output.",
             );
@@ -885,13 +890,19 @@ fn address_outcome(
                 format!(
                     "{expected} is on interface {}, which is not the adapter on the internal \
                      switch",
-                    quote(&found.interface)
+                    quote(&printable(&found.interface))
                 ),
                 instruction,
             );
         }
     }
-    Outcome::ok(check, format!("{expected}, static, on {}", quote(&found.interface)))
+    Outcome::ok(check, format!("{expected}, static, on {}", quote(&printable(&found.interface))))
+}
+
+/// `text` with every control character replaced by U+FFFD, so text from the guest or from
+/// Windows cannot move the cursor, clear the screen or fake a line of the report.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
 }
 
 /// True if two Hyper-V names are equal. Hyper-V, and PowerShell's `-eq` in the scripts, compare
@@ -912,8 +923,9 @@ fn normalise_mac(mac: &str) -> String {
 
 /// The instruction that creates the credential.
 fn credential_instruction(target: &str) -> String {
-    // Double quotes keep the name one argument in both cmd and PowerShell; xtask.toml rejects
-    // a name that contains one.
+    // Double quotes keep the name one argument in both cmd and PowerShell. Nothing inside them
+    // expands, because xtask.toml rejects every name with a double quote (straight or
+    // typographic), `$`, a backtick or `%`.
     let target = format!("\"{target}\"");
     format!(
         "Store the VM's local administrator account: cmdkey /generic:{target} \
@@ -1074,7 +1086,11 @@ fn check_direct(
 
     let mut outcomes = vec![Outcome::ok(
         Check::PowerShellDirect,
-        format!("answered as {}, Windows build {}", report.computer, report.build),
+        format!(
+            "answered as {}, Windows build {}",
+            printable(&report.computer),
+            printable(&report.build)
+        ),
     )];
     let switch_mac = vm
         .adapters
@@ -1094,7 +1110,10 @@ fn check_direct(
         .find(|address| {
             address.mac.as_deref().map(normalise_mac) == Some(normalise_mac(switch_mac))
         })
-        .map_or_else(|| String::from("<adapter on the internal switch>"), |a| a.interface.clone());
+        .map_or_else(
+            || String::from("<adapter on the internal switch>"),
+            |a| printable(&a.interface),
+        );
     let instruction = format!(
         "Inside the VM, in an elevated PowerShell, run New-NetIPAddress -InterfaceAlias {} \
          -IPAddress {} -PrefixLength {}, then take the checkpoint {} again.",
