@@ -17,6 +17,81 @@ use crate::udp::bind_socket;
 /// How long a blocked call waits before it checks whether to stop.
 const POLL: Duration = Duration::from_millis(50);
 
+/// How many ports [`bind_pair`] tries for TCP and UDP together.
+const PORT_ATTEMPTS: u8 = 64;
+
+/// The first port of the dynamic range, from which [`candidate_port`] picks:
+/// the IANA range 49152-65535, which is also the Windows default.
+const DYNAMIC_FIRST: u16 = 49_152;
+
+/// The number of ports in the dynamic range.
+const DYNAMIC_LEN: u32 = 16_384;
+
+/// The step between candidate ports. It is odd, so the candidates visit every
+/// port of the range before one repeats, and close to the range length divided
+/// by the golden ratio, so successive candidates land far apart.
+const CANDIDATE_STEP: u32 = 10_127;
+
+/// The port to try at `attempt` (1 and up) after the system's choice `first`
+/// failed for the other protocol.
+fn candidate_port(first: u16, attempt: u16) -> u16 {
+    let offset = (u32::from(first) + u32::from(attempt) * CANDIDATE_STEP) % DYNAMIC_LEN;
+    u16::try_from(offset).map_or(DYNAMIC_FIRST, |offset| DYNAMIC_FIRST + offset)
+}
+
+/// Binds UDP and TCP to one port of `addr`'s IP address.
+///
+/// The system chooses the first port, for UDP. Windows hands out ports in
+/// sequence, separately for each protocol, and excludes ranges of ports for
+/// one protocol only (Hyper-V and WSL reserve such ranges for TCP or for UDP).
+/// When the port it chose for UDP cannot take TCP, the ports after it often
+/// cannot either, so asking it again can fail every time. The later candidates
+/// are therefore spread over the dynamic range by [`candidate_port`] and bound
+/// explicitly for both protocols.
+fn bind_pair<U, T>(
+    addr: SocketAddr,
+    mut bind_udp: impl FnMut(SocketAddr) -> Result<U>,
+    udp_port: impl Fn(&U) -> Result<u16>,
+    mut bind_tcp: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> Result<(T, U)> {
+    let mut port_addr = addr;
+    port_addr.set_port(0);
+    // A failure here is not about the port, so no other port would help.
+    let udp = bind_udp(port_addr)?;
+    let first = udp_port(&udp)?;
+    port_addr.set_port(first);
+    let mut last_error = match bind_tcp(port_addr) {
+        Ok(tcp) => return Ok((tcp, udp)),
+        Err(source) => Error::Io { context: format!("binding TCP {port_addr}"), source },
+    };
+    drop(udp);
+    for attempt in 1..u16::from(PORT_ATTEMPTS) {
+        port_addr.set_port(candidate_port(first, attempt));
+        let udp = match bind_udp(port_addr) {
+            Ok(udp) => udp,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
+        };
+        match bind_tcp(port_addr) {
+            Ok(tcp) => return Ok((tcp, udp)),
+            Err(source) => {
+                last_error = Error::Io { context: format!("binding TCP {port_addr}"), source };
+            }
+        }
+    }
+    Err(match last_error {
+        Error::Io { context, source } => Error::Io {
+            context: format!(
+                "no port of the {PORT_ATTEMPTS} tried is free for both TCP and UDP; last, {context}"
+            ),
+            source,
+        },
+        other @ Error::Usage(_) => other,
+    })
+}
+
 /// The sockets of an echo server.
 #[derive(Debug)]
 pub(crate) struct Listeners {
@@ -31,26 +106,13 @@ impl Listeners {
             let tcp = TcpListener::bind(addr).context(|| format!("binding TCP {addr}"))?;
             return Ok(Self { tcp, udp: bind_socket(addr, 0)? });
         }
-        // UDP first: the system keeps UDP ephemeral ports out of the ranges it
-        // excludes for UDP, whereas a TCP port taken first can fall in such a
-        // range (Hyper-V and WSL reserve some on Windows) and never bind for
-        // UDP. Another program may still hold the TCP port: try a new one.
-        let mut last_error = None;
-        for _ in 0..32 {
-            let udp = bind_socket(addr, 0)?;
-            let mut tcp_addr = addr;
-            tcp_addr.set_port(
-                udp.local_addr().context(|| "reading the UDP address".to_string())?.port(),
-            );
-            match TcpListener::bind(tcp_addr) {
-                Ok(tcp) => return Ok(Self { tcp, udp }),
-                Err(source) => {
-                    last_error =
-                        Some(Error::Io { context: format!("binding TCP {tcp_addr}"), source });
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| Error::Usage("no free port for TCP and UDP".into())))
+        let (tcp, udp) = bind_pair(
+            addr,
+            |addr| bind_socket(addr, 0),
+            |udp| Ok(udp.local_addr().context(|| "reading the UDP address".to_string())?.port()),
+            TcpListener::bind,
+        )?;
+        Ok(Self { tcp, udp })
     }
 
     /// The address both sockets listen on.
@@ -248,6 +310,140 @@ mod tests {
         for _ in 0..40 {
             let listeners = Listeners::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             assert_ne!(listeners.local_addr().unwrap().port(), 0);
+        }
+    }
+
+    /// Windows hands out UDP ports with port 0 in sequence. When the ports
+    /// after the cursor cannot take TCP, as in a range Windows excludes for
+    /// TCP only, every next port from the allocator fails too. Ports held by
+    /// TCP listeners stand in for such a range here; on a system that hands
+    /// out ports at random the test passes without reaching that case.
+    #[test]
+    fn binding_port_zero_skips_a_run_of_ports_unusable_for_tcp() {
+        let cursor = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // More ports than the 32 that the allocator was asked for before.
+        let held: Vec<TcpListener> = (1..=40u16)
+            .filter_map(|offset| cursor.checked_add(offset))
+            .filter_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+            .collect();
+        let listeners = Listeners::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = listeners.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+        assert!(held.iter().all(|l| l.local_addr().unwrap().port() != port));
+    }
+
+    /// A system that hands out UDP ports with port 0 in sequence, as Windows
+    /// does, and refuses some ports for each protocol.
+    struct FakeNet {
+        cursor: std::cell::Cell<u16>,
+        udp_refused: fn(u16) -> bool,
+        tcp_refused: fn(u16) -> bool,
+        tcp_tries: std::cell::Cell<u32>,
+    }
+
+    impl FakeNet {
+        fn new(cursor: u16, udp_refused: fn(u16) -> bool, tcp_refused: fn(u16) -> bool) -> Self {
+            let (cursor, tcp_tries) = (std::cell::Cell::new(cursor), std::cell::Cell::new(0));
+            Self { cursor, udp_refused, tcp_refused, tcp_tries }
+        }
+
+        fn bind(&self) -> Result<(u16, u16)> {
+            let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
+            bind_pair(
+                "127.0.0.1:0".parse().unwrap(),
+                |addr| {
+                    let port = match addr.port() {
+                        0 => loop {
+                            let next = self.cursor.get().checked_add(1).unwrap_or(49152);
+                            self.cursor.set(next);
+                            if !(self.udp_refused)(next) {
+                                break next;
+                            }
+                        },
+                        port if (self.udp_refused)(port) => {
+                            return Err::<u16, _>(refused()).context(|| "binding UDP".into());
+                        }
+                        port => port,
+                    };
+                    Ok(port)
+                },
+                |port| Ok(*port),
+                |addr| {
+                    self.tcp_tries.set(self.tcp_tries.get() + 1);
+                    if (self.tcp_refused)(addr.port()) { Err(refused()) } else { Ok(addr.port()) }
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn a_block_refused_for_tcp_after_the_udp_cursor_is_skipped() {
+        // Wider than any number of attempts: asking the allocator again
+        // would stay inside it.
+        let net = FakeNet::new(49_999, |_| false, |p| (50_000..51_000).contains(&p));
+        let (tcp, udp) = net.bind().unwrap();
+        assert_eq!(tcp, udp);
+        assert!(!(50_000..51_000).contains(&tcp), "port {tcp}");
+    }
+
+    #[test]
+    fn blocks_refused_for_either_protocol_are_skipped() {
+        let net = FakeNet::new(
+            53_999,
+            |p| (54_000..56_000).contains(&p),
+            |p| (56_000..58_000).contains(&p) || p % 3 == 0,
+        );
+        let (tcp, udp) = net.bind().unwrap();
+        assert_eq!(tcp, udp);
+        assert!(!(54_000..58_000).contains(&tcp) && tcp % 3 != 0, "port {tcp}");
+    }
+
+    #[test]
+    fn a_candidate_refused_for_udp_is_skipped() {
+        // The system offers 56000, which TCP refuses; the first candidate
+        // after it is refused for UDP.
+        assert_eq!(candidate_port(56_000, 1), 49_743);
+        let net = FakeNet::new(55_999, |p| p == 49_743, |p| p == 56_000);
+        let (tcp, udp) = net.bind().unwrap();
+        assert_eq!((tcp, udp), (candidate_port(56_000, 2), candidate_port(56_000, 2)));
+        assert_eq!(net.tcp_tries.get(), 2);
+    }
+
+    fn assert_no_port_error(error: &Error, last: &str) {
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        let text = error.to_string();
+        assert!(text.starts_with("no port of the 64 tried is free for both TCP and UDP"), "{text}");
+        assert!(text.contains(last), "{text}");
+    }
+
+    #[test]
+    fn no_port_free_for_tcp_is_an_error_after_bounded_attempts() {
+        let net = FakeNet::new(50_000, |_| false, |_| true);
+        assert_no_port_error(&net.bind().unwrap_err(), "binding TCP");
+        assert_eq!(net.tcp_tries.get(), u32::from(PORT_ATTEMPTS));
+    }
+
+    #[test]
+    fn no_candidate_free_for_udp_is_an_error_after_bounded_attempts() {
+        // The system's own UDP port (40001) is refused for TCP, and every
+        // candidate in the dynamic range is refused for UDP.
+        let net = FakeNet::new(40_000, |p| p >= DYNAMIC_FIRST, |_| true);
+        assert_no_port_error(&net.bind().unwrap_err(), "binding UDP");
+        assert_eq!(net.tcp_tries.get(), 1);
+    }
+
+    #[test]
+    fn candidates_cover_the_dynamic_range_and_jump_far() {
+        for first in [0u16, 1024, 40_000, 49_152, 60_000, 65_535] {
+            let ports: std::collections::BTreeSet<u16> =
+                (0..16_384).map(|attempt| candidate_port(first, attempt)).collect();
+            assert_eq!(ports.len(), 16_384, "first {first}");
+            assert_eq!(ports.first(), Some(&49_152));
+            assert_eq!(ports.last(), Some(&65_535));
+            for attempt in 1..u16::from(PORT_ATTEMPTS) {
+                let (a, b) = (candidate_port(first, attempt), candidate_port(first, attempt + 1));
+                assert!(a.abs_diff(b) >= 1_000, "{a} then {b}");
+            }
         }
     }
 
