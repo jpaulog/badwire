@@ -422,6 +422,42 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     wrote `"elevated": false` to `results.json` and nothing about elevation to stderr. It has
     not run inside the VM yet.
 
+25. **`badwire-vmtests` refuses driver tests outside a Hyper-V guest.** It is an ordinary
+    program, and anyone (an agent included) can start it on the host, where AGENTS.md forbids
+    loading a driver. Once task M0-09 implements T-DRV-1, that would load WinDivert there. So
+    each catalog entry now says whether the test loads a driver (`loads_driver`), and every
+    planned entry does by default: every test but T-SMOKE-1 diverts traffic through WinDivert
+    through the service, calls into it, or installs software with its own driver. Two are
+    marked to be safe rather than because they are known to load one: T-FILT-1 compares with
+    `WinDivertHelperEvalFilter`, a helper in `WinDivert.dll` that may not need the driver, and
+    T-COEX-1 installs a VPN client, which brings its own. Whoever implements a test can clear
+    the mark; a catalog test pins that only T-SMOKE-1 is unmarked. Before any test,
+    `badwire-vmtests` runs `%SystemRoot%\System32\reg.exe query
+    "HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters" /v VirtualMachineName /reg:64`
+    by absolute path, with a 30 s limit, and if that fails the same for `...\Guest\Parameter`
+    (Microsoft's documentation spells the key that way; Windows writes `Parameters`). The crate
+    forbids `unsafe`, so the registry API is out, and `reg.exe` is documented and present in
+    every Windows. Only the value line is read (name, `REG_SZ`, non-empty data, which may hold
+    spaces), never `reg.exe`'s messages, which Windows translates. It fails closed: a missing
+    key, an empty value, a `reg.exe` that does not start or answer all mean "not a guest", and
+    every selected test that loads a driver, implemented or not, is then `error` with the
+    reason and does not run; tests that load none still run. There is no override. The check
+    runs on every run, not only when a driver test is selected, and its outcome goes to stderr
+    (`vm/vmtests.stderr.txt`), so the smoke runs will show whether the VM has the key. On the
+    harness's side a refused planned test is a failed entry that no verdict used, so a
+    `--suite full` run fails if the VM does not show the key. Verified on this host: both keys
+    are absent (`reg.exe` exits with 1), and `badwire-vmtests --filter T-DRV` reported T-DRV-1
+    and T-DRV-2 as errors, not run, with that reason, while `--suite smoke` ran and passed
+    T-SMOKE-1. Not verified: that the VM has the key (M0-01 found `...\Virtual Machine` on the
+    host but not `Guest\Parameters`; no run since this change has read the guest).
+26. **T-SMOKE-1's UDP sender is judged by its document too.** The catalog row says every
+    `badwire-probe` run must complete (`status` `completed`, `schema_version` 1, exit code 0),
+    but the loopback part checked the UDP sender by its exit code alone. The code now matches
+    the row, rather than the row the code: the sender's document is parsed like the others
+    (`checks::udp_sender`), and its `packets_sent` must be the 1,000 the row says `udp` sends.
+    This is stricter, at no cost, and keeps one rule for every probe run. It passed on the host
+    (loopback); it has not run in the VM yet.
+
 ### The timeout and the process tree
 
 The first part ended only `powershell.exe` on a timeout. A Job Object with kill-on-close is the

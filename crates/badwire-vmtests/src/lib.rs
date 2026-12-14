@@ -5,13 +5,17 @@
 //! vm-test`. This library holds what the binary and the harness share: the catalog and how a
 //! suite and a filter select from it ([`catalog`]), the result files the binary writes
 //! ([`report`]), how the output of `badwire-probe` is judged ([`checks`]), how the binary tells
-//! whether it runs elevated ([`elevation`]) and the tests themselves ([`smoke`]). Everything
-//! here builds and is tested on every OS; only the binary refuses to run outside Windows.
+//! whether it runs elevated ([`elevation`]) and whether it runs inside a Hyper-V guest, without
+//! which it refuses every test that loads a driver ([`guest`]), and the tests themselves
+//! ([`smoke`]). Everything here builds and is tested on every OS; only the binary refuses to
+//! run outside Windows.
 
 #![forbid(unsafe_code)]
 
 pub mod catalog;
 pub mod checks;
+mod command;
 pub mod elevation;
+pub mod guest;
 pub mod report;
 pub mod smoke;

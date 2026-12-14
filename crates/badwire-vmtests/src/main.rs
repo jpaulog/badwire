@@ -7,7 +7,9 @@
 //! ```
 //!
 //! It writes `results.json` and `junit.xml` to `--out`, and each test's files to a folder named
-//! after its ID. `results.json` also says whether it ran elevated. Exit code 0 when no selected
+//! after its ID. `results.json` also says whether it ran elevated. Before any test it reads
+//! whether it runs inside a Hyper-V guest and says so on stderr; a test that loads a driver is
+//! an error, and does not run, unless it does ([`badwire_vmtests::guest`]). Exit code 0 when no selected
 //! test failed, 1 when one failed or ended in an error, 2 for a usage error. It runs only on
 //! Windows; elsewhere it builds and exits 1.
 
@@ -17,11 +19,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use badwire_vmtests::catalog::{self, Entry, Suite};
-use badwire_vmtests::elevation;
 use badwire_vmtests::report::{
     self, GuestReport, JUNIT_FILE, RESULTS_FILE, RESULTS_SCHEMA_VERSION, TestReport, TestResult,
 };
 use badwire_vmtests::smoke;
+use badwire_vmtests::{elevation, guest};
 
 const USAGE: &str = "\
 usage: badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
@@ -112,9 +114,19 @@ fn main() -> ExitCode {
         }
     };
 
+    // Read once, before any test, on every run, so stderr always shows it; it decides only
+    // whether the tests that load a driver may run.
+    let guest = guest::hyperv_guest();
+    match &guest {
+        Ok(name) => eprintln!("badwire-vmtests: inside the Hyper-V guest {name:?}"),
+        Err(why) => eprintln!(
+            "badwire-vmtests: {why}; tests that load a driver are reported as errors and not run"
+        ),
+    }
+
     let mut tests = Vec::new();
     for entry in selection.run.iter().chain(&selection.not_implemented) {
-        let report = run(entry, &probe, &out);
+        let report = report_for(entry, Some(&guest), &probe, &out);
         println!(
             "{:<8} {:<10} {:>7.1} s  {}",
             report.result.name(),
@@ -151,6 +163,17 @@ fn main() -> ExitCode {
     if results.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
+/// The report of one test: an error, without running it, if it loads a driver and `guest` does
+/// not show a Hyper-V guest ([`guest::refusal`]); otherwise what [`run`] reports.
+fn report_for(
+    entry: &Entry,
+    guest: Option<&Result<String, String>>,
+    probe: &std::path::Path,
+    out: &std::path::Path,
+) -> TestReport {
+    guest::refusal(entry, guest).unwrap_or_else(|| run(entry, probe, out))
+}
+
 /// Runs one test, or reports it skipped if it is not built yet.
 fn run(entry: &Entry, probe: &std::path::Path, out: &std::path::Path) -> TestReport {
     match entry.id {
@@ -176,6 +199,8 @@ fn sibling_probe() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn args(list: &[&str]) -> Result<Args, String> {
@@ -204,5 +229,20 @@ mod tests {
         let entry = catalog::find("T-DRV-1").unwrap();
         let report = run(entry, std::path::Path::new("x"), std::path::Path::new("y"));
         assert_eq!(report.result, TestResult::Skipped);
+        // Inside a guest, the same goes through the driver check.
+        let guest = Ok(String::from("Win11"));
+        let report = report_for(entry, Some(&guest), Path::new("x"), Path::new("y"));
+        assert_eq!(report.result, TestResult::Skipped);
+    }
+
+    #[test]
+    fn a_driver_test_outside_a_guest_is_an_error_and_does_not_run() {
+        let entry = catalog::find("T-DRV-1").unwrap();
+        let host = Err(String::from("it was not shown to run inside a Hyper-V guest"));
+        for guest in [Some(&host), None] {
+            let report = report_for(entry, guest, Path::new("x"), Path::new("y"));
+            assert_eq!(report.result, TestResult::Error);
+            assert!(report.message.unwrap_or_default().contains("loads a driver"));
+        }
     }
 }

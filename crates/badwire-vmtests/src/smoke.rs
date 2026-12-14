@@ -239,7 +239,8 @@ impl Runner<'_> {
                 "1000",
             ]),
         )?;
-        sender.finish(CLIENT_TIMEOUT)?;
+        // Like every other run, the sender's document is checked, not only its exit code.
+        checks::udp_sender(&sender.finish(CLIENT_TIMEOUT)?, UDP_PACKETS)?;
         let udp = checks::udp_receiver(
             &receiver.finish(CLIENT_TIMEOUT)?,
             UDP_PACKETS,

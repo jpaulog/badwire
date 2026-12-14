@@ -148,6 +148,16 @@ pub fn udp_receiver(text: &str, expected: u64, max_delay_ms: f64) -> Result<Stri
     ))
 }
 
+/// A `udp --role send` run: it completed and handed all `expected` packets to the system.
+pub fn udp_sender(text: &str, expected: u64) -> Result<String, CheckError> {
+    let result = parse(text, "udp")?;
+    let sent = number(&result, &["packets_sent"], "udp sender")?;
+    if sent != expected {
+        return Err(CheckError::Failed(format!("udp sender: {sent} of {expected} packets sent")));
+    }
+    Ok(format!("udp sender: {sent} packets sent"))
+}
+
 /// An `echo` server's report: it accepted at least `connections` TCP connections.
 pub fn echo(text: &str, connections: u64) -> Result<String, CheckError> {
     let result = parse(text, "echo")?;
@@ -258,6 +268,34 @@ mod tests {
         assert!(udp_receiver(&document("udp", result(999, 0, 0.5)), 1000, 100.0).is_err());
         assert!(udp_receiver(&document("udp", result(1000, 1, 0.5)), 1000, 100.0).is_err());
         assert!(udp_receiver(&document("udp", result(1000, 0, 150.0)), 1000, 100.0).is_err());
+    }
+
+    #[test]
+    fn the_udp_sender_must_complete_and_send_every_packet() {
+        let result = |sent: u64| {
+            json!({
+                "target": "127.0.0.1:5", "local": "127.0.0.1:6", "session": 7, "size": 64,
+                "requested_count": 1000, "requested_rate_pps": 1000.0, "packets_sent": sent,
+                "send_errors": 0, "first_send_error": null, "bytes_sent": sent * 64,
+                "achieved_rate_pps": 999.0,
+            })
+        };
+        assert_eq!(
+            udp_sender(&document("udp", result(1000)), 1000),
+            Ok(String::from("udp sender: 1000 packets sent"))
+        );
+        let error = udp_sender(&document("udp", result(990)), 1000).unwrap_err();
+        assert_eq!(error, CheckError::Failed(String::from("udp sender: 990 of 1000 packets sent")));
+        // Exit code 0 alone is not enough: the document must be a completed run of schema 1.
+        let mut stopped = serde_json::from_str::<Value>(&document("udp", result(1000))).unwrap();
+        stopped["status"] = json!("interrupted");
+        assert!(matches!(udp_sender(&stopped.to_string(), 1000), Err(CheckError::Malformed(_))));
+        let mut newer = serde_json::from_str::<Value>(&document("udp", result(1000))).unwrap();
+        newer["schema_version"] = json!(2);
+        assert!(matches!(udp_sender(&newer.to_string(), 1000), Err(CheckError::Malformed(_))));
+        for text in ["", "not json", &document("tcp", result(1000))] {
+            assert!(matches!(udp_sender(text, 1000), Err(CheckError::Malformed(_))), "{text}");
+        }
     }
 
     #[test]

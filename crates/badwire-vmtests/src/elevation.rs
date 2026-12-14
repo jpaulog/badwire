@@ -8,11 +8,9 @@
 //! process. The label is matched by its SID, which no translation changes, never by its name;
 //! and membership of Administrators proves nothing, since a filtered token lists it too.
 
-use std::io::Read as _;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::command::run_system32;
 
 /// The relative ID of the High mandatory level, the lowest that counts as elevated.
 pub const HIGH_INTEGRITY_RID: u32 = 12_288;
@@ -48,43 +46,11 @@ pub fn elevated() -> Result<bool, String> {
     if !cfg!(windows) {
         return Err(String::from("elevation is read on Windows only"));
     }
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let program = PathBuf::from(root).join("System32").join("whoami.exe");
-    let mut child = Command::new(&program)
-        .args(["/groups", "/fo", "csv", "/nh"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("could not start {}: {error}", program.display()))?;
-    // The output is read on a thread, so a full pipe cannot stall the wait below.
-    let reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stdout.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-    let deadline = Instant::now() + WHOAMI_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("whoami gave no answer within {} s", WHOAMI_TIMEOUT.as_secs()));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                return Err(format!("waiting for whoami: {error}"));
-            }
-        }
-    };
+    let (status, bytes) =
+        run_system32("whoami.exe", &["/groups", "/fo", "csv", "/nh"], WHOAMI_TIMEOUT)?;
     if !status.success() {
         return Err(format!("whoami /groups exited with {status}"));
     }
-    let bytes = reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
     // The output is in the console's code page; the SIDs are ASCII in every one of them.
     elevated_from_groups(&String::from_utf8_lossy(&bytes))
 }

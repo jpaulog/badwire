@@ -62,15 +62,21 @@ pub struct Entry {
     pub implemented: bool,
     /// Where its parts run.
     pub parts: Parts,
+    /// The test loads WinDivert or another driver, or may: `badwire-vmtests` runs it only
+    /// after it has shown that it runs inside a Hyper-V guest ([`crate::guest`]), so that it
+    /// never loads a driver on the host.
+    pub loads_driver: bool,
 }
 
 const FULL: &[Suite] = &[Suite::Full];
 const SMOKE: &[Suite] = &[Suite::Smoke, Suite::Full];
 const SOAK: &[Suite] = &[Suite::Soak];
 
-/// A catalog entry for a test that is not built yet.
+/// A catalog entry for a test that is not built yet. It counts as loading a driver: every
+/// planned test diverts traffic through WinDivert, calls into it, or installs software that
+/// brings its own driver, and a test that does not can say so when it is built.
 const fn planned(id: &'static str, title: &'static str, suites: &'static [Suite]) -> Entry {
-    Entry { id, title, suites, implemented: false, parts: Parts::Guest }
+    Entry { id, title, suites, implemented: false, parts: Parts::Guest, loads_driver: true }
 }
 
 /// The VM test catalog of section 12, in its order.
@@ -82,6 +88,7 @@ pub const CATALOG: &[Entry] = &[
         suites: SMOKE,
         implemented: true,
         parts: Parts::GuestAndHost,
+        loads_driver: false,
     },
     planned("T-DRV-1", "Driver loads, reports its version, unloads on uninstall", FULL),
     planned("T-DRV-2", "Driver load with the Windows Driver Policy enforcing", FULL),
@@ -274,6 +281,16 @@ mod tests {
     fn a_filter_that_could_change_a_command_line_is_refused() {
         for bad in ["", "T-SMOKE-1 --out C:\\", "T&calc", "T'x", &"T".repeat(33)] {
             assert!(matches!(select(None, Some(bad)), Err(SelectError::BadFilter(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_test_but_the_smoke_test_loads_a_driver() {
+        let without: Vec<&str> =
+            CATALOG.iter().filter(|entry| !entry.loads_driver).map(|entry| entry.id).collect();
+        assert_eq!(without, ["T-SMOKE-1"]);
+        for id in ["T-DRV-1", "T-DRV-2", "T-FILT-1", "T-PASS-1", "T-COEX-1", "T-GW-1"] {
+            assert!(find(id).is_some_and(|entry| entry.loads_driver), "{id}");
         }
     }
 
