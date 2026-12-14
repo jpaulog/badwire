@@ -5,12 +5,11 @@
 //! The full fix for ending a tree is a Windows Job Object with kill-on-close, assigned before the
 //! child runs. The standard library has no Job Object API and xtask forbids `unsafe` code. A
 //! crate that wraps the API could only assign the job after `spawn` returns, so a grandchild
-//! started in that moment would escape it, and it would add a large dependency. So [`kill_tree`] ends the child first and then every process whose parent chain leads back to
-//! it and that was created after it, found with `Get-CimInstance Win32_Process`. The open handle
-//! that [`Child`] holds keeps the child's process ID from being reused meanwhile, and the
-//! creation-time check keeps an older, unrelated process that once had a parent with the same ID
-//! out of the tree. A descendant whose own parent already ended cannot be traced to the child;
-//! that gap is recorded in `docs/findings/vm-harness.md`.
+//! started in that moment would escape it, and it would add a large dependency. So [`kill_tree`]
+//! ends the child first and then the processes that a listing of `Win32_Process` shows as its
+//! descendants. A process ID alone never decides anything, because Windows reuses the ID of a
+//! process that ended: [`kill_tree_script`] says what is checked instead, what that guarantees
+//! and what it does not. The gaps are also recorded in `docs/findings/vm-harness.md`.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -127,10 +126,13 @@ fn program_name(command: &Command) -> String {
     PathBuf::from(command.get_program()).display().to_string()
 }
 
-/// Ends `child`, then every process it started, directly or through others, that still runs.
+/// Ends `child`, then the processes it started, directly or through others, that still run and
+/// that [`kill_tree_script`] can trace to it; that function's documentation says which those
+/// are and what is not guaranteed.
 ///
-/// `started` is when `child` was started; a process created before it is never ended. Errors
-/// are ignored: this runs only after something already failed, and the caller reports that.
+/// `started` is when `child` was started; a process created more than a second before it is
+/// never ended. Errors are ignored: this runs only after something already failed, and the
+/// caller reports that.
 pub(crate) fn kill_tree(child: &mut Child, started: SystemTime) {
     let root = child.id();
     // Ending the child first stops it from starting more. Its process ID stays reserved while
@@ -163,35 +165,108 @@ pub(crate) fn kill_tree(child: &mut Child, started: SystemTime) {
     let _ = child.wait();
 }
 
-/// The script that ends the descendants of process `root`, created at or after `since_ms`
-/// (milliseconds since the Unix epoch). A process counts as a descendant only if it was created
-/// no earlier than its parent, so a reused process ID cannot pull in an unrelated process.
+/// How far the creation time `Win32_Process` lists may be from the one read through a handle
+/// on the same process: the listing rounds to microseconds. In 100 ns ticks, so 1 ms.
+const CREATION_TOLERANCE_TICKS: u32 = 10_000;
+
+/// PowerShell: `Select-BadwireTree` walks a process listing down from `$root` and writes the
+/// process ID of each descendant it accepts. `$all` is the listing: objects with `ProcessId`,
+/// `ParentProcessId` and `CreationDate`. `$since` is the creation time to assume for `$root`.
+/// `$holds` is asked, for each candidate, whether the process that holds the candidate's
+/// process ID now is the listed one; a candidate it refuses is neither written nor followed.
+const SELECT_TREE: &str = r#"function Select-BadwireTree {
+    param($all, [int]$root, [datetime]$since, [scriptblock]$holds)
+    $created = @{}
+    $created[$root] = $since
+    $queue = New-Object System.Collections.Generic.Queue[int]
+    $queue.Enqueue($root)
+    while ($queue.Count -gt 0) {
+        $parent = $queue.Dequeue()
+        foreach ($process in $all) {
+            $id = [int]$process.ProcessId
+            if ([int]$process.ParentProcessId -ne $parent -or $id -eq $root -or $created.ContainsKey($id)) { continue }
+            if ($null -eq $process.CreationDate) { continue }
+            $when = $process.CreationDate.ToUniversalTime()
+            if ($when -lt $created[$parent]) { continue }
+            if (-not (& $holds $id $when)) { continue }
+            $created[$id] = $when
+            $id
+            $queue.Enqueue($id)
+        }
+    }
+}
+"#;
+
+/// PowerShell: `$holds`, the check [`SELECT_TREE`] asks, against the live system. It opens a
+/// handle on the process that has the ID now and reads the creation time through that handle.
+/// If the time is the listed one, the handle is kept in `$held` and the answer is true. Reading
+/// `Handle` makes the `Process` object open the process and keep the handle (checked on Windows
+/// PowerShell 5.1 by a test), and Windows does not give a process ID to another process while a
+/// handle on its process is open.
+fn holds_script() -> String {
+    format!(
+        r#"$held = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
+$holds = {{
+    param($id, $when)
+    $process = $null
+    try {{
+        $process = [System.Diagnostics.Process]::GetProcessById([int]$id)
+        $null = $process.Handle
+        $started = $process.StartTime.ToUniversalTime()
+        if ([Math]::Abs(($started - $when).Ticks) -le {CREATION_TOLERANCE_TICKS}) {{
+            $held.Add($process)
+            return $true
+        }}
+    }} catch {{ }}
+    if ($null -ne $process) {{ $process.Dispose() }}
+    return $false
+}}
+"#
+    )
+}
+
+/// The script that ends the descendants of process `root`, taking `since_ms` (milliseconds
+/// since the Unix epoch) as the creation time of `root`.
+///
+/// It lists `Win32_Process` once and walks down from `root`. A listed process is taken as a
+/// descendant, and its own children are looked at, only if all of this holds:
+///
+/// - its parent ID is that of `root` or of a process already taken;
+/// - it was created no earlier than that parent, so a child left behind by an earlier holder of
+///   the parent's ID is out;
+/// - after the listing, a handle opened on the process that holds its ID shows the listed
+///   creation time, so it is the listed process and not a later holder of its ID.
+///
+/// The handle stays open until the script ends, which keeps the ID from being reused. A process
+/// taken this way therefore held its ID from its creation until after the listing, so every
+/// listed process that names it as parent and is no older than it is its child: a process that
+/// reused the ID of a tree member that ended, and that process's children, are never followed.
+/// Each process is ended through its held handle, never by process ID, so a process that took
+/// over an ID between the listing and the kill cannot be hit either.
+///
+/// What this does not guarantee:
+///
+/// - `root` itself has ended when the script runs, so its creation time is not read but taken
+///   as `since_ms`, which [`kill_tree`] sets one second before it started the child (process
+///   creation times come from a coarser clock than `SystemTime`). The caller's open [`Child`]
+///   handle reserves `root`'s ID from then on, but a process that an earlier holder of that ID
+///   created within that one second, and that still runs, would be taken for a child and ended.
+/// - Not every descendant is found. One whose parent has ended is not traced (its parent's ID
+///   proves nothing any more), nor is one created after the listing, nor one whose process the
+///   caller may not open with full access.
+/// - A step of the wall clock between two creations can hide a descendant, since creation times
+///   are compared. It cannot add a process to the tree other than as described for `root`.
 pub(crate) fn kill_tree_script(root: u32, since_ms: u128) -> String {
     format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
-$root = [int]{root}
+{SELECT_TREE}{holds}$root = [int]{root}
 $since = [DateTimeOffset]::FromUnixTimeMilliseconds([long]{since_ms}).UtcDateTime
 $all = @(Get-CimInstance -ClassName Win32_Process)
-$created = @{{}}
-$created[$root] = $since
-$queue = New-Object System.Collections.Generic.Queue[int]
-$queue.Enqueue($root)
-$found = New-Object System.Collections.Generic.List[int]
-while ($queue.Count -gt 0) {{
-    $parent = $queue.Dequeue()
-    foreach ($process in $all) {{
-        $id = [int]$process.ProcessId
-        if ([int]$process.ParentProcessId -ne $parent -or $id -eq $root -or $created.ContainsKey($id)) {{ continue }}
-        if ($null -eq $process.CreationDate) {{ continue }}
-        $when = $process.CreationDate.ToUniversalTime()
-        if ($when -lt $created[$parent]) {{ continue }}
-        $created[$id] = $when
-        $found.Add($id)
-        $queue.Enqueue($id)
-    }}
-}}
-foreach ($id in $found) {{ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }}
-"#
+$null = @(Select-BadwireTree $all $root $since $holds)
+foreach ($process in $held) {{ try {{ $process.Kill() }} catch {{ }} }}
+foreach ($process in $held) {{ $process.Dispose() }}
+"#,
+        holds = holds_script()
     )
 }
 
@@ -259,19 +334,133 @@ mod tests {
     }
 
     #[test]
-    fn the_kill_script_checks_creation_times_and_never_names_the_root_to_stop() {
+    fn the_kill_script_checks_creation_times_and_ends_processes_only_through_held_handles() {
         let script = kill_tree_script(4242, 1_700_000_000_000);
         assert!(script.contains("$root = [int]4242"));
         assert!(script.contains("FromUnixTimeMilliseconds([long]1700000000000)"));
         assert!(script.contains("$when -lt $created[$parent]"));
         assert!(script.contains("$id -eq $root"));
-        assert_eq!(script.matches("Stop-Process").count(), 1);
+        // A candidate is refused before it is recorded, written or followed.
+        let asked = script.find("if (-not (& $holds $id $when)) { continue }").unwrap();
+        let recorded = script.find("$created[$id] = $when").unwrap();
+        let followed = script.find("$queue.Enqueue($id)").unwrap();
+        assert!(asked < recorded && recorded < followed);
+        // The handle is opened before the creation time is read through it, and nothing is
+        // ended by process ID.
+        let opened = script.find("$null = $process.Handle").unwrap();
+        let read = script.find("$process.StartTime").unwrap();
+        assert!(opened < read);
+        assert!(
+            script.contains("foreach ($process in $held) { try { $process.Kill() } catch { } }")
+        );
+        assert_eq!(script.matches(".Kill()").count(), 1);
+        for word in ["Stop-Process", "taskkill", "Terminate"] {
+            assert!(!script.contains(word), "{word}");
+        }
     }
 
     /// These start real processes on the host. They need no Hyper-V and change nothing.
     #[cfg(windows)]
     mod windows {
         use super::*;
+
+        /// Runs `script` in the real Windows PowerShell and returns its trimmed output.
+        fn powershell(script: &str) -> String {
+            let mut command = Command::new(windows_powershell());
+            command.args(powershell_args()).arg(crate::powershell::encode_command(script));
+            let ran = run_bounded(&mut command, Duration::from_secs(60), 64 * 1024).unwrap();
+            assert_eq!(ran.ended, Ended::Exited { code: Some(0) }, "{}", ran.stderr.text());
+            ran.stdout.text().trim().to_owned()
+        }
+
+        /// The walk, run by the real PowerShell over a made-up listing. `$current` says which
+        /// creation time the process that holds each ID has now.
+        fn selected(listing: &[(u32, u32, i64)], current: &[(u32, i64)]) -> String {
+            let base = 1_700_000_000_000_i64;
+            let rows: Vec<String> = listing
+                .iter()
+                .map(|(id, parent, at)| {
+                    format!(
+                        "[pscustomobject]@{{ ProcessId = [uint32]{id}; ParentProcessId = \
+                         [uint32]{parent}; CreationDate = \
+                         [DateTimeOffset]::FromUnixTimeMilliseconds({}).LocalDateTime }}",
+                        base + at
+                    )
+                })
+                .collect();
+            let holders: Vec<String> = current
+                .iter()
+                .map(|(id, at)| format!("$current[{id}] = [long]{}", base + at))
+                .collect();
+            let script = format!(
+                "{SELECT_TREE}\n$all = @({})\n$current = @{{}}\n{}\n$holds = {{ param($id, $when)\n\
+                 $current.ContainsKey($id) -and \
+                 [DateTimeOffset]::FromUnixTimeMilliseconds($current[$id]).UtcDateTime -eq $when }}\n\
+                 $since = [DateTimeOffset]::FromUnixTimeMilliseconds({base}).UtcDateTime\n\
+                 @(Select-BadwireTree $all 100 $since $holds) -join ','",
+                rows.join(", "),
+                holders.join("\n"),
+            );
+            powershell(&script)
+        }
+
+        #[test]
+        fn the_walk_follows_children_and_grandchildren_but_not_older_processes() {
+            let listing = [
+                (100, 1, 0),      // the root, if it is still listed
+                (10, 100, 10),    // a child
+                (11, 10, 20),     // a grandchild
+                (12, 100, -5000), // left by an earlier holder of the root's ID
+                (40, 10, 5),      // left by an earlier holder of the child's ID
+                (50, 999, 30),    // unrelated
+            ];
+            let current = [(10, 10), (11, 20), (12, -5000), (40, 5), (50, 30)];
+            assert_eq!(selected(&listing, &current), "10,11");
+        }
+
+        /// Tree member 20 ended and an unrelated process took its ID and started 21: 21 names
+        /// 20 as its parent and is younger than the member was, and must still not be followed.
+        #[test]
+        fn the_walk_does_not_follow_a_parent_id_that_another_process_holds_now() {
+            let listing = [(10, 100, 10), (20, 100, 30), (21, 20, 600), (22, 21, 700)];
+            let reused = [(10, 10), (20, 500), (21, 600), (22, 700)];
+            assert_eq!(selected(&listing, &reused), "10");
+            // With the listed process still holding the ID, the same listing is one tree.
+            let same = [(10, 10), (20, 30), (21, 600), (22, 700)];
+            assert_eq!(selected(&listing, &same), "10,20,21,22");
+            // A member that ended and whose ID nobody holds: its children are not traced.
+            let gone = [(10, 10), (21, 600), (22, 700)];
+            assert_eq!(selected(&listing, &gone), "10");
+        }
+
+        /// The real `$holds`: it accepts a running process only with its own creation time, and
+        /// then keeps a handle on it, through which the process is ended.
+        #[test]
+        fn a_process_is_held_only_when_its_creation_time_matches() {
+            let script = format!(
+                "{}{}",
+                holds_script(),
+                r"$info = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 120 127.0.0.1'
+$info.UseShellExecute = $false
+$info.RedirectStandardOutput = $true
+$owner = [System.Diagnostics.Process]::Start($info)
+try {
+    $listed = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $owner.Id)
+    $when = $listed.CreationDate.ToUniversalTime()
+    $other = [bool](& $holds $owner.Id $when.AddSeconds(2))
+    $none = $held.Count
+    $same = [bool](& $holds $owner.Id $when)
+    $flag = [System.Diagnostics.Process].GetField('haveProcessHandle', 'NonPublic,Instance')
+    $kept = if ($null -eq $flag) { 'unknown' } else { [string]$flag.GetValue($held[0]) }
+    foreach ($process in $held) { $process.Kill() }
+    $ended = $owner.WaitForExit(30000)
+    ($other, $none, $same, $held.Count, $kept, $ended) -join ','
+} finally {
+    if (-not $owner.HasExited) { $owner.Kill() }
+}"
+            );
+            assert_eq!(powershell(&script), "False,0,True,1,True,True");
+        }
 
         /// Starts PowerShell, which starts `ping.exe` and writes its process ID to a file, then
         /// sleeps; the run times out and the grandchild must be gone afterwards.

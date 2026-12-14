@@ -167,10 +167,13 @@ pub(crate) struct Linked {
 }
 
 /// Restores the checkpoint named `checkpoint` of the VM with ID `vm_id`. The one checkpoint of
-/// that name is found first, by listing and comparing names, never by a wildcard pattern; only
-/// then is the VM turned off if it runs or is paused (the restore discards its state anyway), so
-/// a missing checkpoint leaves the VM as it was.
-pub(crate) fn restore(vm_id: &str, checkpoint: &str) -> Script {
+/// that name is found first, by listing and comparing names, never by a wildcard pattern, and
+/// its ID must be `checkpoint_id`, the ID of the checkpoint whose type and saved state the setup
+/// check read: a checkpoint removed and taken again under the same name since then is another
+/// checkpoint, which nothing has checked. Only then is the VM turned off if it runs or is
+/// paused (the restore discards its state anyway), so a missing or changed checkpoint leaves the
+/// VM as it was.
+pub(crate) fn restore(vm_id: &str, checkpoint: &str, checkpoint_id: &str) -> Script {
     let body = format!(
         r#"Import-Module -Name 'Hyper-V'
 $vm = Get-VM -Id ([guid]{id})
@@ -181,6 +184,9 @@ if (@('Running', 'Paused', 'Off', 'Saved') -notcontains $before) {{
 $name = {checkpoint}
 $matching = @(foreach ($snapshot in @(Get-VMSnapshot -VM $vm)) {{ if ($snapshot.Name -eq $name) {{ $snapshot }} }})
 if ($matching.Count -ne 1) {{ throw ('Expected one checkpoint named ' + $name + ', found ' + $matching.Count + '; the VM was left as it was.') }}
+if ([guid][string]$matching[0].Id -ne [guid]{checkpoint_id}) {{
+    throw ('The checkpoint named ' + $name + ' now has the ID ' + [string]$matching[0].Id + ', not ' + {checkpoint_id} + ': the checkpoint changed since the check; the VM was left as it was.')
+}}
 $turnedOff = $false
 try {{
     if ($before -eq 'Running' -or $before -eq 'Paused') {{
@@ -202,7 +208,8 @@ $vm = Get-VM -Id ([guid]{id})
     automatic_checkpoints = [bool]$vm.AutomaticCheckpointsEnabled
 }}"#,
         id = quote(vm_id),
-        checkpoint = quote(checkpoint)
+        checkpoint = quote(checkpoint),
+        checkpoint_id = quote(checkpoint_id)
     );
     Script { name: "restore", body, timeout: RESTORE_TIMEOUT }
 }
@@ -548,6 +555,7 @@ mod tests {
     use super::*;
 
     const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    const CHECKPOINT_ID: &str = "8c659387-1111-2222-3333-444455556666";
 
     fn sample_launch() -> Launch {
         Launch {
@@ -616,7 +624,7 @@ mod tests {
 
     #[test]
     fn host_scripts_find_the_vm_by_id_and_the_checkpoint_by_comparing_names() {
-        let script = restore(VM_ID, "it's");
+        let script = restore(VM_ID, "it's", CHECKPOINT_ID);
         assert!(script.body.contains(&format!("Get-VM -Id ([guid]'{VM_ID}')")));
         assert!(script.body.contains("$name = 'it''s'"));
         assert!(script.body.contains("if ($snapshot.Name -eq $name)"));
@@ -627,13 +635,24 @@ mod tests {
         let after = ping.body.find("$after = ").unwrap();
         assert!(before < clock && clock < after, "only the clock call is bracketed");
         assert!(ping.body.find("Get-CimInstance").unwrap() < before);
-        // The checkpoint is confirmed before the VM is turned off.
+        // The checkpoint is confirmed, by name and then by ID, before the VM is turned off.
         let found = script.body.find("$matching.Count -ne 1").unwrap();
+        let same = script
+            .body
+            .find(&format!("if ([guid][string]$matching[0].Id -ne [guid]'{CHECKPOINT_ID}') {{"))
+            .unwrap();
+        let refused = script
+            .body
+            .find("the checkpoint changed since the check; the VM was left as it was.")
+            .unwrap();
         let turned_off = script.body.find("Stop-VM").unwrap();
-        assert!(found < turned_off);
+        let restored = script.body.find("Restore-VMCheckpoint").unwrap();
+        assert!(found < same && same < refused && refused < turned_off && turned_off < restored);
+        assert_eq!(script.body.matches("Stop-VM").count(), 1);
+        assert_eq!(script.body.matches("Restore-VMCheckpoint").count(), 1);
         let start = start(VM_ID);
         assert!(start.body.contains("if ($vm.AutomaticCheckpointsEnabled)"));
-        for script in [restore(VM_ID, "clean"), start] {
+        for script in [restore(VM_ID, "clean", CHECKPOINT_ID), start] {
             assert!(!script.body.contains("Credential"), "{}", script.name);
             for word in [
                 "Set-Net",
@@ -715,7 +734,7 @@ mod tests {
             let local = Ipv4Addr::new(192, 168, 77, 2);
             let remote = Ipv4Addr::new(192, 168, 77, 1);
             let scripts = [
-                restore(VM_ID, "clean"),
+                restore(VM_ID, "clean", CHECKPOINT_ID),
                 start(VM_ID),
                 ping(VM_ID, "badwire-vm"),
                 prepare(

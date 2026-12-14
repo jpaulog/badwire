@@ -643,13 +643,28 @@ fn on_default_switch(adapter: &AdapterInfo) -> bool {
     }
 }
 
+/// The checkpoints of `vm` named `name`.
+fn checkpoints_named<'a>(vm: &'a VmInfo, name: &str) -> Vec<&'a vm_scripts::CheckpointInfo> {
+    vm.checkpoints.iter().filter(|checkpoint| same_name(&checkpoint.name, name)).collect()
+}
+
+/// The ID of the one checkpoint of `vm` named `name`: the checkpoint that the `Checkpoint`
+/// check judged. `None` if there is not exactly one, or if its ID is not a GUID. `vm-test`
+/// hands the ID to its restore, which refuses any other checkpoint of that name.
+pub(crate) fn checkpoint_id(vm: &VmInfo, name: &str) -> Option<String> {
+    match checkpoints_named(vm, name).as_slice() {
+        [one] if is_guid(&one.id) => Some(one.id.clone()),
+        _ => None,
+    }
+}
+
 /// Whether the checkpoint exists, is Standard and holds the running VM's state.
 ///
 /// A production checkpoint, or a standard one taken while the VM was off, holds no saved state,
 /// and restoring it returns a VM that is off; section 12 needs one that resumes in seconds.
 fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
     let take_it = format!("With the VM set up, {}", retake_checkpoint(&vm.name, name));
-    let matching: Vec<_> = vm.checkpoints.iter().filter(|c| same_name(&c.name, name)).collect();
+    let matching = checkpoints_named(vm, name);
     let checkpoint = match matching.as_slice() {
         [] => {
             return Outcome::not_ok(

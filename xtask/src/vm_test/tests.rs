@@ -119,6 +119,10 @@ struct FakeHost {
     probes: RefCell<VecDeque<ProbeRun>>,
     probe_calls: RefCell<Vec<Vec<String>>>,
     built: Cell<bool>,
+    /// `latest` cannot be made.
+    link_fails: Cell<bool>,
+    /// `latest` cannot be removed.
+    remove_fails: Cell<bool>,
 }
 
 impl Host for FakeHost {
@@ -153,8 +157,24 @@ impl Host for FakeHost {
     }
 
     fn link_latest(&self, root: &Path, run: &Path) -> Result<&'static str, String> {
-        remove_latest(&root.join("latest"))?;
+        self.remove_latest(root)?;
+        if self.link_fails.get() {
+            // As a copy that stops part-way would: something of this run is left behind.
+            fs::create_dir_all(root.join("latest")).unwrap();
+            fs::write(root.join("latest").join("harness.log"), "part of this run").unwrap();
+            return Err(String::from("could not copy summary.json: the disk is full"));
+        }
         copy_dir(run, &root.join("latest")).map(|()| "copy")
+    }
+
+    fn remove_latest(&self, root: &Path) -> Result<(), String> {
+        if self.remove_fails.get() {
+            return Err(format!(
+                "could not remove {}: Access is denied.",
+                root.join("latest").display()
+            ));
+        }
+        remove_latest(&root.join("latest"))
     }
 }
 
@@ -359,6 +379,8 @@ impl Bench {
             probes: RefCell::new(vec![connect_ok(), tcp_ok()].into()),
             probe_calls: RefCell::new(Vec::new()),
             built: Cell::new(false),
+            link_fails: Cell::new(false),
+            remove_fails: Cell::new(false),
         };
         Self { runner, host, root, dir }
     }
@@ -1245,4 +1267,294 @@ fn a_run_whose_files_cannot_be_written_fails_and_clears_latest() {
     assert!(summary.reason.as_deref().unwrap().starts_with("junit.xml could not be written"));
     assert!(latest.starts_with("latest was removed"), "{latest}");
     assert!(!bench.root.join("latest").exists());
+}
+
+#[test]
+fn exit_code_1_with_results_that_hold_no_failure_fails_the_run() {
+    // badwire-vmtests wrote results.json, then failed (junit.xml could not be written, say)
+    // and exited with 1: the results say passed, the exit code says otherwise.
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "1\r\n" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    let summary = bench.smoke();
+    assert!(!summary.passed(), "{summary:#?}");
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with(
+            "badwire-vmtests exited with 1, but vm/results.json holds no failed or errored test"
+        ),
+        "{reason}"
+    );
+    assert!(reason.contains("vm/vmtests.stderr.txt"), "{reason}");
+
+    // Exit code 1 with a failed test in the results is the normal way to fail: no reason.
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "1\r\n" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        guest_results("failed"),
+    );
+    let summary = bench.smoke();
+    assert!(!summary.passed());
+    assert_eq!(summary.reason, None);
+    assert_eq!(smoke_test(&summary).result, TestResult::Failed);
+
+    // The mismatch is judged on the guest's results alone: a failed part on the host does not
+    // explain an exit code of 1 in the guest.
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "1" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    *bench.host.probes.borrow_mut() = VecDeque::new();
+    let summary = bench.smoke();
+    assert_eq!(smoke_test(&summary).result, TestResult::Error);
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("badwire-vmtests exited with 1, but"), "{reason}");
+
+    // Exit code 0 with results that hold a failure is not trusted either way: the test fails.
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        guest_results("failed"),
+    );
+    assert!(!bench.smoke().passed());
+}
+
+/// The `$since` value of the `collect` script, in milliseconds since the Unix epoch.
+fn collected_since(bench: &Bench) -> i64 {
+    let calls = bench.runner.calls.borrow();
+    let collect = calls.iter().find(|script| script.name == "collect").unwrap();
+    let line = collect.body.lines().find(|line| line.starts_with("$since = [long]")).unwrap();
+    line.trim_start_matches("$since = [long]").parse().unwrap()
+}
+
+#[test]
+fn the_event_log_excerpt_starts_five_minutes_before_the_earlier_clock() {
+    // The restored guest wakes an hour behind the host: the excerpt starts 5 minutes before
+    // the guest's first clock reading, or its events since the restore would be left out.
+    let bench = Bench::healthy();
+    let guest_ms = BASE_MS - 3_600_000;
+    bench.runner.set(
+        "ping",
+        vec![
+            Answer::Json(ping(guest_ms, true)),
+            // Later readings do not move the start.
+            Answer::Json(ping(guest_ms - 86_400_000, true)),
+        ],
+    );
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert_eq!(collected_since(&bench), guest_ms - 5 * 60 * 1000);
+
+    // A guest that is ahead of the host: 5 minutes before the restore, by the host's clock.
+    let bench = Bench::healthy();
+    bench.runner.set("ping", vec![Answer::Json(ping(BASE_MS + 86_400_000, true))]);
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+    // Every fake call takes 1 s of the virtual clock, and nothing else does before the restore.
+    let before_restore = bench.runner.names().iter().position(|name| *name == "restore").unwrap();
+    let restored_ms = BASE_MS + 1000 * i64::try_from(before_restore).unwrap();
+    assert_eq!(collected_since(&bench), restored_ms - 5 * 60 * 1000);
+}
+
+/// The ID of the checkpoint `clean` in [`vm`].
+const CHECKPOINT_ID: &str = "11111111-2222-3333-4444-555555555555";
+
+#[test]
+fn every_restore_takes_only_the_checkpoint_that_was_checked() {
+    // The first restore and the watchdog's both name the ID the setup check read.
+    let bench = Bench::healthy();
+    bench
+        .runner
+        .set("poll", vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })]);
+    let summary = bench.smoke();
+    assert!(step(&summary, "check").detail.ends_with(&format!("has the ID {CHECKPOINT_ID}")));
+    let calls = bench.runner.calls.borrow();
+    let restores: Vec<&Script> = calls.iter().filter(|script| script.name == "restore").collect();
+    assert_eq!(restores.len(), 2);
+    for restore in restores {
+        let check = format!("if ([guid][string]$matching[0].Id -ne [guid]'{CHECKPOINT_ID}')");
+        assert!(restore.body.contains(&check), "{}", restore.body);
+    }
+}
+
+#[test]
+fn a_checkpoint_that_changed_since_the_check_stops_the_run() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "restore",
+        vec![Answer::Throw(
+            "The checkpoint named clean now has the ID 9, not 1: the checkpoint changed since \
+             the check; the VM was left as it was.",
+        )],
+    );
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("restoring 'clean' failed: The checkpoint named clean"), "{reason}");
+    assert!(reason.ends_with("the VM was left as it was."), "{reason}");
+    assert_eq!(bench.runner.count("start"), 0);
+}
+
+#[test]
+fn a_checkpoint_without_a_usable_id_is_refused_before_the_build() {
+    for id in ["", "not-a-guid"] {
+        let bench = Bench::healthy();
+        let mut odd = vm("Running");
+        odd["vms"][0]["checkpoints"][0]["id"] = json!(id);
+        bench.runner.json("vm", odd);
+        let summary = bench.smoke();
+        assert_nothing_changed(&bench, &summary);
+        let reason = summary.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.starts_with("the ID of the checkpoint 'clean' could not be read"),
+            "{reason}"
+        );
+        assert!(!bench.host.built.get());
+    }
+}
+
+/// An older run and a `latest` that shows it, under `root`.
+fn older_latest(root: &Path) {
+    let old = root.join("older-run");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("summary.json"), "older, passed").unwrap();
+    copy_dir(&old, &root.join("latest")).unwrap();
+}
+
+#[test]
+fn latest_is_removed_as_soon_as_the_run_has_its_folder() {
+    let root = temp_dir("open-run");
+    older_latest(&root);
+    let (dir, stale) = open_run(&root, BASE_MS).unwrap();
+    assert_eq!(stale, None);
+    assert!(dir.is_dir());
+    assert!(dir.ends_with("2026-12-14T15-04-05Z"));
+    // Nothing of the run exists yet, and `latest` is gone: a run that is interrupted from here
+    // on leaves no `latest`, not the older run's.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(fs::symlink_metadata(root.join("latest")).is_err());
+    assert_eq!(
+        fs::read_to_string(root.join("older-run").join("summary.json")).unwrap(),
+        "older, passed",
+        "the older run itself is kept"
+    );
+    // With no `latest` there is nothing to remove, and that is not an error.
+    let (_, stale) = open_run(&root, BASE_MS).unwrap();
+    assert_eq!(stale, None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A junction to an older run goes too, and only the junction.
+#[cfg(windows)]
+#[test]
+fn a_latest_that_is_a_junction_is_removed_when_a_run_opens() {
+    let root = temp_dir("open-run-junction");
+    let old = root.join("older-run");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("summary.json"), "older, passed").unwrap();
+    assert_eq!(link_latest(&WindowsPowerShell::new(), &root, &old), Ok("junction"));
+    let (_, stale) = open_run(&root, BASE_MS).unwrap();
+    assert_eq!(stale, None);
+    assert!(fs::symlink_metadata(root.join("latest")).is_err());
+    assert_eq!(fs::read_to_string(old.join("summary.json")).unwrap(), "older, passed");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_latest_that_cannot_be_made_is_removed_and_reported_as_absent() {
+    let bench = Bench::healthy();
+    let mut summary = bench.smoke();
+    bench.host.link_fails.set(true);
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert_eq!(
+        latest,
+        "there is no latest: it could not be made (could not copy summary.json: the disk is full)"
+    );
+    assert!(!bench.root.join("latest").exists(), "the part of a copy is removed");
+    assert!(bench.dir.join("summary.json").is_file(), "the run's own files are complete");
+}
+
+#[test]
+fn a_latest_that_can_be_neither_made_nor_removed_is_reported_as_stale() {
+    // An older run's `latest` that cannot be removed: the run cannot replace it.
+    let bench = Bench::healthy();
+    older_latest(&bench.root);
+    let mut summary = bench.smoke();
+    bench.host.remove_fails.set(true);
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(latest.starts_with("latest is STALE: "), "{latest}");
+    assert!(latest.contains("do not read it as this run's result"), "{latest}");
+    assert!(latest.contains("it could not be made (could not remove"), "{latest}");
+    assert!(latest.contains("Access is denied."), "{latest}");
+    assert_eq!(
+        fs::read_to_string(bench.root.join("latest").join("summary.json")).unwrap(),
+        "older, passed"
+    );
+    // The one-screen summary ends with it, in full.
+    let screen = render(&summary, &bench.dir, &latest);
+    assert!(screen.ends_with(&latest), "{screen}");
+
+    // The run's files could not be written and `latest` could not be removed: stale too, and
+    // nothing claims that it was removed.
+    let bench = Bench::healthy();
+    older_latest(&bench.root);
+    let mut summary = bench.smoke();
+    bench.host.remove_fails.set(true);
+    let missing = bench.root.join("no-such-run");
+    let latest = finish(&bench.host, &bench.root, &missing, &mut summary);
+    assert!(!summary.passed());
+    assert!(latest.starts_with("latest is STALE: "), "{latest}");
+    assert!(latest.contains("this run's files are incomplete, and could not remove"), "{latest}");
+    assert!(!latest.contains("was removed"), "{latest}");
+}
+
+#[test]
+fn control_characters_never_reach_the_terminal() {
+    assert_eq!(scrub("plain text, 'quoted' \u{e9}\u{4e16}"), "plain text, 'quoted' \u{e9}\u{4e16}");
+    // ESC, BEL, CR, LF, TAB, NUL, DEL and the C1 controls, of which U+009B starts an escape
+    // sequence by itself.
+    assert_eq!(
+        scrub("a\u{1b}[2J\u{7}b\rc\nd\te\u{0}f\u{7f}g\u{9b}31mh\u{85}i"),
+        "a [2J b c d e f g 31mh i"
+    );
+    assert!(!scrub("\u{1b}]0;title\u{7}\u{9c}").chars().any(char::is_control));
+    // Several lines keep their line breaks and nothing else.
+    assert_eq!(
+        scrub_lines("ok  VM\r\n\u{1b}[1mmissing\u{1b}[0m\tx\rmore\n"),
+        "ok  VM\n [1mmissing [0m x more"
+    );
+    assert_eq!(scrub_lines(""), "");
+
+    // The guest's build number is printed on the one-screen summary.
+    let bench = Bench::healthy();
+    let mut hostile = ping(BASE_MS, true);
+    hostile["build"] = json!("26100\u{1b}[2J\u{1b}[H\u{9b}31mPASSED\r\n");
+    bench.runner.json("ping", hostile);
+    let summary = bench.smoke();
+    assert!(summary.windows_build.as_deref().unwrap().contains('\u{1b}'), "kept as it came");
+    let screen = render(&summary, &bench.dir, "latest: x (copy)");
+    assert!(screen.lines().next().unwrap().ends_with("Windows build 26100 [2J [H 31mPASSED  "));
+    assert!(!screen.chars().any(|c| c.is_control() && c != '\n'), "{screen:?}");
+    // Every line the run printed went through the same filter.
+    let log = fs::read_to_string(bench.dir.join("harness.log")).unwrap();
+    assert!(!log.chars().any(|c| c.is_control() && c != '\n'), "{log:?}");
 }
