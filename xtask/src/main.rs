@@ -5,6 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
+mod powershell;
+mod vm_scripts;
+mod vm_setup;
+
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "\
@@ -14,7 +19,9 @@ Usage: cargo xtask <command>
 
 Commands:
   check-deps   Fail if badwire-gui depends on badwire-core or badwire-divert
-  vm-setup     Check the Hyper-V test VM (not implemented yet: task M0-08)
+  vm-setup --check
+               Report whether the Hyper-V test VM in xtask.toml is ready; changes nothing
+               (vm-setup without --check is not implemented yet: task M0-08)
   vm-test      Run the driver test suites in the VM (not implemented yet: task M0-08)
   help         Show this message";
 
@@ -22,23 +29,67 @@ Commands:
 /// control API (specification, section 9).
 const FORBIDDEN_FOR_GUI: [&str; 2] = ["badwire-core", "badwire-divert"];
 
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    /// Print the help text.
+    Help,
+    /// `check-deps`.
+    CheckDeps,
+    /// `vm-setup --check`.
+    VmSetupCheck,
+    /// A command that is not built yet (task M0-08): exit 2.
+    NotImplemented(&'static str),
+    /// A usage error, with its message: exit 2.
+    Usage(String),
+}
+
+/// Reads the arguments after `cargo xtask`.
+fn parse_args(args: &[String]) -> Request {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["help" | "--help" | "-h"] => Request::Help,
+        ["check-deps"] => Request::CheckDeps,
+        ["vm-setup", "--check"] => Request::VmSetupCheck,
+        ["vm-setup"] => Request::NotImplemented("vm-setup"),
+        ["vm-setup", ..] => Request::Usage(String::from("usage: cargo xtask vm-setup --check")),
+        ["vm-test", ..] => Request::NotImplemented("vm-test"),
+        [command, ..] => Request::Usage(format!("unknown command or arguments `{command}`")),
+    }
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        None | Some("help" | "--help" | "-h") => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args) {
+        Request::Help => {
             println!("{HELP}");
             ExitCode::SUCCESS
         }
-        Some("check-deps") => check_deps(),
-        Some(command @ ("vm-setup" | "vm-test")) => {
+        Request::CheckDeps => check_deps(),
+        Request::VmSetupCheck => vm_setup_check(),
+        Request::NotImplemented(command) => {
             eprintln!("cargo xtask {command}: not implemented yet (task M0-08).");
             ExitCode::from(2)
         }
-        Some(other) => {
-            eprintln!("unknown command `{other}`\n\n{HELP}");
+        Request::Usage(message) => {
+            eprintln!("{message}\n\n{HELP}");
             ExitCode::from(2)
         }
     }
+}
+
+/// `cargo xtask vm-setup --check`: exit code 0 when every check is ok or a warning, 1
+/// otherwise, including when `xtask.toml` cannot be used.
+fn vm_setup_check() -> ExitCode {
+    let config = match config::load(&config::default_path()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("vm-setup --check: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = vm_setup::check(&powershell::WindowsPowerShell::new(), &config);
+    println!("{}", report.render(&config));
+    if report.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Runs `cargo tree` for `badwire-gui` and fails if a forbidden crate appears
@@ -101,7 +152,30 @@ fn forbidden_in(tree: &str) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::forbidden_in;
+    use super::{Request, forbidden_in, parse_args};
+
+    fn parse(args: &[&str]) -> Request {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        parse_args(&args)
+    }
+
+    #[test]
+    fn only_vm_setup_check_is_built_of_the_vm_commands() {
+        assert_eq!(parse(&["vm-setup", "--check"]), Request::VmSetupCheck);
+        assert_eq!(parse(&["vm-setup"]), Request::NotImplemented("vm-setup"));
+        assert_eq!(parse(&["vm-test", "--suite", "smoke"]), Request::NotImplemented("vm-test"));
+        assert_eq!(parse(&["vm-test"]), Request::NotImplemented("vm-test"));
+        assert!(matches!(parse(&["vm-setup", "--bogus"]), Request::Usage(_)));
+        assert!(matches!(parse(&["vm-setup", "--check", "x"]), Request::Usage(_)));
+    }
+
+    #[test]
+    fn other_commands_parse() {
+        assert_eq!(parse(&[]), Request::Help);
+        assert_eq!(parse(&["--help"]), Request::Help);
+        assert_eq!(parse(&["check-deps"]), Request::CheckDeps);
+        assert!(matches!(parse(&["nope"]), Request::Usage(_)));
+    }
 
     #[test]
     fn clean_tree_has_no_forbidden_crates() {
