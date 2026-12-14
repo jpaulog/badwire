@@ -999,6 +999,8 @@ fn a_filter_runs_only_the_selected_tests_and_reports_the_rest_skipped() {
     let launch =
         bench.runner.calls.borrow().iter().find(|s| s.name == "launch").unwrap().body.clone();
     assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
+    // The guest's driver guard compares the VM's ID, from the setup check, with its own.
+    assert!(launch.contains(&format!("badwire-probe.exe --vm-id {VM_ID}")), "{launch}");
 
     let bench = Bench::healthy();
     let summary = bench.run(None, Some("T-SMOKE-1"));
@@ -1970,11 +1972,12 @@ fn a_run_that_fails_outside_its_verdicts_fails_in_junit_too() {
     let mut summary = bench.smoke();
     assert!(summary.passed());
     fs::create_dir_all(bench.dir.join("summary.json")).unwrap();
-    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
     assert!(!summary.passed());
     let (xml, names) = junit_cases(&bench.dir);
     assert_eq!(names, ["T-SMOKE-1", "harness"], "{xml}");
     assert!(xml.contains("<error message=\"summary.json could not be written"), "{xml}");
+    assert_eq!(latest, "latest was removed: this run's files are incomplete");
 
     // A run that passed has none either.
     let bench = Bench::healthy();
@@ -1983,6 +1986,46 @@ fn a_run_that_fails_outside_its_verdicts_fails_in_junit_too() {
     let (xml, names) = junit_cases(&bench.dir);
     assert_eq!(names, ["T-SMOKE-1"]);
     assert!(xml.contains("failures=\"0\" errors=\"0\""), "{xml}");
+}
+
+/// The rewrite of a passing `junit.xml` after the run failed, with the write made to fail: the
+/// file goes, and the run's last line says so.
+#[test]
+fn a_junit_xml_that_cannot_be_rewritten_is_removed() {
+    let bench = Bench::healthy();
+    let path = bench.dir.join("junit.xml");
+    let failing = |_: &Path, _: &str| Err(std::io::Error::other("the disk is full"));
+
+    fs::write(&path, "<passed/>").unwrap();
+    let said = rewrite_junit(&path, "<failed/>", failing).unwrap();
+    assert!(!path.exists());
+    assert_eq!(said, "junit.xml could not be written again (the disk is full) and was removed");
+
+    // There was none: there is none.
+    let said = rewrite_junit(&path, "<failed/>", failing).unwrap();
+    assert_eq!(said, "junit.xml could not be written (the disk is full); there is none");
+
+    // It cannot be removed either (a folder stands in for a file that cannot be): said too.
+    fs::create_dir_all(path.join("inside")).unwrap();
+    let said = rewrite_junit(&path, "<failed/>", failing).unwrap();
+    assert!(said.contains("nor removed"), "{said}");
+    assert!(said.ends_with("it may not show this failure"), "{said}");
+    fs::remove_dir_all(&path).unwrap();
+
+    // Written: nothing to say.
+    fs::write(&path, "<passed/>").unwrap();
+    assert_eq!(rewrite_junit(&path, "<failed/>", |path, xml| fs::write(path, xml)), None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "<failed/>");
+
+    // Through `finish`: summary.json and the rewrite fail (a folder in the way of both), and
+    // the last line says what became of junit.xml after what became of `latest`.
+    let bench = Bench::healthy();
+    let mut summary = bench.smoke();
+    let missing = bench.dir.join("gone");
+    let latest = finish(&bench.host, &bench.root, &missing, &mut summary);
+    assert!(latest.starts_with("latest was removed"), "{latest}");
+    assert!(latest.contains("; junit.xml could not be written ("), "{latest}");
+    assert!(latest.ends_with("there is none"), "{latest}");
 }
 
 #[test]

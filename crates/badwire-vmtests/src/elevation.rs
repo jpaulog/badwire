@@ -41,7 +41,8 @@ pub fn elevated_from_groups(output: &str) -> Result<bool, String> {
 }
 
 /// Whether this process runs elevated: it runs `whoami /groups /fo csv /nh` from `System32`, by
-/// absolute path, and reads its integrity level. Only on Windows.
+/// absolute path under the Windows folder that the registry names (never `%SystemRoot%` from
+/// the environment, see `command.rs`), and reads its integrity level. Only on Windows.
 pub fn elevated() -> Result<bool, String> {
     if !cfg!(windows) {
         return Err(String::from("elevation is read on Windows only"));

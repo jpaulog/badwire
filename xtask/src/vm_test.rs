@@ -981,6 +981,10 @@ impl Run<'_> {
             GUEST_RESULTS.to_owned(),
             String::from("--probe"),
             format!("{GUEST_BIN}\\badwire-probe.exe"),
+            // The ID of the VM whose checkpoint was restored: `badwire-vmtests` runs a test that
+            // loads a driver only where the guest's own Data Exchange ID equals it.
+            String::from("--vm-id"),
+            self.vm_id.clone(),
         ]);
         let launch = Launch {
             program: format!("{GUEST_BIN}\\badwire-vmtests.exe"),
@@ -1609,12 +1613,35 @@ pub(crate) fn junit_cases(summary: &Summary) -> Vec<TestReport> {
     cases
 }
 
+/// Writes `xml`, a `junit.xml` that shows a failure, to `path` with `write`, once the run has
+/// failed after `path` may have been written as passing. If that fails, `path` is removed, so
+/// that no `junit.xml` outlives the run that contradicts it. `None` when it was written;
+/// otherwise what became of it, for the run's last line.
+pub(crate) fn rewrite_junit(
+    path: &Path,
+    xml: &str,
+    write: impl FnOnce(&Path, &str) -> std::io::Result<()>,
+) -> Option<String> {
+    let error = write(path, xml).err()?;
+    Some(match fs::remove_file(path) {
+        Ok(()) => format!("junit.xml could not be written again ({error}) and was removed"),
+        Err(second) if second.kind() == std::io::ErrorKind::NotFound => {
+            format!("junit.xml could not be written ({error}); there is none")
+        }
+        Err(second) => format!(
+            "junit.xml could not be written again ({error}) nor removed ({second}): it may not \
+             show this failure"
+        ),
+    })
+}
+
 /// Writes `summary.json` and the merged `junit.xml` ([`junit_cases`]), lists the run's own
 /// files, and points `latest` at the run. Returns what became of `latest`, as found afterwards:
 /// how it was made; or that there is none, when it could not be made or the run's files could
 /// not be written; or that it is stale, when it then could not be removed either. If either
-/// file cannot be written, the run fails, saying so, `junit.xml` is written again, if it can
-/// be, with that failure, and `latest` is not pointed at the run.
+/// file cannot be written, the run fails, saying so, `junit.xml` is written again with that
+/// failure, or removed if it cannot be ([`rewrite_junit`], whose outcome the returned text then
+/// adds), and `latest` is not pointed at the run.
 ///
 /// The guest's files under `vm/` are listed only if the tests started; before that, the
 /// guest's results folder may hold files from the checkpoint, and only `vm/eventlog.json` is
@@ -1670,14 +1697,22 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
             Some(reason) => format!("{reason}; {problem}"),
             None => problem,
         });
-        // junit.xml may have been written before summary.json failed: it must fail too. Best
-        // effort, since what failed may be the folder itself.
-        let _ = fs::write(dir.join("junit.xml"), report::junit(&suite, &junit_cases(summary)));
-        return match host.remove_latest(root) {
+        // junit.xml may have been written before summary.json failed: it must fail too, or go.
+        let junit = rewrite_junit(
+            &dir.join("junit.xml"),
+            &report::junit(&suite, &junit_cases(summary)),
+            |path, xml| fs::write(path, xml),
+        );
+        let latest = match host.remove_latest(root) {
             Ok(()) => String::from("latest was removed: this run's files are incomplete"),
             Err(error) => {
                 stale_latest(root, &format!("this run's files are incomplete, and {error}"))
             }
+        };
+        // What became of `latest` comes first: the last line of the output starts with it.
+        return match junit {
+            Some(junit) => format!("{latest}; {junit}"),
+            None => latest,
         };
     }
     match host.link_latest(root, dir) {

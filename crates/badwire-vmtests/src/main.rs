@@ -3,30 +3,34 @@
 //!
 //! ```text
 //! badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
+//!                 [--vm-id <guid>]
 //! badwire-vmtests --list [--suite smoke|full|soak] [--filter <id>]
 //! ```
 //!
 //! It writes `results.json` and `junit.xml` to `--out`, and each test's files to a folder named
 //! after its ID. `results.json` also says whether it ran elevated. Before any test it reads
-//! whether it runs inside a Hyper-V guest and says so on stderr; a test that loads a driver is
-//! an error, and does not run, unless it does ([`badwire_vmtests::guest`]). Exit code 0 when no selected
-//! test failed, 1 when one failed or ended in an error, 2 for a usage error. It runs only on
-//! Windows; elsewhere it builds and exits 1.
+//! whether it runs inside the test VM, the Hyper-V guest whose Data Exchange ID equals
+//! `--vm-id`, and says on stderr which key answered and whether the ID matched; a test that
+//! loads a driver is an error, and does not run, unless it does
+//! ([`badwire_vmtests::guest`]). Exit code 0 when no selected test failed, 1 when one failed or
+//! ended in an error, 2 for a usage error. It runs only on Windows; elsewhere it builds and
+//! exits 1.
 
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use badwire_vmtests::catalog::{self, Entry, Suite};
+use badwire_vmtests::catalog::{self, Suite};
+use badwire_vmtests::guest::{self, VmId};
 use badwire_vmtests::report::{
-    self, GuestReport, JUNIT_FILE, RESULTS_FILE, RESULTS_SCHEMA_VERSION, TestReport, TestResult,
+    self, GuestReport, JUNIT_FILE, RESULTS_FILE, RESULTS_SCHEMA_VERSION,
 };
-use badwire_vmtests::smoke;
-use badwire_vmtests::{elevation, guest};
+use badwire_vmtests::{dispatch, elevation};
 
 const USAGE: &str = "\
 usage: badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
+                       [--vm-id <guid>]
        badwire-vmtests --list [--suite smoke|full|soak] [--filter <id>]";
 
 /// The parsed command line.
@@ -36,6 +40,7 @@ struct Args {
     filter: Option<String>,
     out: Option<PathBuf>,
     probe: Option<PathBuf>,
+    vm_id: Option<VmId>,
     list: bool,
 }
 
@@ -55,6 +60,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--filter" => parsed.filter = Some(value("--filter")?),
             "--out" => parsed.out = Some(PathBuf::from(value("--out")?)),
             "--probe" => parsed.probe = Some(PathBuf::from(value("--probe")?)),
+            "--vm-id" => {
+                let id = value("--vm-id")?;
+                parsed.vm_id =
+                    Some(VmId::parse(&id).ok_or_else(|| format!("--vm-id {id:?} is not a GUID"))?);
+            }
             "--list" => parsed.list = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -114,11 +124,16 @@ fn main() -> ExitCode {
         }
     };
 
-    // Read once, before any test, on every run, so stderr always shows it; it decides only
-    // whether the tests that load a driver may run.
-    let guest = guest::hyperv_guest();
+    // Read once, before any test, on every run, so stderr always shows which key answered and
+    // whether the ID matched (never the IDs); it decides only whether the tests that load a
+    // driver may run.
+    let guest = guest::test_vm(args.vm_id);
     match &guest {
-        Ok(name) => eprintln!("badwire-vmtests: inside the Hyper-V guest {name:?}"),
+        Ok(proof) => eprintln!(
+            "badwire-vmtests: inside the test VM: HKLM\\{} answered and its {} matched --vm-id",
+            proof.key(),
+            guest::VM_ID_VALUE
+        ),
         Err(why) => eprintln!(
             "badwire-vmtests: {why}; tests that load a driver are reported as errors and not run"
         ),
@@ -126,7 +141,7 @@ fn main() -> ExitCode {
 
     let mut tests = Vec::new();
     for entry in selection.run.iter().chain(&selection.not_implemented) {
-        let report = report_for(entry, Some(&guest), &probe, &out);
+        let report = dispatch::report_for(entry, &guest, &probe, &out);
         println!(
             "{:<8} {:<10} {:>7.1} s  {}",
             report.result.name(),
@@ -163,34 +178,6 @@ fn main() -> ExitCode {
     if results.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// The report of one test: an error, without running it, if it loads a driver and `guest` does
-/// not show a Hyper-V guest ([`guest::refusal`]); otherwise what [`run`] reports.
-fn report_for(
-    entry: &Entry,
-    guest: Option<&Result<String, String>>,
-    probe: &std::path::Path,
-    out: &std::path::Path,
-) -> TestReport {
-    guest::refusal(entry, guest).unwrap_or_else(|| run(entry, probe, out))
-}
-
-/// Runs one test, or reports it skipped if it is not built yet. Call it only through
-/// [`report_for`], which refuses a driver test outside a Hyper-V guest; and never call either
-/// with a catalog entry that loads a driver and a faked guest, in a test or elsewhere, since
-/// once that test is built it would load the driver wherever this runs.
-fn run(entry: &Entry, probe: &std::path::Path, out: &std::path::Path) -> TestReport {
-    match entry.id {
-        smoke::ID => smoke::loopback(probe, out),
-        id => TestReport {
-            id: id.to_owned(),
-            result: TestResult::Skipped,
-            duration_s: 0.0,
-            message: Some(String::from("not implemented yet")),
-            artefacts: Vec::new(),
-        },
-    }
-}
-
 /// `badwire-probe.exe` next to this program.
 fn sibling_probe() -> PathBuf {
     let name = if cfg!(windows) { "badwire-probe.exe" } else { "badwire-probe" };
@@ -202,9 +189,9 @@ fn sibling_probe() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
+
+    const ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse(&list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
@@ -216,7 +203,10 @@ mod tests {
         assert_eq!(parsed.suite, Some(Suite::Smoke));
         assert_eq!(parsed.filter.as_deref(), Some("T-SMOKE-1"));
         assert_eq!(parsed.out, Some(PathBuf::from("r")));
+        assert_eq!(parsed.vm_id, None);
         assert!(args(&["--list"]).unwrap().list);
+        let parsed = args(&["--out", "r", "--vm-id", &format!("{{{}}}", ID.to_uppercase())]);
+        assert_eq!(parsed.unwrap().vm_id, VmId::parse(ID));
     }
 
     #[test]
@@ -225,37 +215,10 @@ mod tests {
         assert_eq!(args(&["--suite"]), Err(String::from("--suite needs a value")));
         assert!(args(&["--suite", "nightly", "--out", "r"]).is_err());
         assert!(args(&["--bogus"]).is_err());
-    }
-
-    /// A driver test that no arm of [`run`] can match, unlike the catalog's: these tests must
-    /// never send a real driver test to [`run`], which would load the driver once it is built.
-    const NO_SUCH_TEST: Entry = Entry {
-        id: "T-NONE-0",
-        title: "not in the catalog",
-        suites: &[Suite::Full],
-        implemented: false,
-        parts: catalog::Parts::Guest,
-        loads_driver: true,
-    };
-
-    #[test]
-    fn a_test_that_is_not_built_is_skipped() {
-        assert!(catalog::find(NO_SUCH_TEST.id).is_none());
-        // Inside a guest, a driver test goes through the check to `run`.
-        let guest = Ok(String::from("Win11"));
-        let report = report_for(&NO_SUCH_TEST, Some(&guest), Path::new("x"), Path::new("y"));
-        assert_eq!(report.result, TestResult::Skipped);
-        assert_eq!(report.message.as_deref(), Some("not implemented yet"));
-    }
-
-    #[test]
-    fn a_driver_test_outside_a_guest_is_an_error_and_does_not_run() {
-        let entry = catalog::find("T-DRV-1").unwrap();
-        let host = Err(String::from("it was not shown to run inside a Hyper-V guest"));
-        for guest in [Some(&host), None] {
-            let report = report_for(entry, guest, Path::new("x"), Path::new("y"));
-            assert_eq!(report.result, TestResult::Error);
-            assert!(report.message.unwrap_or_default().contains("loads a driver"));
-        }
+        assert_eq!(args(&["--out", "r", "--vm-id"]), Err(String::from("--vm-id needs a value")));
+        assert_eq!(
+            args(&["--out", "r", "--vm-id", "win11"]),
+            Err(String::from("--vm-id \"win11\" is not a GUID"))
+        );
     }
 }

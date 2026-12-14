@@ -1,114 +1,185 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Whether `badwire-vmtests` runs inside a Hyper-V guest, read without `unsafe` code, and the
-//! refusal of tests that load a driver anywhere else.
+//! Whether `badwire-vmtests` runs inside the test VM, read without `unsafe` code in this crate,
+//! and the refusal of tests that load a driver anywhere else.
 //!
 //! AGENTS.md forbids loading a driver on the host, and `badwire-vmtests` is an ordinary program
-//! that anyone can start there. So before a test marked [`Entry::loads_driver`] runs, it must
-//! be shown that the process runs inside a Hyper-V guest. Hyper-V's Data Exchange integration
-//! service (KVP) gives a guest the VM's name on the host as the value `VirtualMachineName`
-//! under `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters`. Microsoft's documentation
-//! spells the key `...\Guest\Parameter`; which spelling the test VM has is not yet read, so
-//! both are tried. The development host has neither.
+//! that anyone can start there, on a machine that may itself be a Hyper-V guest (a cloud VM, a
+//! Dev Box, a nested VM). So before a test marked [`Entry::loads_driver`] runs, it must be shown
+//! that the process runs inside the very VM whose checkpoint the harness restored. The harness
+//! passes that VM's ID (`Get-VM`'s `Id`) as `--vm-id`, and Hyper-V's Data Exchange integration
+//! service (KVP) gives a guest the values under
+//! `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters`; Microsoft's documentation spells
+//! the key `...\Guest\Parameter`, so both are read, in that order. The guest's
+//! [`VM_ID_VALUE`] there must equal `--vm-id`, compared as GUIDs (case and braces do not
+//! matter). The development host has neither key.
 //!
-//! The crate forbids `unsafe` code, so the registry is read with
-//! `%SystemRoot%\System32\reg.exe query <key> /v VirtualMachineName /reg:64`, by absolute path
-//! and within [`REG_TIMEOUT`]. It fails closed: a key that is missing, a value that is empty,
-//! a `reg.exe` that does not start or answer, all mean "not shown to be a guest", and the
-//! driver tests are then errors that never run. There is no override.
-
-use std::time::Duration;
+//! **Not verified:** that Hyper-V writes `VirtualMachineId` under that key, and that it equals
+//! `Get-VM`'s `Id`. Hyper-V is known to write `VirtualMachineName` there (the runs at 8a52d2d
+//! read it in the test VM); the ID has not been read in the VM yet. The next real run shows it
+//! on stderr: if the value is absent, every driver test is refused (fail closed).
+//!
+//! The registry is read through the `winreg` crate, in the 64-bit view, without starting a
+//! program and without reading the environment ([`crate::registry`]). The check fails closed: a
+//! missing key, a missing or malformed ID, an ID that differs, no `--vm-id`, a read that fails,
+//! all mean "not shown to be the test VM", and the driver tests are then errors that never run.
+//! No switch skips the check. It guards against starting the binary on the wrong machine by
+//! mistake, not against a caller who passes the ID of the machine it runs on.
+//!
+//! The proof is [`InTestVm`], which only [`test_vm`] makes; a test is let through only as an
+//! [`Admitted`], which only [`admit`] makes, and only with the proof for a test that loads a
+//! driver.
 
 use crate::catalog::Entry;
-use crate::command::run_system32;
+use crate::registry::{self, Read};
 use crate::report::{TestReport, TestResult};
 
-/// The Data Exchange key's value that names the VM.
-pub const VM_NAME_VALUE: &str = "VirtualMachineName";
+/// The Data Exchange value that holds the VM's ID, a GUID.
+pub const VM_ID_VALUE: &str = "VirtualMachineId";
 
-/// The keys that may hold [`VM_NAME_VALUE`] in a Hyper-V guest, in the order they are read:
-/// `Parameters`, then `Parameter`, the spelling of Microsoft's documentation.
+/// The keys under `HKLM` that may hold [`VM_ID_VALUE`] in a Hyper-V guest, in the order they
+/// are read: `Parameters`, then `Parameter`, the spelling of Microsoft's documentation.
 pub const DATA_EXCHANGE_KEYS: [&str; 2] = [
-    "HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters",
-    "HKLM\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameter",
+    "SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters",
+    "SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameter",
 ];
 
-/// How long `reg.exe` may take for one key.
-pub const REG_TIMEOUT: Duration = Duration::from_secs(30);
+/// A GUID, such as a Hyper-V VM's ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmId(u128);
 
-/// The non-empty `REG_SZ` data of [`VM_NAME_VALUE`] in the output of `reg query <key> /v
-/// VirtualMachineName`, or `None`.
-pub fn vm_name_from_query(output: &str) -> Option<String> {
-    string_value_from_query(output, VM_NAME_VALUE)
-}
-
-/// The non-empty `REG_SZ` data of the value `value` in the output of `reg query <key> /v
-/// <value>`, or `None`. Only the value line is read, never `reg.exe`'s messages, which Windows
-/// translates. The data may hold spaces; the value's name may not.
-pub fn string_value_from_query(output: &str, value: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let line = line.trim_start();
-        let (name, rest) = line.split_once(char::is_whitespace)?;
-        if !name.eq_ignore_ascii_case(value) {
+impl VmId {
+    /// Reads `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in hexadecimal digits of either case, with
+    /// or without surrounding braces. Anything else is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let bare = match text.strip_prefix('{') {
+            Some(inner) => inner.strip_suffix('}')?,
+            None => text,
+        };
+        let groups: Vec<&str> = bare.split('-').collect();
+        let lengths: Vec<usize> = groups.iter().map(|group| group.len()).collect();
+        if lengths != [8, 4, 4, 4, 12] {
             return None;
         }
-        let rest = rest.trim_start();
-        let (kind, data) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let data = data.trim();
-        (kind == "REG_SZ" && !data.is_empty()).then(|| data.to_owned())
-    })
+        let mut value = 0u128;
+        for digit in groups.concat().chars() {
+            value = (value << 4) | u128::from(digit.to_digit(16)?);
+        }
+        Some(Self(value))
+    }
 }
 
-/// The name of the VM this process runs in, from the Hyper-V Data Exchange key, or why it
-/// could not be shown that it runs in one. Only on Windows.
-pub fn hyperv_guest() -> Result<String, String> {
-    if !cfg!(windows) {
-        return Err(String::from("a Hyper-V guest is recognised on Windows only"));
+/// Proof that this process runs inside the test VM: the Data Exchange key [`InTestVm::key`]
+/// holds a [`VM_ID_VALUE`] equal to `--vm-id`. Only [`test_vm`] makes one, and a test that loads
+/// a driver must take it as a parameter.
+#[derive(Debug)]
+pub struct InTestVm {
+    key: &'static str,
+}
+
+impl InTestVm {
+    /// The key, under `HKLM`, whose ID matched.
+    pub fn key(&self) -> &'static str {
+        self.key
     }
+}
+
+/// Whether this process runs inside the VM whose ID is `expected` (`--vm-id`): the proof, or
+/// why it was not shown. The reason names the keys and whether an ID was found and matched,
+/// never the IDs themselves.
+pub fn test_vm(expected: Option<VmId>) -> Result<InTestVm, String> {
+    judge(|key| registry::hklm_sz(key, VM_ID_VALUE), expected)
+}
+
+/// [`test_vm`] over `read`, which reads [`VM_ID_VALUE`] from a key.
+fn judge(read: impl Fn(&str) -> Read, expected: Option<VmId>) -> Result<InTestVm, String> {
+    let not_shown = |why: String| format!("it was not shown to run inside the test VM: {why}");
     let mut tried = Vec::new();
     for key in DATA_EXCHANGE_KEYS {
-        let args = ["query", key, "/v", VM_NAME_VALUE, "/reg:64"];
-        match run_system32("reg.exe", &args, REG_TIMEOUT) {
-            Ok((status, output)) if status.success() => {
-                // The output is in the console's code page; a name in another script may come
-                // out garbled, but not empty.
-                match vm_name_from_query(&String::from_utf8_lossy(&output)) {
-                    Some(name) => return Ok(name),
-                    None => tried.push(format!("{key} has no non-empty {VM_NAME_VALUE}")),
+        match read(key) {
+            Read::NoKey => tried.push(format!("HKLM\\{key} does not exist")),
+            Read::NoValue => tried.push(format!("HKLM\\{key} holds no {VM_ID_VALUE}")),
+            Read::Failed(why) => tried.push(why),
+            Read::Text(text) => {
+                let Some(found) = VmId::parse(&text) else {
+                    return Err(not_shown(format!(
+                        "HKLM\\{key} answered, but its {VM_ID_VALUE} is not a GUID"
+                    )));
+                };
+                let Some(expected) = expected else {
+                    return Err(not_shown(format!(
+                        "HKLM\\{key} answered, but no --vm-id was given to compare its \
+                         {VM_ID_VALUE} with"
+                    )));
+                };
+                if found != expected {
+                    return Err(not_shown(format!(
+                        "HKLM\\{key} answered, and its {VM_ID_VALUE} does not match --vm-id"
+                    )));
                 }
+                return Ok(InTestVm { key });
             }
-            Ok((status, _)) => tried.push(format!("reading {key} exited with {status}")),
-            Err(error) => tried.push(format!("reading {key}: {error}")),
         }
     }
-    Err(format!(
-        "it was not shown to run inside a Hyper-V guest (reg.exe query; {})",
-        tried.join("; ")
-    ))
+    Err(not_shown(tried.join("; ")))
 }
 
-/// The report for `entry` if it must not run: it loads a driver, and `guest`, the result of
-/// [`hyperv_guest`], is not a VM name (`None` when the check was not made). Such a test is an
-/// error and does not run, whether it is implemented or not. `None` means it may run.
-pub fn refusal(entry: &Entry, guest: Option<&Result<String, String>>) -> Option<TestReport> {
-    if !entry.loads_driver {
-        return None;
+/// A selected test that may run: one that loads no driver, or one that loads a driver together
+/// with the proof that this is the test VM. Only [`admit`] makes one.
+#[derive(Debug)]
+pub struct Admitted<'a> {
+    entry: &'a Entry,
+    in_test_vm: Option<&'a InTestVm>,
+}
+
+impl<'a> Admitted<'a> {
+    /// The test's catalog entry.
+    pub fn entry(&self) -> &'a Entry {
+        self.entry
     }
-    let why = match guest {
-        Some(Ok(_)) => return None,
-        Some(Err(why)) => why.as_str(),
-        None => "the check was not made",
-    };
-    Some(TestReport {
-        id: entry.id.to_owned(),
-        result: TestResult::Error,
-        duration_s: 0.0,
-        message: Some(format!(
-            "not run: {} loads a driver, and badwire-vmtests runs such a test only inside a \
-             Hyper-V guest, never on the host: {why}",
-            entry.id
-        )),
-        artefacts: Vec::new(),
-    })
+
+    /// The proof, for a test that loads a driver, which passes it on to the test's function;
+    /// `None` for a test that loads none.
+    pub fn in_test_vm(&self) -> Option<&'a InTestVm> {
+        self.in_test_vm
+    }
+}
+
+/// Lets `entry` run, or reports it as an error that does not run: it loads a driver, and
+/// `guest`, the result of [`test_vm`], is not the proof. Such a test is refused whether it is
+/// implemented or not.
+pub fn admit<'a>(
+    entry: &'a Entry,
+    guest: &'a Result<InTestVm, String>,
+) -> Result<Admitted<'a>, TestReport> {
+    if !entry.loads_driver {
+        return Ok(Admitted { entry, in_test_vm: None });
+    }
+    match guest {
+        Ok(proof) => Ok(Admitted { entry, in_test_vm: Some(proof) }),
+        Err(why) => Err(TestReport {
+            id: entry.id.to_owned(),
+            result: TestResult::Error,
+            duration_s: 0.0,
+            message: Some(format!(
+                "not run: {} loads a driver, and badwire-vmtests runs such a test only inside \
+                 the test VM, never on the host: {why}",
+                entry.id
+            )),
+            artefacts: Vec::new(),
+        }),
+    }
+}
+
+/// A proof for the tests of this crate, made by the real check over a registry that answers
+/// with one ID. Hand it only to an entry that is not in the catalog, never to a catalog driver
+/// test; `crate::dispatch` also panics in tests when one comes with a proof, before it would
+/// run it.
+#[cfg(test)]
+pub(crate) fn test_proof() -> InTestVm {
+    const ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    let proof = judge(|_| Read::Text(ID.to_owned()), VmId::parse(ID));
+    proof.unwrap_or_else(|why| panic!("{why}"))
 }
 
 #[cfg(test)]
@@ -116,99 +187,124 @@ mod tests {
     use super::*;
     use crate::catalog::{self, Parts, Suite};
 
-    /// `reg query ... /v VirtualMachineName` in a guest, as Windows prints it.
-    const FOUND: &str = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters\r\n    \
-                         VirtualMachineName    REG_SZ    Win11 test VM\r\n\r\n";
+    const ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    const OTHER: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f1";
 
     #[test]
-    fn the_vm_name_is_read_from_the_value_line() {
-        assert_eq!(vm_name_from_query(FOUND).as_deref(), Some("Win11 test VM"));
-        assert_eq!(
-            vm_name_from_query(&FOUND.replace("VirtualMachineName", "virtualmachinename"))
-                .as_deref(),
-            Some("Win11 test VM")
-        );
-    }
-
-    #[test]
-    fn no_name_reads_as_none() {
-        for output in [
+    fn a_vm_id_is_a_guid_in_either_case_with_or_without_braces() {
+        let id = VmId::parse(ID).unwrap();
+        assert_eq!(VmId::parse(&ID.to_uppercase()), Some(id));
+        assert_eq!(VmId::parse(&format!("{{{ID}}}")), Some(id));
+        assert_eq!(VmId::parse(&format!(" {{{}}}\r\n", ID.to_uppercase())), Some(id));
+        assert_ne!(VmId::parse(OTHER), Some(id));
+        for bad in [
             "",
-            "ERROR: The system was unable to find the specified registry key or value.\r\n",
-            // An empty name, another value, another type, a longer value name.
-            "    VirtualMachineName    REG_SZ    \r\n",
-            "    VirtualMachineId    REG_SZ    1234\r\n",
-            "    VirtualMachineName    REG_DWORD    0x1\r\n",
-            "    VirtualMachineNameX    REG_SZ    x\r\n",
-            "    VirtualMachineName\r\n",
+            "{}",
+            "0b1c2d3e4f5061728394a5b6c7d8e9f0",
+            "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f",
+            "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f00",
+            "0b1c2d3e-4f50-6172-8394a5b6-c7d8e9f0",
+            "0b1c2d3g-4f50-6172-8394-a5b6c7d8e9f0",
+            "+b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+            "{0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+            "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0}",
+            "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0-0",
         ] {
-            assert_eq!(vm_name_from_query(output), None, "{output:?}");
+            assert_eq!(VmId::parse(bad), None, "{bad:?}");
         }
     }
 
-    fn driver_test(implemented: bool) -> Entry {
-        Entry {
-            id: "T-DRV-1",
-            title: "a driver test",
-            suites: &[Suite::Full],
-            implemented,
-            parts: Parts::Guest,
-            loads_driver: true,
-        }
+    /// A registry that answers `first` for `...\Parameters` and `second` for `...\Parameter`.
+    fn registry(first: Read, second: Read) -> impl Fn(&str) -> Read {
+        move |key| if key == DATA_EXCHANGE_KEYS[0] { first.clone() } else { second.clone() }
     }
 
     #[test]
-    fn a_driver_test_is_refused_unless_the_guest_was_shown() {
-        let not_guest: Result<String, String> = Err(String::from("no Data Exchange key"));
+    fn only_the_vm_with_the_expected_id_is_the_test_vm() {
+        let id = VmId::parse(ID);
+        let text = |id: &str| Read::Text(id.to_owned());
+        // Either spelling of the key, the ID in any form.
+        let proof = judge(registry(text(ID), Read::NoKey), id).unwrap();
+        assert_eq!(proof.key(), DATA_EXCHANGE_KEYS[0]);
+        let proof = judge(registry(Read::NoKey, text(&format!("{{{}}}", ID.to_uppercase()))), id);
+        assert_eq!(proof.unwrap().key(), DATA_EXCHANGE_KEYS[1]);
+        // The first key without the ID does not hide the second.
+        let proof = judge(registry(Read::NoValue, text(ID)), id).unwrap();
+        assert_eq!(proof.key(), DATA_EXCHANGE_KEYS[1]);
+
+        let refused = |first: Read, second: Read, expected: Option<VmId>| {
+            judge(registry(first, second), expected).map(|proof| proof.key()).unwrap_err()
+        };
+        // Another VM, such as a host that is itself a Hyper-V guest.
+        let why = refused(text(OTHER), Read::NoKey, id);
+        assert!(
+            why.ends_with("Parameters answered, and its VirtualMachineId does not match --vm-id")
+        );
+        // The first key that holds an ID decides: a match in the second does not count.
+        assert!(refused(text(OTHER), text(ID), id).contains("does not match"));
+        // No --vm-id: nothing to compare with.
+        assert!(refused(text(ID), Read::NoKey, None).contains("no --vm-id was given"));
+        // Not a GUID.
+        assert!(refused(text("Win11 test VM"), Read::NoKey, id).contains("is not a GUID"));
+        // The key without the ID (whether Hyper-V writes it there is not verified), no key,
+        // a read that fails.
+        let why = refused(Read::NoValue, Read::NoKey, id);
+        assert!(why.starts_with("it was not shown to run inside the test VM: "), "{why}");
+        assert!(why.contains("Parameters holds no VirtualMachineId"), "{why}");
+        assert!(why.ends_with("Parameter does not exist"), "{why}");
+        let why = refused(Read::NoKey, Read::Failed(String::from("access is denied")), id);
+        assert!(why.ends_with("does not exist; access is denied"), "{why}");
+        // The reason never names an ID.
+        for why in [refused(text(OTHER), Read::NoKey, id), refused(text(ID), Read::NoKey, None)] {
+            assert!(!why.contains(ID) && !why.contains(OTHER), "{why}");
+        }
+    }
+
+    /// A driver test that is not in the catalog.
+    const NOT_IN_CATALOG: Entry = Entry {
+        id: "T-NONE-0",
+        title: "a driver test",
+        suites: &[Suite::Full],
+        implemented: true,
+        parts: Parts::Guest,
+        loads_driver: true,
+    };
+
+    #[test]
+    fn a_driver_test_is_refused_without_the_proof() {
+        assert!(catalog::find(NOT_IN_CATALOG.id).is_none());
+        let not_vm: Result<InTestVm, String> = Err(String::from("HKLM\\x does not exist"));
         for implemented in [false, true] {
-            let entry = driver_test(implemented);
-            let refused = refusal(&entry, Some(&not_guest)).unwrap();
-            assert_eq!(refused.id, "T-DRV-1");
+            let entry = Entry { implemented, ..NOT_IN_CATALOG };
+            let refused = admit(&entry, &not_vm).unwrap_err();
+            assert_eq!(refused.id, "T-NONE-0");
             assert_eq!(refused.result, TestResult::Error);
             let message = refused.message.unwrap_or_default();
-            assert!(message.starts_with("not run: T-DRV-1 loads a driver"), "{message}");
-            assert!(message.ends_with("no Data Exchange key"), "{message}");
-            // A check that was not made refuses it too.
-            assert_eq!(refusal(&entry, None).map(|report| report.result), Some(TestResult::Error));
-            // Inside a guest it goes ahead.
-            assert_eq!(refusal(&entry, Some(&Ok(String::from("Win11")))), None);
+            assert!(message.starts_with("not run: T-NONE-0 loads a driver"), "{message}");
+            assert!(message.ends_with("HKLM\\x does not exist"), "{message}");
+            // With the proof it goes ahead, and carries the proof.
+            let proof = Ok(test_proof());
+            let admitted = admit(&entry, &proof).unwrap();
+            assert_eq!(admitted.entry().id, "T-NONE-0");
+            assert!(admitted.in_test_vm().is_some());
         }
         // The planned driver tests of the catalog are refused the same way.
         let planned = catalog::find("T-DRV-2").unwrap();
-        assert!(refusal(planned, Some(&not_guest)).is_some());
-        // A test that loads no driver always goes ahead.
+        assert!(admit(planned, &not_vm).is_err());
+        // A test that loads no driver always goes ahead, without a proof.
         let smoke = catalog::find("T-SMOKE-1").unwrap();
-        assert_eq!(refusal(smoke, Some(&not_guest)), None);
-        assert_eq!(refusal(smoke, None), None);
+        let admitted = admit(smoke, &not_vm).unwrap();
+        assert!(admitted.in_test_vm().is_none());
     }
 
-    /// Runs the real `reg.exe`, which only reads. Whether this machine is a guest differs (a
-    /// hosted CI runner is a VM itself), so only that `reg.exe` ran and answered is checked.
-    #[cfg(windows)]
+    /// Reads the real registry, which only reads. Whether this machine is a guest differs (a
+    /// hosted CI runner is a VM itself), but without `--vm-id` it is never the test VM.
     #[test]
-    fn the_real_reg_exe_gives_an_answer() {
-        match hyperv_guest() {
-            Ok(name) => assert!(!name.is_empty()),
-            Err(why) => {
-                assert!(why.starts_with("it was not shown to run inside a Hyper-V guest"), "{why}");
-                assert!(!why.contains("could not start") && !why.contains("no answer"), "{why}");
-            }
+    fn the_real_registry_never_shows_the_test_vm_without_an_id() {
+        let why = test_vm(None).map(|proof| proof.key()).unwrap_err();
+        assert!(why.starts_with("it was not shown to run inside the test VM: "), "{why}");
+        if cfg!(windows) {
+            assert!(!why.contains("could not be"), "{why}");
         }
-    }
-
-    /// The parser against what the real `reg.exe` prints for a `REG_SZ` value that every
-    /// Windows has, whose data holds spaces ("Windows 10 Pro", say), read the way
-    /// [`hyperv_guest`] reads the Data Exchange key. It only reads.
-    #[cfg(windows)]
-    #[test]
-    fn the_parser_reads_what_the_real_reg_exe_prints() {
-        let key = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
-        let args = ["query", key, "/v", "ProductName", "/reg:64"];
-        let (status, output) = run_system32("reg.exe", &args, REG_TIMEOUT).unwrap();
-        assert!(status.success(), "{status}");
-        let output = String::from_utf8_lossy(&output);
-        let name = string_value_from_query(&output, "ProductName");
-        assert!(name.as_deref().is_some_and(|name| name.starts_with("Windows ")), "{output:?}");
-        assert_eq!(string_value_from_query(&output, VM_NAME_VALUE), None);
     }
 }

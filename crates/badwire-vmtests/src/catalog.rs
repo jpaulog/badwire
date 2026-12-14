@@ -63,8 +63,8 @@ pub struct Entry {
     /// Where its parts run.
     pub parts: Parts,
     /// The test loads WinDivert or another driver, or may: `badwire-vmtests` runs it only
-    /// after it has shown that it runs inside a Hyper-V guest ([`crate::guest`]), so that it
-    /// never loads a driver on the host.
+    /// after it has shown that it runs inside the test VM whose ID the harness passed
+    /// ([`crate::guest`]), and its function takes that proof ([`crate::dispatch`]).
     pub loads_driver: bool,
 }
 

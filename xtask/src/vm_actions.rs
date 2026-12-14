@@ -786,9 +786,16 @@ mod tests {
             sessions: u32,
             /// The text of each other `New-PSSession`.
             bad_sessions: Vec<String>,
+            /// Redirections to a file inside a guest script block.
+            #[serde(default)]
+            redirections_inside: u32,
+            /// The text of each redirection to a file anywhere else, which would write on the
+            /// host.
+            #[serde(default)]
+            redirections_outside: Vec<String>,
         }
 
-        /// Parses `text` with the real PowerShell parser, without running it, and checks two
+        /// Parses `text` with the real PowerShell parser, without running it, and checks three
         /// things by the syntax tree alone.
         ///
         /// Every `New-PSSession` must name the VM with `-VMId` and take no parameter but
@@ -797,18 +804,32 @@ mod tests {
         ///
         /// Each use of a [`GUEST_ONLY`] command is sorted by where it is. It counts as inside the
         /// guest only if one of the script blocks around it is the argument of `-ScriptBlock` of
-        /// an `Invoke-Command` that either names the VM (`-VMId`) or names a session
-        /// (`-Session $variable`) held in a variable that is assigned only, and at least once,
-        /// the result of a `New-PSSession` that passes the rule above. Anything else, such as
-        /// `Invoke-Command` with no target or a session from `Get-PSSession`, runs on the host.
+        /// an `Invoke-Command` that either names the VM (`-VMId`) or names a session with
+        /// `-Session $variable`, the variable unqualified (not `$global:s`), that is a VM
+        /// session. A variable is a VM session only if every binding of it anywhere in the
+        /// script, guest script blocks included, is exactly `$v = <New-PSSession>`, with `$v`
+        /// unqualified, `=` and a `New-PSSession` that passes the rule above, and there is at
+        /// least one. Any other binding of the name, with or without a scope qualifier, makes
+        /// it no VM session: a variable anywhere in the left side of another assignment (typed,
+        /// array, scoped, `+=`, an index or member), `++` or `--`, a `param` or function
+        /// parameter, a `foreach` variable, `[ref]$v`, a `data` section, or the value of
+        /// `-OutVariable`, `-PipelineVariable`, `-ErrorVariable`, `-WarningVariable` or
+        /// `-InformationVariable` (any prefix, their aliases, a leading `+`). A name that is not
+        /// a constant there, or any `Set-Variable` or `New-Variable` (`sv`, `nv`), makes no
+        /// variable a VM session. Anything else, such as `Invoke-Command` with no target or a
+        /// session from `Get-PSSession`, runs on the host.
+        ///
+        /// Each redirection to a file (`>`, `>>`, `2>`, `*>`) is sorted the same way, since it
+        /// writes a file wherever it runs; `2>&1` writes none and is not counted.
         ///
         /// What it does not check: commands other than those named, so .NET method calls such
-        /// as `[IO.File]::Delete(...)` or `$process.Kill()` pass unseen; a variable set other
-        /// than by plain assignment (a `foreach` or `param` variable, `-OutVariable`); and
-        /// abbreviated parameter names, which simply fail the check. Host-level `Copy-Item`
-        /// and `New-Item` are by design and not in [`GUEST_ONLY`]: `prepare` copies into the
-        /// guest through its session, `collect` copies into the run folder on the host, and the
-        /// junction `latest` is made under the results folder.
+        /// as `[IO.File]::Delete(...)` or `$process.Kill()` pass unseen; a variable set by other
+        /// means, such as `$ExecutionContext.SessionState.PSVariable.Set(...)`,
+        /// `Invoke-Expression` or a splatted `-OutVariable`; and abbreviated parameter names of
+        /// `Invoke-Command` and `New-PSSession`, which simply fail the check. Host-level
+        /// `Copy-Item` and `New-Item` are by design and not in [`GUEST_ONLY`]: `prepare` copies
+        /// into the guest through its session, `collect` copies into the run folder on the host,
+        /// and the junction `latest` is made under the results folder.
         fn placed(text: &str) -> Placed {
             // The text goes through a file: inside the command line it would make it too long.
             static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -845,26 +866,64 @@ foreach ($command in $commands) {{
     if ($command.GetCommandName() -ne 'New-PSSession') {{ continue }}
     if (& $isVmSession $command) {{ $sessions += 1 }} else {{ $badSessions.Add($command.Extent.Text) }}
 }}
-# A variable is a VM session if every assignment to it is a good New-PSSession, and one is.
+# A variable is a VM session if every binding of it is `$v = <good New-PSSession>`, and one is.
+# The map is keyed by the name without its scope qualifier; `$state.unknown` means that some
+# binding could have named any variable.
+$variableType = [System.Management.Automation.Language.VariableExpressionAst]
 $vmSession = @{{}}
+$state = @{{ unknown = $false }}
+$bare = {{ param($path) $path.Substring($path.LastIndexOf(':') + 1) }}
+$bind = {{
+    param($name, $good)
+    if ($vmSession.ContainsKey($name)) {{ $vmSession[$name] = $vmSession[$name] -and $good }} else {{ $vmSession[$name] = $good }}
+}}
+$bindAllIn = {{
+    param($node)
+    foreach ($v in @($node.FindAll({{ param($n) $n -is $variableType }}, $true))) {{ & $bind (& $bare $v.VariablePath.UserPath) $false }}
+}}
 foreach ($assignment in @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }}, $true))) {{
-    if ($assignment.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) {{ continue }}
-    $variable = $assignment.Left.VariablePath.UserPath
+    $left = $assignment.Left
     $good = $false
     $right = $assignment.Right
-    if ($assignment.Operator -eq 'Equals' -and $right -is [System.Management.Automation.Language.PipelineAst] -and $right.PipelineElements.Count -eq 1) {{
+    if ($left -is $variableType -and $left.VariablePath.IsUnqualified -and $assignment.Operator -eq 'Equals' -and
+        $right -is [System.Management.Automation.Language.PipelineAst] -and $right.PipelineElements.Count -eq 1) {{
         $first = $right.PipelineElements[0]
         $good = $first -is [System.Management.Automation.Language.CommandAst] -and $first.GetCommandName() -eq 'New-PSSession' -and (& $isVmSession $first)
     }}
-    if ($vmSession.ContainsKey($variable)) {{ $vmSession[$variable] = $vmSession[$variable] -and $good }} else {{ $vmSession[$variable] = $good }}
+    if ($good) {{ & $bind $left.VariablePath.UserPath $true }} else {{ & $bindAllIn $left }}
 }}
-$inside = New-Object 'System.Collections.Generic.List[string]'
-$outside = New-Object 'System.Collections.Generic.List[string]'
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.UnaryExpressionAst] }}, $true))) {{
+    if (@('PlusPlus', 'MinusMinus', 'PostfixPlusPlus', 'PostfixMinusMinus') -contains [string]$node.TokenKind) {{ & $bindAllIn $node.Child }}
+}}
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.ParameterAst] }}, $true))) {{ & $bindAllIn $node.Name }}
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] }}, $true))) {{ & $bindAllIn $node.Variable }}
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.DataStatementAst] }}, $true))) {{
+    if ($null -ne $node.Variable) {{ & $bind (& $bare $node.Variable) $false }}
+}}
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.ConvertExpressionAst] }}, $true))) {{
+    if ($node.Type.TypeName.Name -eq 'ref') {{ & $bindAllIn $node.Child }}
+}}
+$setters = @('OutVariable', 'PipelineVariable', 'ErrorVariable', 'WarningVariable', 'InformationVariable')
+$setterAliases = @('ov', 'pv', 'ev', 'wv', 'iv')
 foreach ($command in $commands) {{
-    $name = $command.GetCommandName()
-    if ($null -eq $name -or $guarded -notcontains $name) {{ continue }}
-    $inGuest = $false
-    for ($node = $command.Parent; $null -ne $node; $node = $node.Parent) {{
+    if (@('Set-Variable', 'New-Variable', 'sv', 'nv') -contains $command.GetCommandName()) {{ $state.unknown = $true }}
+    $elements = @($command.CommandElements)
+    for ($i = 1; $i -lt $elements.Count; $i++) {{
+        $e = $elements[$i]
+        if ($e -isnot $parameterType) {{ continue }}
+        $p = $e.ParameterName
+        $sets = ($setterAliases -contains $p) -or @($setters | Where-Object {{ $_.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0
+        if (-not $sets) {{ continue }}
+        $value = if ($null -ne $e.Argument) {{ $e.Argument }} elseif ($i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot $parameterType) {{ $elements[$i + 1] }} else {{ $null }}
+        if ($value -is [System.Management.Automation.Language.StringConstantExpressionAst]) {{
+            & $bind (& $bare $value.Value.TrimStart('+')) $false
+        }} elseif ($null -ne $value) {{ $state.unknown = $true }}
+    }}
+}}
+# Whether `$start` is inside a script block that runs in the guest.
+$inGuest = {{
+    param($start)
+    for ($node = $start.Parent; $null -ne $node; $node = $node.Parent) {{
         $call = $node.Parent
         if (-not ($node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and
             $call -is [System.Management.Automation.Language.CommandAst] -and
@@ -873,20 +932,30 @@ foreach ($command in $commands) {{
         $at = [array]::IndexOf($elements, $node)
         $before = if ($at -gt 0) {{ $elements[$at - 1] }} else {{ $null }}
         if (-not ($before -is $parameterType -and $before.ParameterName -eq 'ScriptBlock')) {{ continue }}
-        $target = $false
         for ($i = 1; $i -lt $elements.Count; $i++) {{
             $e = $elements[$i]
             if ($e -isnot $parameterType) {{ continue }}
-            if ($e.ParameterName -eq 'VMId') {{ $target = $true }}
+            if ($e.ParameterName -eq 'VMId') {{ return $true }}
             if ($e.ParameterName -eq 'Session') {{
                 $value = if ($null -ne $e.Argument) {{ $e.Argument }} elseif ($i + 1 -lt $elements.Count) {{ $elements[$i + 1] }} else {{ $null }}
-                if ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                    $vmSession[$value.VariablePath.UserPath] -eq $true) {{ $target = $true }}
+                if ($value -is $variableType -and $value.VariablePath.IsUnqualified -and -not $state.unknown -and
+                    $vmSession[$value.VariablePath.UserPath] -eq $true) {{ return $true }}
             }}
         }}
-        if ($target) {{ $inGuest = $true; break }}
     }}
-    if ($inGuest) {{ $inside.Add($name) }} else {{ $outside.Add($name) }}
+    return $false
+}}
+$inside = New-Object 'System.Collections.Generic.List[string]'
+$outside = New-Object 'System.Collections.Generic.List[string]'
+foreach ($command in $commands) {{
+    $name = $command.GetCommandName()
+    if ($null -eq $name -or $guarded -notcontains $name) {{ continue }}
+    if (& $inGuest $command) {{ $inside.Add($name) }} else {{ $outside.Add($name) }}
+}}
+$redirectionsInside = 0
+$redirectionsOutside = New-Object 'System.Collections.Generic.List[string]'
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst] }}, $true))) {{
+    if (& $inGuest $node) {{ $redirectionsInside += 1 }} else {{ $redirectionsOutside.Add($node.Extent.Text) }}
 }}
 [pscustomobject]@{{
     errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }})
@@ -894,6 +963,8 @@ foreach ($command in $commands) {{
     outside = @($outside)
     sessions = [int]$sessions
     bad_sessions = @($badSessions)
+    redirections_inside = [int]$redirectionsInside
+    redirections_outside = @($redirectionsOutside)
 }}"#,
                 file = quote(&file.display().to_string()),
                 guarded = guarded.join(", ")
@@ -934,6 +1005,53 @@ foreach ($command in $commands) {{
                 assert_eq!(found.outside.len(), 1, "{text}: {found:?}");
                 assert!(found.inside.is_empty(), "{text}: {found:?}");
             }
+            // A good session in `$s`, then another binding of `$s` in any form: the session is
+            // no longer known to be the VM's, so its script block counts as the host's.
+            let rebinds = [
+                "[System.Management.Automation.Runspaces.PSSession]$s = Get-PSSession",
+                "$s, $t = (Get-PSSession), 1",
+                "$global:s = Get-PSSession",
+                "$script:s = Get-PSSession",
+                "$s += Get-PSSession",
+                "$s++",
+                "function f { param($s) $s }; f (Get-PSSession)",
+                "function f($s) { $s }; f (Get-PSSession)",
+                "foreach ($s in Get-PSSession) { }",
+                "Get-PSSession -OutVariable s",
+                "Get-PSSession -ov s",
+                "Get-PSSession -OutVar +s",
+                "Get-PSSession -OutVariable:global:s",
+                "Get-PSSession -PipelineVariable s | ForEach-Object { 1 }",
+                "Get-PSSession -pv s | ForEach-Object { 1 }",
+                // A name that is not a constant could be any variable's.
+                "Get-PSSession -OutVariable $name",
+            ];
+            for rebind in rebinds {
+                let text = format!(
+                    "{vm_session}\n{rebind}\nInvoke-Command -Session $s -ScriptBlock {{ Remove-Item x }}"
+                );
+                let found = placed(&text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.outside, ["Remove-Item"], "{text}: {found:?}");
+                assert!(found.inside.is_empty(), "{text}: {found:?}");
+            }
+            // A good session used under a scope qualifier may be another variable.
+            let text = format!(
+                "{vm_session}\nInvoke-Command -Session $global:s -ScriptBlock {{ Remove-Item x }}"
+            );
+            assert_eq!(placed(&text).outside, ["Remove-Item"], "{text}");
+            // A redirection to a file writes it wherever it runs: on the host outside a guest
+            // script block.
+            for text in ["'x' > 'C:\\x'", "'x' >> C:\\x", "Get-Item x 2> C:\\x", "& { 1 *> C:\\x }"]
+            {
+                let found = placed(text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.redirections_outside.len(), 1, "{text}: {found:?}");
+                assert!(found.outside.is_empty(), "{text}: {found:?}");
+            }
+            let found = placed("Invoke-Command -VMId ([guid]'x') -ScriptBlock { 'x' > 'C:\\x' }");
+            assert!(found.redirections_outside.is_empty(), "{found:?}");
+            assert_eq!(found.redirections_inside, 1, "{found:?}");
             // Every New-PSSession must name the VM, and nothing else; a session from one that
             // does not is not the VM's either.
             let sessions = [
@@ -1007,6 +1125,12 @@ foreach ($command in $commands) {{
                     "{} opens a session that is not the VM's: {:?}",
                     script.name,
                     found.bad_sessions
+                );
+                assert!(
+                    found.redirections_outside.is_empty(),
+                    "{} redirects to a file on the host: {:?}",
+                    script.name,
+                    found.redirections_outside
                 );
                 if found.sessions > 0 {
                     with_sessions.push(script.name);
