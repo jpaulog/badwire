@@ -84,6 +84,11 @@ pub struct GuestReport {
     pub suite: Option<String>,
     /// The filter, if one was given.
     pub filter: Option<String>,
+    /// Whether `badwire-vmtests` ran elevated: its token's integrity level was High or above
+    /// ([`crate::elevation`]). `null`, or absent in a document from before the field, when it
+    /// could not be read; the harness fails the run unless it is `true`.
+    #[serde(default)]
+    pub elevated: Option<bool>,
     /// Every selected test, in catalog order, including the skipped ones.
     pub tests: Vec<TestReport>,
 }
@@ -243,12 +248,23 @@ mod tests {
             schema_version: RESULTS_SCHEMA_VERSION,
             suite: Some("smoke".into()),
             filter: None,
+            elevated: Some(true),
             tests: vec![test("T-SMOKE-1", TestResult::Passed, Some("ok"))],
         };
         let text = serde_json::to_string(&report).unwrap();
         assert!(text.contains("\"result\":\"passed\""), "{text}");
+        assert!(text.contains("\"elevated\":true"), "{text}");
         let back: GuestReport = serde_json::from_str(&text).unwrap();
         assert_eq!(back, report);
         assert!(back.passed());
+    }
+
+    #[test]
+    fn results_without_the_elevation_field_read_as_unknown() {
+        let text = r#"{"schema_version":1,"suite":"smoke","filter":null,"tests":[]}"#;
+        let report: GuestReport = serde_json::from_str(text).unwrap();
+        assert_eq!(report.elevated, None);
+        let text = r#"{"schema_version":1,"suite":null,"filter":null,"elevated":null,"tests":[]}"#;
+        assert_eq!(serde_json::from_str::<GuestReport>(text).unwrap().elevated, None);
     }
 }

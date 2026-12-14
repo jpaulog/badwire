@@ -253,12 +253,32 @@ fn tcp_ok() -> ProbeRun {
 }
 
 fn guest_results(result: &str) -> String {
-    json!({
-        "schema_version": 1, "suite": "smoke", "filter": null,
-        "tests": [{ "id": "T-SMOKE-1", "result": result, "duration_s": 15.5,
-            "message": "loopback: all good", "artefacts": ["T-SMOKE-1/loopback-tcp.json"] }],
-    })
-    .to_string()
+    guest_document(json!(true), &[("T-SMOKE-1", result)])
+}
+
+/// `results.json` with `elevated` (left out when it is `"absent"`) and one entry per pair.
+fn guest_document(elevated: Value, entries: &[(&str, &str)]) -> String {
+    let tests: Vec<Value> = entries
+        .iter()
+        .map(|(id, result)| {
+            json!({ "id": id, "result": result, "duration_s": 15.5,
+                "message": "loopback: all good", "artefacts": [format!("{id}/loopback-tcp.json")] })
+        })
+        .collect();
+    let mut document = json!({
+        "schema_version": 1, "suite": "smoke", "filter": null, "elevated": elevated,
+        "tests": tests,
+    });
+    if elevated == json!("absent") {
+        document.as_object_mut().unwrap().remove("elevated");
+    }
+    document.to_string()
+}
+
+/// Makes the fake `collect` copy `text` as `vm/results.json`, and nothing else.
+fn collects(bench: &Bench, text: String) {
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes("collect", bench.dir.join("vm").join("results.json"), text);
 }
 
 fn ping(utc_ms: i64, elevated: bool) -> Value {
@@ -386,9 +406,14 @@ impl Bench {
     }
 
     fn run(&self, suite: Option<Suite>, filter: Option<&str>) -> Summary {
+        self.run_with(suite, filter, None)
+    }
+
+    /// A run that opened with `stale`, what `open_run` says of a `latest` it could not remove.
+    fn run_with(&self, suite: Option<Suite>, filter: Option<&str>, stale: Option<&str>) -> Summary {
         let selection = catalog::select(suite, filter).unwrap();
         let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
-        run(&self.runner, &self.host, &config(), &plan, &self.dir, false)
+        run(&self.runner, &self.host, &config(), &plan, &self.dir, false, stale)
     }
 
     fn smoke(&self) -> Summary {
@@ -894,7 +919,7 @@ fn missing_or_malformed_results_are_errors() {
     bench.runner.writes(
         "collect",
         bench.dir.join("vm").join("results.json"),
-        json!({ "schema_version": 1, "suite": "smoke", "filter": null, "tests": [] }).to_string(),
+        guest_document(json!(true), &[]),
     );
     let summary = bench.smoke();
     assert_eq!(
@@ -1147,7 +1172,13 @@ fn a_vm_that_stops_answering_after_another_failure_is_still_restored() {
     );
     let summary = bench.smoke();
     assert_eq!(bench.runner.count("restore"), 2, "the watchdog restored the VM");
-    assert!(summary.reason.as_deref().unwrap().starts_with("the VM stopped answering"));
+    // The first reason comes first; the collection's own failure does not hide it.
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.starts_with("the process did not finish within 900 s; "), "{reason}");
+    assert!(
+        reason.contains("; then the VM stopped answering (collecting the results gave no answer"),
+        "{reason}"
+    );
 
     // The VM stops answering when the harness stops the hung tests.
     let bench = Bench::healthy();
@@ -1286,7 +1317,8 @@ fn exit_code_1_with_results_that_hold_no_failure_fails_the_run() {
     let reason = summary.reason.as_deref().unwrap_or_default();
     assert!(
         reason.starts_with(
-            "badwire-vmtests exited with 1, but vm/results.json holds no failed or errored test"
+            "badwire-vmtests exited with 1, but no result the verdicts used is failed or errored: \
+             the exit code and vm/results.json disagree"
         ),
         "{reason}"
     );
@@ -1442,9 +1474,10 @@ fn older_latest(root: &Path) {
 
 #[test]
 fn latest_is_removed_as_soon_as_the_run_has_its_folder() {
+    let bench = Bench::healthy();
     let root = temp_dir("open-run");
     older_latest(&root);
-    let (dir, stale) = open_run(&root, BASE_MS).unwrap();
+    let (dir, stale) = open_run(&bench.host, &root, BASE_MS).unwrap();
     assert_eq!(stale, None);
     assert!(dir.is_dir());
     assert!(dir.ends_with("2026-12-14T15-04-05Z"));
@@ -1458,7 +1491,7 @@ fn latest_is_removed_as_soon_as_the_run_has_its_folder() {
         "the older run itself is kept"
     );
     // With no `latest` there is nothing to remove, and that is not an error.
-    let (_, stale) = open_run(&root, BASE_MS).unwrap();
+    let (_, stale) = open_run(&bench.host, &root, BASE_MS).unwrap();
     assert_eq!(stale, None);
     let _ = fs::remove_dir_all(&root);
 }
@@ -1472,7 +1505,8 @@ fn a_latest_that_is_a_junction_is_removed_when_a_run_opens() {
     fs::create_dir_all(&old).unwrap();
     fs::write(old.join("summary.json"), "older, passed").unwrap();
     assert_eq!(link_latest(&WindowsPowerShell::new(), &root, &old), Ok("junction"));
-    let (_, stale) = open_run(&root, BASE_MS).unwrap();
+    let bench = Bench::healthy();
+    let (_, stale) = open_run(&bench.host, &root, BASE_MS).unwrap();
     assert_eq!(stale, None);
     assert!(fs::symlink_metadata(root.join("latest")).is_err());
     assert_eq!(fs::read_to_string(old.join("summary.json")).unwrap(), "older, passed");
@@ -1557,4 +1591,254 @@ fn control_characters_never_reach_the_terminal() {
     // Every line the run printed went through the same filter.
     let log = fs::read_to_string(bench.dir.join("harness.log")).unwrap();
     assert!(!log.chars().any(|c| c.is_control() && c != '\n'), "{log:?}");
+    // So does the line about `latest`, which can quote an error from Windows.
+    let screen = render(&summary, &bench.dir, "latest is STALE: x (\u{1b}[2Jdenied\r\n)");
+    assert!(screen.ends_with("latest is STALE: x ( [2Jdenied  )"), "{screen:?}");
+    assert!(!screen.chars().any(|c| c.is_control() && c != '\n'), "{screen:?}");
+}
+
+#[test]
+fn results_that_do_not_show_an_elevated_run_fail_it() {
+    let cases = [
+        (
+            json!(false),
+            "badwire-vmtests ran without elevation (vm/results.json reads elevated false)",
+        ),
+        (Value::Null, "vm/results.json does not say whether badwire-vmtests ran elevated"),
+        (json!("absent"), "vm/results.json does not say whether badwire-vmtests ran elevated"),
+    ];
+    for (elevated, expected) in cases {
+        let bench = Bench::healthy();
+        collects(&bench, guest_document(elevated.clone(), &[("T-SMOKE-1", "passed")]));
+        let summary = bench.smoke();
+        assert!(!summary.passed(), "{elevated}");
+        let reason = summary.reason.as_deref().unwrap_or_default();
+        assert!(reason.starts_with(expected), "{elevated}: {reason}");
+        // The test's own result is what the guest measured; the run fails on the reason.
+        assert_eq!(smoke_test(&summary).result, TestResult::Passed);
+    }
+    // An elevated run passes, as in every healthy run.
+    let bench = Bench::healthy();
+    collects(&bench, guest_document(json!(true), &[("T-SMOKE-1", "passed")]));
+    assert!(bench.smoke().passed());
+}
+
+#[test]
+fn failures_in_results_that_no_verdict_used_fail_the_run() {
+    // A second entry for a test, an ID that was not selected, a selected ID that is not
+    // implemented: none of them is a verdict, and each failure must still fail the run.
+    type Case<'a> = (Option<Suite>, &'a [(&'a str, &'a str)], &'a str);
+    let cases: [Case<'_>; 3] = [
+        (
+            Some(Suite::Smoke),
+            &[("T-SMOKE-1", "passed"), ("T-SMOKE-1", "failed")],
+            "T-SMOKE-1 failed (a later entry for an ID that already has one)",
+        ),
+        (
+            Some(Suite::Smoke),
+            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "error")],
+            "T-DRV-1 error (not selected)",
+        ),
+        (
+            Some(Suite::Full),
+            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "failed")],
+            "T-DRV-1 failed (not implemented yet, so reported skipped)",
+        ),
+    ];
+    for (suite, entries, expected) in cases {
+        let bench = Bench::healthy();
+        collects(&bench, guest_document(json!(true), entries));
+        let summary = bench.run(suite, None);
+        assert!(!summary.passed(), "{entries:?}");
+        assert_eq!(smoke_test(&summary).result, TestResult::Passed, "the verdict is the first");
+        let reason = summary.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.starts_with(
+                "vm/results.json holds failed or errored entries that no verdict used: "
+            ),
+            "{reason}"
+        );
+        assert!(reason.contains(expected), "{reason}");
+    }
+    // Passed and skipped entries that no verdict used change nothing.
+    let bench = Bench::healthy();
+    collects(
+        &bench,
+        guest_document(json!(true), &[("T-SMOKE-1", "passed"), ("T-DRV-1", "skipped")]),
+    );
+    assert!(bench.smoke().passed());
+}
+
+#[test]
+fn exit_code_1_is_judged_on_the_verdicts_the_host_used() {
+    // The only failure is in an entry no verdict used: exit code 1 is still a contradiction.
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "1" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    collects(
+        &bench,
+        guest_document(json!(true), &[("T-SMOKE-1", "passed"), ("T-DRV-1", "failed")]),
+    );
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("T-DRV-1 failed (not selected)"), "{reason}");
+    assert!(
+        reason.contains(
+            "badwire-vmtests exited with 1, but no result the verdicts used is failed or errored"
+        ),
+        "{reason}"
+    );
+}
+
+/// Sets a bench up for one failure.
+type SetUp = Box<dyn Fn(&Bench)>;
+
+/// Quick guest errors after PowerShell Direct first answered: the step that fails, how, and
+/// the start of the run's reason.
+fn quick_errors() -> Vec<(&'static str, SetUp, &'static str)> {
+    vec![
+        (
+            "copy",
+            Box::new(|bench: &Bench| {
+                bench.runner.set("prepare", vec![Answer::Throw("There is not enough space.")]);
+            }),
+            "copying the binaries failed: There is not enough space.",
+        ),
+        (
+            "copy",
+            Box::new(|bench: &Bench| {
+                let mut bad = hashes();
+                bad["guest"][1]["sha256"] = json!("CC");
+                bench.runner.json("prepare", bad);
+            }),
+            "badwire-vmtests.exe differs in the VM after the copy (SHA-256)",
+        ),
+        (
+            "firewall",
+            Box::new(|bench: &Bench| {
+                bench.runner.set("firewall", vec![Answer::Throw("Access is denied.")]);
+            }),
+            "adding the firewall rule failed: Access is denied.",
+        ),
+        (
+            "run",
+            Box::new(|bench: &Bench| {
+                bench.runner.set("launch", vec![Answer::Throw("Win32_Process.Create returned 9.")]);
+            }),
+            "starting a process in the VM failed: Win32_Process.Create returned 9.",
+        ),
+        (
+            "clock",
+            Box::new(|bench: &Bench| {
+                bench
+                    .runner
+                    .set("ping", vec![Answer::Ping { offset_ms: -3_600_000, elevated: true }]);
+            }),
+            "the guest's clock is 3600.0 s behind",
+        ),
+        (
+            "wait",
+            Box::new(|bench: &Bench| {
+                bench.runner.set("ping", vec![Answer::Ping { offset_ms: 0, elevated: false }]);
+            }),
+            "the PowerShell Direct session of 'WIN11\\tester' is not elevated",
+        ),
+    ]
+}
+
+#[test]
+fn a_quick_guest_error_after_the_first_answer_still_collects_the_evidence() {
+    for (failed, set_up, expected) in quick_errors() {
+        let bench = Bench::healthy();
+        // No results: the tests never ran, so nothing may be read as their verdict.
+        bench.runner.files.borrow_mut().clear();
+        set_up(&bench);
+        let summary = bench.smoke();
+        assert!(!summary.passed());
+        let reason = summary.reason.as_deref().unwrap_or_default();
+        assert!(reason.starts_with(expected), "{failed}: {reason}");
+        assert_eq!(step(&summary, failed).result, StepResult::Failed, "{failed}");
+        assert_eq!(bench.runner.count("collect"), 1, "{failed}: the evidence is collected");
+        assert_eq!(step(&summary, "collect").result, StepResult::Ok, "{failed}");
+        assert_eq!(bench.runner.count("restore"), 1, "{failed}: a quick error restores nothing");
+        assert_eq!(summary.steps.last().map(|step| step.name), Some("collect"), "{failed}");
+    }
+}
+
+#[test]
+fn a_collection_that_fails_after_a_quick_error_never_hides_the_first_reason() {
+    // It fails quickly: recorded as a step, the reason is the first one.
+    let bench = Bench::healthy();
+    bench.runner.set("prepare", vec![Answer::Throw("There is not enough space.")]);
+    bench.runner.set("collect", vec![Answer::Throw("Access is denied.")]);
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("copying the binaries failed: There is not enough space.")
+    );
+    assert_eq!(step(&summary, "collect").result, StepResult::Failed);
+    assert_eq!(
+        step(&summary, "collect").detail,
+        "collecting the results failed: Access is denied."
+    );
+
+    // It gets no answer: the watchdog restores, and the first reason still comes first.
+    let bench = Bench::healthy();
+    bench.runner.set("firewall", vec![Answer::Throw("Access is denied.")]);
+    bench.runner.set(
+        "collect",
+        vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(300) })],
+    );
+    let summary = bench.smoke();
+    assert_eq!(bench.runner.count("restore"), 2, "the watchdog restored the VM");
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with(
+            "adding the firewall rule failed: Access is denied.; then the VM stopped answering \
+             (collecting the results gave no answer within 300 s)"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
+fn nothing_is_collected_from_a_guest_that_never_answered() {
+    let bench = Bench::healthy();
+    bench
+        .runner
+        .set("ping", vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })]);
+    let _ = bench.smoke();
+    assert_eq!(bench.runner.count("collect"), 0);
+
+    let bench = Bench::healthy();
+    bench.runner.set("start", vec![Answer::Throw("The virtual machine could not be started.")]);
+    let _ = bench.smoke();
+    assert_eq!(bench.runner.count("collect"), 0);
+}
+
+#[test]
+fn a_latest_that_cannot_be_removed_when_the_run_opens_is_logged_and_listed() {
+    let bench = Bench::healthy();
+    older_latest(&bench.root);
+    bench.host.remove_fails.set(true);
+    let (dir, stale) = open_run(&bench.host, &bench.root, BASE_MS).unwrap();
+    assert!(dir.is_dir());
+    let stale = stale.unwrap();
+    assert!(stale.starts_with("latest is STALE: "), "{stale}");
+    assert!(stale.contains("Access is denied."), "{stale}");
+    assert_eq!(
+        fs::read_to_string(bench.root.join("latest").join("summary.json")).unwrap(),
+        "older, passed"
+    );
+    // The run records it in its harness log and in the summary's warnings.
+    let summary = bench.run_with(Some(Suite::Smoke), None, Some(&stale));
+    assert!(summary.warnings.contains(&stale), "{:?}", summary.warnings);
+    assert!(summary.passed(), "a warning does not fail the run");
+    let log = fs::read_to_string(bench.dir.join("harness.log")).unwrap();
+    assert!(log.contains(&stale), "{log}");
 }

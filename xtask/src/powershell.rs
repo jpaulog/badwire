@@ -95,7 +95,7 @@ pub(crate) trait Runner {
     /// Runs `script` and returns its result with its error output, which is kept whatever the
     /// result, including after a timeout. A fake runner has none.
     fn run_keeping_stderr(&self, script: &Script) -> Ran {
-        Ran { result: self.run(script), stderr: String::new(), elapsed: Duration::ZERO }
+        Ran { result: self.run(script), stderr: String::new(), elapsed: Duration::ZERO, kill: None }
     }
 }
 
@@ -108,6 +108,9 @@ pub(crate) struct Ran {
     pub(crate) stderr: String,
     /// How long the call took.
     pub(crate) elapsed: Duration,
+    /// After a timeout, what the script that ended the call's process tree reported: how it
+    /// ended and its error output ([`process::kill_tree`]).
+    pub(crate) kill: Option<String>,
 }
 
 /// Why a script could not be run to completion.
@@ -373,8 +376,12 @@ impl Runner for WindowsPowerShell {
 
     fn run_keeping_stderr(&self, script: &Script) -> Ran {
         let started = Instant::now();
-        let fail =
-            |error| Ran { result: Err(error), stderr: String::new(), elapsed: started.elapsed() };
+        let fail = |error| Ran {
+            result: Err(error),
+            stderr: String::new(),
+            elapsed: started.elapsed(),
+            kill: None,
+        };
         if !cfg!(windows) {
             return fail(RunError::NotWindows);
         }
@@ -406,12 +413,14 @@ impl Runner for WindowsPowerShell {
                 Err(RunError::Failed { code: *code, stderr: stderr.clone() })
             }
         };
-        Ran { result, stderr, elapsed: bounded.elapsed }
+        Ran { result, stderr, elapsed: bounded.elapsed, kill: bounded.kill }
     }
 }
 
 /// A runner that writes every call, with its error output and how it ended, to a log file, and
-/// otherwise passes it to the runner it wraps. `vm-test` keeps this log in its results folder.
+/// otherwise passes it to the runner it wraps. After a timeout the entry also holds what the
+/// script that ended the call's process tree reported, with that script's error output.
+/// `vm-test` keeps this log in its results folder.
 pub(crate) struct Recorder<'a> {
     inner: &'a dyn Runner,
     log: PathBuf,
@@ -446,13 +455,18 @@ impl Runner for Recorder<'_> {
             },
             Err(error) => format!("error: {error}"),
         };
+        // After a timeout, the script that ended the call's process tree is a call too.
+        let kill = ran
+            .kill
+            .as_deref()
+            .map(|kill| format!("\n--- its process tree was ended: {kill}"))
+            .unwrap_or_default();
         let entry = format!(
-            "=== call {number}: {} (limit {} s, took {:.1} s): {outcome}\n{}{}",
+            "=== call {number}: {} (limit {} s, took {:.1} s): {outcome}\n{}{kill}\n\n",
             script.name,
             script.timeout.as_secs(),
             ran.elapsed.as_secs_f64(),
             if ran.stderr.is_empty() { "(no error output)" } else { ran.stderr.as_str() },
-            "\n\n"
         );
         // The log is a diagnostic: failing to write it must not fail the call.
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.log) {
@@ -613,10 +627,14 @@ mod tests {
                 } else {
                     Ok(String::from("{}"))
                 };
+                let kill = (script.name == "slow").then(|| {
+                    String::from("the kill script exited with 0\nGet-CimInstance : denied")
+                });
                 Ran {
                     result,
                     stderr: format!("warning from {}", script.name),
                     elapsed: Duration::from_millis(1500),
+                    kill,
                 }
             }
         }
@@ -638,6 +656,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("=== call 2: slow (limit 30 s, took 1.5 s): error: no answer within 30 s\nwarning from slow"), "{text}");
+        // The error output of the script that ended the timed-out call's process tree is kept.
+        assert!(
+            text.contains(
+                "warning from slow\n--- its process tree was ended: the kill script exited with \
+                 0\nGet-CimInstance : denied\n\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("--- its process tree").count(), 1, "{text}");
         assert!(
             text.contains("thrown (limit 30 s, took 1.5 s): script error: no such checkpoint\n")
         );

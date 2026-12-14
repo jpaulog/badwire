@@ -99,9 +99,15 @@ pub(crate) fn build(log: &Path) -> Result<Built, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = command(&cargo, &workspace);
     let ran = process::run_bounded(&mut command, BUILD_TIMEOUT, BUILD_OUTPUT_LIMIT)?;
+    // After a timeout, the report of the script that ended cargo's process tree goes here too.
+    let kill = ran
+        .kill
+        .as_deref()
+        .map(|kill| format!("\n--- the build's process tree was ended: {kill}\n"))
+        .unwrap_or_default();
     let text = format!(
         "$ cargo build --release --locked --target {VM_TARGET} --target-dir target/vm-build \
-         --package {} (CARGO_ENCODED_RUSTFLAGS={STATIC_CRT})\n{}{}",
+         --package {} (CARGO_ENCODED_RUSTFLAGS={STATIC_CRT})\n{}{}{kill}",
         PACKAGES.join(" --package "),
         ran.stdout.text(),
         ran.stderr.text()

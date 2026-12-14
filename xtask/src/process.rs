@@ -73,6 +73,8 @@ pub(crate) struct Bounded {
     pub(crate) stderr: Drained,
     /// How long it ran.
     pub(crate) elapsed: Duration,
+    /// After a timeout or a failed wait, what [`kill_tree`] reported, for the caller's log.
+    pub(crate) kill: Option<String>,
 }
 
 /// Starts `command` with stdin closed and both output streams piped, waits at most `timeout`,
@@ -100,17 +102,22 @@ pub(crate) fn run_bounded(
     let stderr = drain(child.stderr.take(), limit);
 
     let deadline = started + timeout;
+    let mut kill = None;
     let ended = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ended::Exited { code: status.code() },
             Ok(None) if Instant::now() >= deadline => {
-                kill_tree(&mut child, started_at);
+                kill = Some(kill_tree(&mut child, started_at));
                 break Ended::TimedOut;
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(error) => {
-                kill_tree(&mut child, started_at);
-                return Err(format!("waiting for {}: {error}", program_name(command)));
+                let killed = kill_tree(&mut child, started_at);
+                return Err(format!(
+                    "waiting for {}: {error}; its process tree was ended: {}",
+                    program_name(command),
+                    killed.replace('\n', " ")
+                ));
             }
         }
     };
@@ -118,7 +125,7 @@ pub(crate) fn run_bounded(
     // bounded too.
     let stdout = stdout.recv_timeout(PIPE_GRACE).unwrap_or(Drained::Held);
     let stderr = stderr.recv_timeout(PIPE_GRACE).unwrap_or(Drained::Held);
-    Ok(Bounded { ended, stdout, stderr, elapsed: started.elapsed() })
+    Ok(Bounded { ended, stdout, stderr, elapsed: started.elapsed(), kill })
 }
 
 /// The program `command` runs, for messages.
@@ -130,39 +137,80 @@ fn program_name(command: &Command) -> String {
 /// that [`kill_tree_script`] can trace to it; that function's documentation says which those
 /// are and what is not guaranteed.
 ///
-/// `started` is when `child` was started; a process created more than a second before it is
-/// never ended. Errors are ignored: this runs only after something already failed, and the
-/// caller reports that.
-pub(crate) fn kill_tree(child: &mut Child, started: SystemTime) {
+/// `started` is when `child` was started; [`kill_tree_script`] takes the root's creation time
+/// as one second before it. Errors do not stop it: this runs only after something already
+/// failed, and the caller reports that. It returns what the kill script reported, how it ended
+/// and its error output ([`kill_report`]), which the caller keeps in its log.
+pub(crate) fn kill_tree(child: &mut Child, started: SystemTime) -> String {
     let root = child.id();
     // Ending the child first stops it from starting more. Its process ID stays reserved while
     // `child` holds its handle, so its children still name it as their parent.
     let _ = child.kill();
-    if cfg!(windows) {
+    let report = if cfg!(windows) {
         let since_ms = started
             .checked_sub(Duration::from_secs(1))
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_millis());
-        let script = kill_tree_script(root, since_ms);
-        let mut command = Command::new(windows_powershell());
-        command.args(powershell_args()).arg(crate::powershell::encode_command(&script));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(mut killer) =
-            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-        {
-            let deadline = Instant::now() + KILL_TIMEOUT;
-            while matches!(killer.try_wait(), Ok(None)) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
-            }
-            let _ = killer.kill();
-            let _ = killer.wait();
-        }
-    }
+        run_kill_script(&kill_tree_script(root, since_ms))
+    } else {
+        String::from("only the process itself was ended: the tree is traced on Windows only")
+    };
     let _ = child.wait();
+    report
+}
+
+/// Runs the kill script `script` with [`KILL_TIMEOUT`], keeping at most 64 KiB of its error
+/// output, and returns [`kill_report`].
+fn run_kill_script(script: &str) -> String {
+    let mut command = Command::new(windows_powershell());
+    command.args(powershell_args()).arg(crate::powershell::encode_command(script));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut killer =
+        match command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+            Ok(killer) => killer,
+            Err(error) => return format!("the kill script could not start: {error}"),
+        };
+    let stderr = drain(killer.stderr.take(), 64 * 1024);
+    let deadline = Instant::now() + KILL_TIMEOUT;
+    let outcome = loop {
+        match killer.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code().map_or_else(|| String::from("none"), |c| c.to_string());
+                break format!("the kill script exited with {code}");
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = killer.kill();
+                let _ = killer.wait();
+                break format!(
+                    "the kill script did not finish within {} s and was ended",
+                    KILL_TIMEOUT.as_secs()
+                );
+            }
+            Err(error) => {
+                let _ = killer.kill();
+                let _ = killer.wait();
+                break format!("waiting for the kill script failed: {error}");
+            }
+        }
+    };
+    let text = match stderr.recv_timeout(PIPE_GRACE) {
+        Ok(Drained::Complete(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(Drained::TooLarge) => String::from("(more than 64 KiB of error output, not kept)"),
+        Ok(Drained::Held) | Err(_) => String::from("(its error output was still open)"),
+    };
+    kill_report(&outcome, &text)
+}
+
+/// How the kill script ended, `outcome`, and below it its error output `stderr`, decoded from
+/// CLIXML, or `(no error output)`.
+pub(crate) fn kill_report(outcome: &str, stderr: &str) -> String {
+    let text = crate::powershell::decode_stderr(stderr);
+    format!("{outcome}\n{}", if text.is_empty() { "(no error output)" } else { text.as_str() })
 }
 
 /// How far the creation time `Win32_Process` lists may be from the one read through a handle
@@ -232,30 +280,35 @@ $holds = {{
 /// descendant, and its own children are looked at, only if all of this holds:
 ///
 /// - its parent ID is that of `root` or of a process already taken;
-/// - it was created no earlier than that parent, so a child left behind by an earlier holder of
-///   the parent's ID is out;
+/// - its creation time is not earlier than that parent's (the comparison is `-lt`, so a process
+///   created in the same tick as its parent is kept: `-le` would drop real children created in
+///   the same tick, such as a `conhost.exe`);
 /// - after the listing, a handle opened on the process that holds its ID shows the listed
 ///   creation time, so it is the listed process and not a later holder of its ID.
 ///
 /// The handle stays open until the script ends, which keeps the ID from being reused. A process
-/// taken this way therefore held its ID from its creation until after the listing, so every
-/// listed process that names it as parent and is no older than it is its child: a process that
-/// reused the ID of a tree member that ended, and that process's children, are never followed.
+/// taken this way therefore held its ID from its creation until after the listing, so a listed
+/// process that names it as parent and was created later is its child, and a child that an
+/// earlier holder of the ID left behind is dropped because it is older. A process that reused
+/// the ID of a tree member that ended is refused by the handle check, with everything below it.
 /// Each process is ended through its held handle, never by process ID, so a process that took
 /// over an ID between the listing and the kill cannot be hit either.
 ///
 /// What this does not guarantee:
 ///
+/// - Creation times are wall-clock times, and only a child created strictly earlier than its
+///   parent is dropped. A backward step of the wall clock, or two creation times in the same
+///   tick, can therefore still add an unrelated process: a child of an earlier holder of a tree
+///   member's ID that reads as no older than the member. A backward step can also hide a real
+///   descendant, which then reads as older than its parent.
 /// - `root` itself has ended when the script runs, so its creation time is not read but taken
 ///   as `since_ms`, which [`kill_tree`] sets one second before it started the child (process
 ///   creation times come from a coarser clock than `SystemTime`). The caller's open [`Child`]
-///   handle reserves `root`'s ID from then on, but a process that an earlier holder of that ID
-///   created within that one second, and that still runs, would be taken for a child and ended.
+///   handle reserves `root`'s ID from then on, but a still-running child of an earlier holder
+///   of that ID, created within that second, is taken for a child of `root` and ended.
 /// - Not every descendant is found. One whose parent has ended is not traced (its parent's ID
 ///   proves nothing any more), nor is one created after the listing, nor one whose process the
 ///   caller may not open with full access.
-/// - A step of the wall clock between two creations can hide a descendant, since creation times
-///   are compared. It cannot add a process to the tree other than as described for `root`.
 pub(crate) fn kill_tree_script(root: u32, since_ms: u128) -> String {
     format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
@@ -331,6 +384,21 @@ mod tests {
         assert_eq!(none.recv().unwrap(), Drained::Complete(Vec::new()));
         assert_eq!(Drained::TooLarge.text(), "");
         assert_eq!(Drained::Complete(b"a\xffb".to_vec()).text(), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn the_kill_report_keeps_the_scripts_error_output() {
+        assert_eq!(
+            kill_report(
+                "the kill script exited with 1",
+                "#< CLIXML\r\n<Objs><S S=\"Error\">boom_x000D__x000A_</S></Objs>"
+            ),
+            "the kill script exited with 1\nboom"
+        );
+        assert_eq!(
+            kill_report("the kill script exited with 0", " \r\n"),
+            "the kill script exited with 0\n(no error output)"
+        );
     }
 
     #[test]
@@ -482,6 +550,10 @@ try {
             let ran = run_bounded(&mut command, Duration::from_secs(15), 1024).unwrap();
             assert_eq!(ran.ended, Ended::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(60));
+            // What the kill script reported is kept for the caller's log.
+            let kill = ran.kill.clone().unwrap_or_default();
+            assert!(kill.starts_with("the kill script exited with 0"), "{kill}");
+            assert!(kill.ends_with("(no error output)"), "{kill}");
             let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
             let _ = std::fs::remove_file(&pid_file);
             let query = format!(
@@ -503,6 +575,7 @@ try {
             command.args(["/d", "/c", "echo out& echo err 1>&2& exit /b 3"]);
             let ran = run_bounded(&mut command, Duration::from_secs(30), 1024).unwrap();
             assert_eq!(ran.ended, Ended::Exited { code: Some(3) });
+            assert_eq!(ran.kill, None, "nothing was ended");
             assert_eq!(ran.stdout.text().trim(), "out");
             assert_eq!(ran.stderr.text().trim(), "err");
         }

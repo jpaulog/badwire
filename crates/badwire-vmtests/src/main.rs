@@ -7,8 +7,9 @@
 //! ```
 //!
 //! It writes `results.json` and `junit.xml` to `--out`, and each test's files to a folder named
-//! after its ID. Exit code 0 when no selected test failed, 1 when one failed or ended in an
-//! error, 2 for a usage error. It runs only on Windows; elsewhere it builds and exits 1.
+//! after its ID. `results.json` also says whether it ran elevated. Exit code 0 when no selected
+//! test failed, 1 when one failed or ended in an error, 2 for a usage error. It runs only on
+//! Windows; elsewhere it builds and exits 1.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use badwire_vmtests::catalog::{self, Entry, Suite};
+use badwire_vmtests::elevation;
 use badwire_vmtests::report::{
     self, GuestReport, JUNIT_FILE, RESULTS_FILE, RESULTS_SCHEMA_VERSION, TestReport, TestResult,
 };
@@ -100,6 +102,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let probe = args.probe.unwrap_or_else(sibling_probe);
+    // The harness fails the run unless this is true; why it is unknown goes to stderr, which
+    // the harness keeps as vm/vmtests.stderr.txt.
+    let elevated = match elevation::elevated() {
+        Ok(elevated) => Some(elevated),
+        Err(error) => {
+            eprintln!("badwire-vmtests: could not tell whether it runs elevated: {error}");
+            None
+        }
+    };
 
     let mut tests = Vec::new();
     for entry in selection.run.iter().chain(&selection.not_implemented) {
@@ -121,6 +132,7 @@ fn main() -> ExitCode {
         schema_version: RESULTS_SCHEMA_VERSION,
         suite: args.suite.map(|suite| suite.name().to_owned()),
         filter: args.filter,
+        elevated,
         tests,
     };
     let written = serde_json::to_string_pretty(&results)

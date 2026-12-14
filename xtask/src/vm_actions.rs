@@ -762,6 +762,133 @@ mod tests {
             );
         }
 
+        /// The commands that change a network setting, processes or files, which the allow-list
+        /// admits only for the guest.
+        const GUEST_ONLY: [&str; 4] =
+            ["New-NetFirewallRule", "Remove-NetFirewallRule", "Stop-Process", "Remove-Item"];
+
+        #[derive(Debug, Deserialize)]
+        struct Placed {
+            errors: Vec<String>,
+            /// Uses of a [`GUEST_ONLY`] command inside a guest script block.
+            inside: Vec<String>,
+            /// Uses anywhere else, which would run on the host.
+            outside: Vec<String>,
+        }
+
+        /// Parses `text` with the real PowerShell parser, without running it, and sorts each use
+        /// of a [`GUEST_ONLY`] command by where it is. A use counts as inside the guest only if
+        /// one of the script blocks around it is the argument of `-ScriptBlock` of an
+        /// `Invoke-Command` that names the VM (`-VMId`) or a session (`-Session`; every session
+        /// in these scripts is opened with `New-PSSession -VMId`). Without either,
+        /// `Invoke-Command` runs on the host.
+        fn placed(text: &str) -> Placed {
+            let guarded: Vec<String> = GUEST_ONLY.iter().map(|name| quote(name)).collect();
+            let body = format!(
+                r#"$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput({text}, [ref]$null, [ref]$errors)
+$guarded = @({guarded})
+$inside = New-Object 'System.Collections.Generic.List[string]'
+$outside = New-Object 'System.Collections.Generic.List[string]'
+$found = $ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true)
+foreach ($command in @($found)) {{
+    $name = $command.GetCommandName()
+    if ($null -eq $name -or $guarded -notcontains $name) {{ continue }}
+    $inGuest = $false
+    for ($node = $command.Parent; $null -ne $node; $node = $node.Parent) {{
+        $call = $node.Parent
+        if (-not ($node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and
+            $call -is [System.Management.Automation.Language.CommandAst] -and
+            $call.GetCommandName() -eq 'Invoke-Command')) {{ continue }}
+        $elements = @($call.CommandElements)
+        $at = [array]::IndexOf($elements, $node)
+        $names = @(foreach ($e in $elements) {{ if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {{ $e.ParameterName }} }})
+        $before = if ($at -gt 0) {{ $elements[$at - 1] }} else {{ $null }}
+        if ($before -is [System.Management.Automation.Language.CommandParameterAst] -and
+            $before.ParameterName -eq 'ScriptBlock' -and
+            ($names -contains 'VMId' -or $names -contains 'Session')) {{ $inGuest = $true; break }}
+    }}
+    if ($inGuest) {{ $inside.Add($name) }} else {{ $outside.Add($name) }}
+}}
+[pscustomobject]@{{
+    errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }})
+    inside = @($inside)
+    outside = @($outside)
+}}"#,
+                text = quote(text),
+                guarded = guarded.join(", ")
+            );
+            let parser = Script { name: "parse", body, timeout: Duration::from_secs(60) };
+            call(&WindowsPowerShell::new(), &parser).unwrap()
+        }
+
+        /// The check itself: it must catch a host-level use and an `Invoke-Command` that runs on
+        /// the host, and accept the guest's forms. These are only parsed, never run.
+        #[test]
+        fn the_guest_only_check_tells_the_host_from_the_guest() {
+            let host = [
+                "Remove-Item -LiteralPath 'C:\\x' -Recurse -Force",
+                "Invoke-Command -ScriptBlock { New-NetFirewallRule -Name x }",
+                "& { Stop-Process -Id 1 }",
+                "Invoke-Command -VMId ([guid]'x') -ArgumentList 1 { Remove-NetFirewallRule -Name x }",
+                "Invoke-Command -VMId ([guid]'x') -ScriptBlock { 1 }; Remove-Item x",
+            ];
+            for text in host {
+                let found = placed(text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.outside.len(), 1, "{text}: {found:?}");
+                assert!(found.inside.is_empty(), "{text}: {found:?}");
+            }
+            let guest = [
+                "Invoke-Command -VMId ([guid]'x') -ArgumentList 1 -ScriptBlock { param($a) Remove-Item $a }",
+                "Invoke-Command -Session $s -ErrorAction Stop -ScriptBlock { & { Stop-Process -Id 1 } }",
+            ];
+            for text in guest {
+                let found = placed(text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.inside.len(), 1, "{text}: {found:?}");
+                assert!(found.outside.is_empty(), "{text}: {found:?}");
+            }
+        }
+
+        /// The allow-list below admits commands that change network settings, processes and
+        /// files. Each of them may run only in the guest: a host-level use fails this test.
+        #[test]
+        fn network_process_and_file_changes_run_only_in_the_guest() {
+            let launched = Launched { pid: 7, created: String::new() };
+            let local = Ipv4Addr::new(192, 168, 77, 2);
+            let remote = Ipv4Addr::new(192, 168, 77, 1);
+            let scripts = [
+                restore(VM_ID, "clean", CHECKPOINT_ID),
+                start(VM_ID),
+                ping(VM_ID, "badwire-vm"),
+                prepare(VM_ID, "badwire-vm", &[Path::new("C:\\x\\a.exe")]),
+                firewall(VM_ID, "badwire-vm", "C:\\p.exe", local, remote),
+                launch(VM_ID, "badwire-vm", &sample_launch()).unwrap(),
+                poll(VM_ID, "badwire-vm", &launched, "C:\\e.txt"),
+                read(VM_ID, "badwire-vm", "C:\\f.txt", 4096),
+                stop(VM_ID, "badwire-vm"),
+                collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
+                junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
+            ];
+            let mut seen = Vec::new();
+            for script in scripts {
+                let found = placed(&script.full_text());
+                assert!(found.errors.is_empty(), "{}: {:?}", script.name, found.errors);
+                assert!(
+                    found.outside.is_empty(),
+                    "{} runs {:?} on the host",
+                    script.name,
+                    found.outside
+                );
+                seen.extend(found.inside);
+            }
+            // The check saw every one of them where the scripts use it.
+            for name in GUEST_ONLY {
+                assert!(seen.iter().any(|found| found == name), "{name} was not found: {seen:?}");
+            }
+        }
+
         #[test]
         fn every_action_script_parses_and_runs_only_allowed_commands() {
             let launched = Launched { pid: 7, created: String::new() };

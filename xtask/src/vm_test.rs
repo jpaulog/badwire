@@ -24,12 +24,17 @@
 //! 11. `collect`: Event Log excerpts and the guest's results folder, copied to `vm/`.
 //!
 //! The watchdog: once PowerShell Direct has answered after the restore, a guest call that gets
-//! no answer within its time limit, or calls that keep failing for 60 s, make the harness
-//! restore the checkpoint and fail the run with that reason. Before that first answer, the boot
-//! deadline of step 4 applies instead and nothing is restored again.
+//! no answer within its time limit, or calls that keep failing for 60 s in the poll and clock
+//! loops, make the harness restore the checkpoint and fail the run with that reason. Before
+//! that first answer, the boot deadline of step 4 applies instead and nothing is restored
+//! again. Any other failure after that first answer (a quick error in the copy, the firewall
+//! rule or the launch, a clock that stays off, a session that is not elevated) restores
+//! nothing, since the next run restores anyway, but still runs step 11 before the run ends.
 //!
-//! The run passes when no step failed and every implemented test that was selected passed. An
-//! exit code of 1 from `badwire-vmtests` with results that hold no failure fails it too.
+//! The run passes when no step failed and every implemented test that was selected passed. It
+//! fails too when `results.json` does not say that `badwire-vmtests` ran elevated, when it holds
+//! a failed or errored entry that no verdict used, or when `badwire-vmtests` exited with 1 while
+//! none of the results the verdicts used failed.
 //!
 //! `latest` is removed as soon as the run has its folder, before step 1, and made again by
 //! [`finish`]; an interrupted run leaves none.
@@ -218,13 +223,16 @@ pub(crate) struct Summary {
     /// `passed` or `failed`.
     pub(crate) result: RunResult,
     /// Why the run failed apart from its tests' own results: it stopped before they could
-    /// finish, or `badwire-vmtests` contradicted the results it wrote. Otherwise `null`.
+    /// finish, or the results `badwire-vmtests` wrote cannot be taken as they are (not shown to
+    /// be elevated, a failure no verdict used, an exit code that contradicts them). Otherwise
+    /// `null`.
     pub(crate) reason: Option<String>,
     /// The guest's Windows build, once PowerShell Direct answered; otherwise `null`.
     pub(crate) windows_build: Option<String>,
     /// The VM and checkpoint.
     pub(crate) vm: VmSummary,
-    /// The warnings of the setup checks.
+    /// The warnings of the setup checks, after the `latest is STALE` message when `latest` could
+    /// not be removed as the run opened.
     pub(crate) warnings: Vec<String>,
     /// The steps, in order.
     pub(crate) steps: Vec<Step>,
@@ -250,6 +258,15 @@ enum Halt {
     Failed(String),
     /// The VM gave no answer for [`WATCHDOG`] or longer.
     Unresponsive(String),
+}
+
+impl Halt {
+    /// Why the run stopped.
+    fn into_reason(self) -> String {
+        match self {
+            Self::Refused(reason) | Self::Failed(reason) | Self::Unresponsive(reason) => reason,
+        }
+    }
 }
 
 /// Why a guest call failed.
@@ -284,6 +301,12 @@ struct Run<'a> {
     /// The ID of the checkpoint the setup check judged; the only one a restore accepts.
     checkpoint_id: String,
     last_answer: Duration,
+    /// PowerShell Direct has answered since the restore: from then on a failure still collects
+    /// what the guest holds.
+    answered: bool,
+    /// The reason of a failure after the guest answered, kept when the collection that followed
+    /// it got no answer and the watchdog's reason is added.
+    earlier: Option<String>,
     events_since_ms: i64,
     tests_started: bool,
     vmtests_exit: Option<Option<i32>>,
@@ -291,7 +314,9 @@ struct Run<'a> {
     host_probe: Option<PathBuf>,
 }
 
-/// Runs `plan` against the VM of `config`, writing into the run folder `dir`.
+/// Runs `plan` against the VM of `config`, writing into the run folder `dir`. `stale` is what
+/// [`open_run`] said of a `latest` it could not remove; the run logs it and lists it under
+/// `warnings`.
 pub(crate) fn run(
     runner: &dyn Runner,
     host: &dyn Host,
@@ -299,6 +324,7 @@ pub(crate) fn run(
     plan: &Plan,
     dir: &Path,
     echo: bool,
+    stale: Option<&str>,
 ) -> Summary {
     let started_ms = host.utc_ms();
     let started = host.now();
@@ -314,25 +340,38 @@ pub(crate) fn run(
         vm_id: String::new(),
         checkpoint_id: String::new(),
         last_answer: started,
+        answered: false,
+        earlier: None,
         events_since_ms: started_ms,
         tests_started: false,
         vmtests_exit: None,
         switch: None,
         host_probe: None,
     };
+    if let Some(stale) = stale {
+        run.say(stale);
+        run.warnings.push(stale.to_owned());
+    }
     let halt = run.execute(plan).err();
     let reason = match halt {
         None => None,
         Some(Halt::Refused(reason)) => Some(format!("{reason}; nothing was changed")),
         Some(Halt::Failed(reason)) => Some(reason),
-        Some(Halt::Unresponsive(reason)) => Some(run.watchdog(&reason)),
+        Some(Halt::Unresponsive(reason)) => {
+            let watchdog = run.watchdog(&reason);
+            Some(match run.earlier.take() {
+                Some(first) => format!("{first}; then {watchdog}"),
+                None => watchdog,
+            })
+        }
     };
     let guest = if run.tests_started { Some(run.guest_results()) } else { None };
     let tests = run.tests(plan, guest.as_ref(), reason.as_deref());
-    let reason = match (reason, run.exit_mismatch(guest.as_ref())) {
-        (Some(reason), Some(mismatch)) => Some(format!("{reason}; {mismatch}")),
-        (reason, mismatch) => reason.or(mismatch),
-    };
+    let mut reasons: Vec<String> = reason.into_iter().collect();
+    if let Some(Ok(results)) = &guest {
+        reasons.extend(run.result_problems(plan, results));
+    }
+    let reason = if reasons.is_empty() { None } else { Some(reasons.join("; ")) };
     let failed = reason.is_some()
         || run.steps.iter().any(|step| step.result == StepResult::Failed)
         || tests.iter().any(|test| test.result.is_failure());
@@ -399,6 +438,7 @@ impl Run<'_> {
         match call::<T>(self.runner, script) {
             Ok(value) => {
                 self.last_answer = self.host.now();
+                self.answered = true;
                 Ok(value)
             }
             Err(CallError::Run(RunError::TimedOut { after })) => Err(GuestError::NoAnswer(
@@ -464,9 +504,33 @@ impl Run<'_> {
         self.checkpoint_id = checkpoint_id;
         let built = self.build()?;
         self.restore_and_start()?;
+        let first = match self.in_guest(plan, &built) {
+            Ok(()) => None,
+            // The watchdog restores a VM that stopped answering; there is nothing to collect.
+            Err(Halt::Unresponsive(reason)) => return Err(Halt::Unresponsive(reason)),
+            // A guest that never answered holds nothing of this run.
+            Err(halt) if !self.answered => return Err(halt),
+            Err(halt) => Some(halt),
+        };
+        // Whatever failed after PowerShell Direct first answered, the evidence is collected,
+        // once; a quick error restores nothing, since the next run restores anyway.
+        match (self.collect(), first) {
+            // A VM that stopped answering outranks an earlier failure: the watchdog must restore
+            // it. The earlier reason stays first.
+            (Err(Halt::Unresponsive(reason)), first) => {
+                self.earlier = first.map(Halt::into_reason);
+                Err(Halt::Unresponsive(reason))
+            }
+            (_, Some(first)) => Err(first),
+            (collected, None) => collected,
+        }
+    }
+
+    /// Everything from the wait for PowerShell Direct to the host's part of the tests.
+    fn in_guest(&mut self, plan: &Plan, built: &Built) -> Result<(), Halt> {
         let ping = self.wait_for_guest()?;
         self.wait_for_clock(&ping)?;
-        self.copy_in(&built)?;
+        self.copy_in(built)?;
         if plan.has_host_part() {
             self.add_firewall_rule()?;
         } else {
@@ -488,27 +552,8 @@ impl Run<'_> {
                  service, which is not built yet",
             ),
         );
-        let ran = self.run_tests(plan);
-        if let Err(Halt::Unresponsive(reason)) = ran {
-            return Err(Halt::Unresponsive(reason));
-        }
-        let switched = match ran {
-            Ok(()) if plan.has_host_part() => self.switch_part(),
-            _ => Ok(()),
-        };
-        if let Err(Halt::Unresponsive(reason)) = switched {
-            return Err(Halt::Unresponsive(reason));
-        }
-        let collected = self.collect();
-        // A VM that stopped answering outranks an earlier failure: the watchdog must restore it.
-        let mut first = None;
-        for halt in [ran.err(), switched.err(), collected.err()].into_iter().flatten() {
-            if matches!(halt, Halt::Unresponsive(_)) {
-                return Err(halt);
-            }
-            first.get_or_insert(halt);
-        }
-        first.map_or(Ok(()), Err)
+        self.run_tests(plan)?;
+        if plan.has_host_part() { self.switch_part() } else { Ok(()) }
     }
 
     /// Step 1: the setup checks. Returns the VM's ID and the ID of the checkpoint that was
@@ -518,12 +563,13 @@ impl Run<'_> {
         let report = vm_setup::check(self.runner, self.config);
         let text = report.render(self.config);
         let _ = fs::write(self.dir.join("setup-check.txt"), &text);
-        self.warnings = report
-            .outcomes
-            .iter()
-            .filter(|outcome| outcome.status == Status::Warning)
-            .map(|outcome| format!("{}: {}", outcome.check.title(), outcome.detail))
-            .collect();
+        self.warnings.extend(
+            report
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.status == Status::Warning)
+                .map(|outcome| format!("{}: {}", outcome.check.title(), outcome.detail)),
+        );
         let count = |status: Status| {
             report.outcomes.iter().filter(|outcome| outcome.status == status).count()
         };
@@ -1266,19 +1312,69 @@ impl Run<'_> {
         report
     }
 
-    /// Why the run fails when `badwire-vmtests` exited with 1 and the results it wrote, `guest`,
-    /// hold no failed or errored test: the two contradict each other, so something failed
-    /// after the results were written and they cannot be the run's verdict. Judged on the
-    /// guest's results alone, since the host's part of a test has no bearing on that exit code.
-    fn exit_mismatch(&self, guest: Option<&Result<GuestReport, String>>) -> Option<String> {
-        match (self.vmtests_exit, guest) {
-            (Some(Some(1)), Some(Ok(results))) if results.passed() => Some(format!(
-                "badwire-vmtests exited with 1, but vm/{RESULTS_FILE} holds no failed or errored \
-                 test: it failed after writing it (see vm/vmtests.stderr.txt), so the results \
-                 are not taken as the verdict"
+    /// Why the results `badwire-vmtests` wrote, `results`, fail the run although the verdicts
+    /// taken from them may pass, in this order:
+    ///
+    /// - they do not say that it ran elevated;
+    /// - an entry that no verdict used, because it repeats an ID that already has one, names an
+    ///   ID that was not selected, or names a selected test that is not implemented (reported
+    ///   skipped), failed or ended in an error;
+    /// - it exited with 1, but none of the guest's results that the verdicts used failed or
+    ///   ended in an error: the exit code and the results contradict each other. Judged on the
+    ///   guest's own results, since the host's part of a test has no bearing on that exit code.
+    fn result_problems(&self, plan: &Plan, results: &GuestReport) -> Vec<String> {
+        let mut problems = Vec::new();
+        match results.elevated {
+            Some(true) => {}
+            Some(false) => problems.push(format!(
+                "badwire-vmtests ran without elevation (vm/{RESULTS_FILE} reads elevated false); \
+                 the tests run elevated (section 12)"
             )),
-            _ => None,
+            None => problems.push(format!(
+                "vm/{RESULTS_FILE} does not say whether badwire-vmtests ran elevated (see \
+                 vm/vmtests.stderr.txt); the tests run elevated (section 12)"
+            )),
         }
+        // A verdict takes the first entry for each selected, implemented ID; see `test`.
+        let used: Vec<usize> = plan
+            .selection
+            .run
+            .iter()
+            .filter_map(|entry| results.tests.iter().position(|test| test.id == entry.id))
+            .collect();
+        let unused: Vec<String> = results
+            .tests
+            .iter()
+            .enumerate()
+            .filter(|(index, test)| !used.contains(index) && test.result.is_failure())
+            .map(|(index, test)| {
+                let why = if results.tests.iter().take(index).any(|earlier| earlier.id == test.id) {
+                    "a later entry for an ID that already has one"
+                } else if plan.selection.not_implemented.iter().any(|entry| entry.id == test.id) {
+                    "not implemented yet, so reported skipped"
+                } else {
+                    "not selected"
+                };
+                format!("{} {} ({why})", test.id, test.result.name())
+            })
+            .collect();
+        if !unused.is_empty() {
+            problems.push(format!(
+                "vm/{RESULTS_FILE} holds failed or errored entries that no verdict used: {}",
+                unused.join(", ")
+            ));
+        }
+        let used_failed = used
+            .iter()
+            .any(|&index| results.tests.get(index).is_some_and(|test| test.result.is_failure()));
+        if self.vmtests_exit == Some(Some(1)) && !used_failed {
+            problems.push(format!(
+                "badwire-vmtests exited with 1, but no result the verdicts used is failed or \
+                 errored: the exit code and vm/{RESULTS_FILE} disagree (see \
+                 vm/vmtests.stderr.txt), so the results are not taken as the verdict"
+            ));
+        }
+        problems
     }
 
     /// Reads `vm/results.json`, or says why it cannot be used.
@@ -1308,9 +1404,16 @@ impl Run<'_> {
     }
 }
 
-/// `text` with every control character replaced by a space, line breaks included. Text that
-/// came from the guest or from Windows goes through this before it reaches a terminal, where an
-/// escape sequence could move the cursor, recolour or overwrite what the harness printed.
+/// `text` with every control character replaced by a space, line breaks included. Everything
+/// `vm-test` prints passes through this, or through [`scrub_lines`], before it reaches the
+/// terminal: each line of `harness.log` (which is also what goes to stderr), the setup report,
+/// the one-screen summary with its line about `latest`, and the messages of a run that stops
+/// before it has a folder. Text from the guest or from Windows could otherwise hold an escape
+/// sequence that moves the cursor, recolours or overwrites what the harness printed.
+///
+/// It is one of two such filters. `vm_setup`'s `printable` does the same for the report of
+/// `vm-setup --check`, but puts U+FFFD in place of each control character; that report is
+/// filtered by both when `vm-test` prints it.
 pub(crate) fn scrub(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
@@ -1425,13 +1528,18 @@ pub(crate) fn create_run_dir(root: &Path, utc_ms: i64) -> Result<PathBuf, String
     Err(format!("could not find a free run folder name under {}", root.display()))
 }
 
-/// Creates the run folder under `root` and removes `latest`, which shows an older run. This
-/// comes before anything touches the VM, so a run that is interrupted (Ctrl-C, a crash, a
-/// restart of the host) leaves no `latest` at all rather than an older run's. Returns the
-/// folder and, if `latest` could not be removed, what to tell the user.
-pub(crate) fn open_run(root: &Path, utc_ms: i64) -> Result<(PathBuf, Option<String>), String> {
+/// Creates the run folder under `root` and removes `latest`, which shows an older run, through
+/// `host`. This comes before anything touches the VM, so a run that is interrupted (Ctrl-C, a
+/// crash, a restart of the host) leaves no `latest` at all rather than an older run's. Returns
+/// the folder and, if `latest` could not be removed, what to tell the user, which [`run`] writes
+/// to the run's `harness.log` and lists under `warnings`.
+pub(crate) fn open_run(
+    host: &dyn Host,
+    root: &Path,
+    utc_ms: i64,
+) -> Result<(PathBuf, Option<String>), String> {
     let dir = create_run_dir(root, utc_ms)?;
-    let stale = remove_latest(&root.join("latest")).err().map(|error| {
+    let stale = host.remove_latest(root).err().map(|error| {
         stale_latest(root, &format!("{error}; it stays so unless this run can replace it"))
     });
     Ok((dir, stale))
@@ -1565,6 +1673,8 @@ pub(crate) fn render(summary: &Summary, dir: &Path, latest: &str) -> String {
         count(TestResult::Error),
         summary.duration_s,
         dir.display(),
+        // What became of `latest` can quote an error from Windows.
+        latest = scrub(latest),
     );
     text
 }
@@ -1612,14 +1722,30 @@ impl Host for RealHost {
                         stdout: out,
                         error: if code == Some(0) { None } else { last },
                     },
-                    Ended::TimedOut => ProbeRun {
-                        code: None,
-                        stdout: out,
-                        error: Some(format!(
-                            "no result within {} s; it was ended",
-                            HOST_PROBE_TIMEOUT.as_secs()
-                        )),
-                    },
+                    Ended::TimedOut => {
+                        // The kill script is a PowerShell call: its report goes with the others.
+                        if let Some(kill) = &ran.kill {
+                            let entry = format!(
+                                "=== {} on the host timed out after {} s; its process tree was \
+                                 ended: {kill}\n\n",
+                                program.display(),
+                                HOST_PROBE_TIMEOUT.as_secs()
+                            );
+                            if let Ok(mut file) =
+                                fs::OpenOptions::new().create(true).append(true).open(&self.log)
+                            {
+                                let _ = file.write_all(entry.as_bytes());
+                            }
+                        }
+                        ProbeRun {
+                            code: None,
+                            stdout: out,
+                            error: Some(format!(
+                                "no result within {} s; it was ended",
+                                HOST_PROBE_TIMEOUT.as_secs()
+                            )),
+                        }
+                    }
                 }
             }
             Err(error) => ProbeRun { code: None, stdout: String::new(), error: Some(error) },
@@ -1688,7 +1814,7 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
     let selection = match catalog::select(suite, filter) {
         Ok(selection) => selection,
         Err(error) => {
-            eprintln!("vm-test: {error}");
+            eprintln!("vm-test: {}", scrub(&error.to_string()));
             return ExitCode::from(2);
         }
     };
@@ -1700,7 +1826,8 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
             Ok(()) => String::from("latest was removed"),
             Err(error) => stale_latest(&root, &error),
         };
-        eprintln!("vm-test: {message} ({removed})");
+        // The message can quote Windows (an I/O error, a path from the configuration file).
+        eprintln!("vm-test: {}", scrub(&format!("{message} ({removed})")));
         ExitCode::FAILURE
     };
     if selection.run.is_empty() {
@@ -1715,20 +1842,19 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
         Err(error) => return stop(error.to_string()),
     };
     let started = Instant::now();
-    let now_ms = RealHost { started, log: PathBuf::new() }.utc_ms();
+    let opening = RealHost { started, log: PathBuf::new() };
     // `latest` goes as soon as the run has a folder and before anything touches the VM.
-    let (dir, stale) = match open_run(&root, now_ms) {
+    let (dir, stale) = match open_run(&opening, &root, opening.utc_ms()) {
         Ok(opened) => opened,
         Err(error) => return stop(error),
     };
-    if let Some(stale) = stale {
-        eprintln!("vm-test: {stale}");
-    }
     let host = RealHost { started, log: dir.join("powershell.log") };
     let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
     let powershell = WindowsPowerShell::new();
     let recorder = Recorder::new(&powershell, dir.join("powershell.log"));
-    let mut summary = run(&recorder, &host, &config, &plan, &dir, true);
+    // A `latest` that could not be removed is written to harness.log, to stderr and to
+    // summary.json's warnings by the run.
+    let mut summary = run(&recorder, &host, &config, &plan, &dir, true, stale.as_deref());
     let latest = finish(&host, &root, &dir, &mut summary);
     println!("{}", render(&summary, &dir, &latest));
     if summary.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
