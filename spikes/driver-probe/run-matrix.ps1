@@ -23,8 +23,8 @@ For each archive named WinDivert-2.2.<n>-<letter>.zip in -VariantsDir, in name o
     policy-report.ps1 again for the events since the probe started.
 
 Each result file has a "status": "ran" (the probe ran and printed its report), "probe_failed"
-(the probe ran but timed out, crashed, or printed no report; the driver may still have been
-started) or "not_run" (the probe was not started; "reason" says why). "probe_started" says
+(the probe ran but timed out, crashed, printed no report, or stopped before the open; the driver
+may still have been started) or "not_run" (the probe was not started; "reason" says why). "probe_started" says
 whether the probe was started at all, and "after_probe_errors" lists what could not be recorded
 after it ran.
 
@@ -60,6 +60,9 @@ be given separated by commas, but only the first of them can run on a clean mach
 .PARAMETER ApproveRunOutsideTestVm
 This computer's name, to run outside the test VM. Only with the user's explicit approval.
 
+.PARAMETER SettleSeconds
+Seconds to wait after the probe before reading the service and the event logs again.
+
 .EXAMPLE
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-matrix.ps1 -Variant WinDivert-2.2.2-A
 #>
@@ -72,7 +75,8 @@ param(
     [string] $VariantsDir = '',
     [string] $ResultsDir = '',
     [string] $WorkDir = '',
-    [int] $ProbeTimeoutSeconds = 120
+    [int] $ProbeTimeoutSeconds = 120,
+    [ValidateRange(0, 600)] [int] $SettleSeconds = 15
 )
 
 Set-StrictMode -Version 2.0
@@ -430,6 +434,10 @@ foreach ($archive in $known) {
         if ($run.timed_out -or $null -eq $parsed -or -not $exitKnown) {
             $record.status = 'probe_failed'
             $record.reason = "timed out: $($run.timed_out); still running: $($run.still_running); exit code: $($run.exit_code); report printed: $($null -ne $parsed)"
+        } elseif ($record.probe.outcome -eq 'not_attempted') {
+            # The probe stopped before loading anything: no result for this variant.
+            $record.status = 'probe_failed'
+            $record.reason = "the probe did not attempt the open: $(@(Get-Prop $parsed 'problems') -join '; ')"
         } else {
             $record.status = 'ran'
         }
@@ -443,7 +451,10 @@ foreach ($archive in $known) {
     }
 
     # After the probe: every step is recorded on its own, so one failure loses nothing else.
+    # The pause gives Code Integrity and the event log time to record what happened; it is a
+    # guess, so the run steps also read policy-report.ps1 again before the checkpoint is restored.
     if ($record.probe_started) {
+        Start-Sleep -Seconds $SettleSeconds
         try { $record.service_after = Get-WinDivertService }
         catch { $record.after_probe_errors += "service: $($_.Exception.Message)" }
         try { $record.windivert_system_events = Get-WinDivertSystemEvents $probeStart }

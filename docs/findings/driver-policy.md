@@ -42,12 +42,13 @@ workspace and its commit gate do not see it. MIT OR Apache-2.0, SPDX headers on 
   `target/`, every JSON file, any file whose name starts with "windivert" in any letter case,
   and every `.dll`, `.sys`, `.lib`, `.cat`, `.zip`, `.exe` and `.pdb` file; checked with
   `git check-ignore` (case-sensitive too).
-- **Tests** (`cargo test`, 58): argument parsing, path rules, JSON shape, hashing, hex and Base64,
+- **Tests** (`cargo test`: 57, plus 1 ignored by default): argument parsing, path rules, JSON shape, hashing, hex and Base64,
   error-code names and texts (checked against `windows-sys` constants), certificate decoding,
   the mapping from raw signature data to the report, the service check, WinVerifyTrust on
-  `ntoskrnl.exe` (on the development host it is dual-signed and timestamped, so the
-  secondary-signature and counter-signer paths run; the test fails on a host where it is not)
-  and on an unsigned file, and the registry read on the `Tcpip` service. No test loads
+  `ntoskrnl.exe` and on an unsigned file (one more test, ignored by default and run with
+  `cargo test -- --include-ignored`, checks the secondary-signature and timestamp paths on the
+  development host, whose `ntoskrnl.exe` is dual-signed and timestamped; it fails on a host where
+  it is not, which matters if task M0-10 reuses the spike), and the registry read on the `Tcpip` service. No test loads
   `WinDivert.dll` or starts `driver-probe.exe`. Both scripts are parsed (not run) by the Windows
   PowerShell 5.1 parser; the tests allow-list the commands and .NET methods they call, pin the
   one program each starts, and check by text position that `run-matrix.ps1`'s top-level VM
@@ -133,13 +134,13 @@ service exists (`Win32_SystemDriver` and the `Services\WinDivert` key) or record
 `not_run` with the reason; run `policy-report.ps1`; unpack into `work/<variant>/`; pick the one
 folder with a 64-bit (PE machine 0x8664) `WinDivert.dll` beside `WinDivert64.sys` (the `x86`
 folder also holds a `WinDivert64.sys`); run the probe with a 120 s limit (every wait after it is
-bounded too); record the service afterwards (state and image path, which shows which `.sys` file
+bounded too); wait `-SettleSeconds` (15 s) for the logs; record the service afterwards (state and image path, which shows which `.sys` file
 was started), the System log events since the probe started that come from WinDivert or name it,
 and `policy-report.ps1` again for the events since the probe started. Each of these after-steps
 is recorded on its own, so one failure loses nothing else. The probe's and the reports' JSON are
-embedded verbatim. A result's `status` is `ran` (the probe printed its report and exited 0 or
-1), `probe_failed` (it timed out, could not be ended, crashed or printed no report; the driver
-may have started) or `not_run`; `probe_started` says whether it was started. If a result file
+embedded verbatim. A result's `status` is `ran` (the probe printed its report, exited 0 or 1 and
+attempted the load), `probe_failed` (it timed out, could not be ended, crashed, printed no
+report or stopped before loading; the driver may have started) or `not_run`; `probe_started` says whether it was started. If a result file
 cannot be written, the record is printed on the console. Exit code 0 when every selected variant
 has status `ran`, 1 otherwise.
 
@@ -344,7 +345,19 @@ These are reported, not resolved:
    - the service name `WinDivert` (`WINDIVERT_DEVICE_NAME` in `include/windivert_device.h`,
      read at tag v2.2.2 only) for the 2.2.0 and 2.2.1 archives;
    - the line references into `dll/windivert.c`, read at tag v2.2.2 only;
-   - `load`, `open`, `get_param` and `close` in the probe, which have never run.
+   - `load`, `open`, `get_param` and `close` in the probe, which have never run;
+   - both scripts as a whole: they were parsed by the Windows PowerShell 5.1 parser, never run;
+   - whether `driver-probe.exe`, which is not code-signed, starts in the VM: if Smart App
+     Control is on there, it may not (the `policies` list of `policy-report.ps1` shows the
+     Smart App Control policy if it is active; run-matrix then records `probe_failed`);
+   - how soon Code Integrity events appear in the log after the probe: run-matrix waits
+     `-SettleSeconds` (15) before reading them, and the run steps read them again later, so an
+     empty event list right after the probe is not proof that nothing was audited.
+6. **The spike's manifest.** AGENTS.md asks every manifest to take its version, edition, license
+   and publish fields from the workspace and to set `[lints] workspace = true`. The spike has its
+   own workspace root, as the task asks, so it cannot; it sets them itself, with the workspace's
+   lints plus `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks` and
+   `multiple_unsafe_ops_per_block`.
 
 ## Run part: steps
 
@@ -360,13 +373,25 @@ In order. Steps marked **approval** need the user's explicit approval in the ses
 4. **Approval (touches the VM; rule conflict 2 above).** Restore the `clean` checkpoint of the test
    VM and start it.
 5. **Approval (copies into the VM).** Copy the staged folder into the VM, for example to
-   `C:\badwire\driver-probe\`, with `Copy-VMFile` or PowerShell Direct.
-6. In the VM, in an elevated Windows PowerShell: `.\policy-report.ps1` (read-only, step H-3) to
-   record the policy mode before anything loads.
+   `C:\badwire\driver-probe\`, through PowerShell Direct: a session from
+   `New-PSSession -VMName <VM> -Credential <the badwire-vm credential>`, then
+   `Copy-Item -ToSession`. (`Copy-VMFile` copies only from the host into the guest, since its
+   `-FileSource` accepts only `Host`
+   ([Microsoft Learn: Copy-VMFile](https://learn.microsoft.com/en-us/powershell/module/hyper-v/copy-vmfile)),
+   and needs the Guest Service Interface; it cannot do step 8.)
+6. In the VM, in an elevated PowerShell, in that folder (read-only, step H-3; records the policy
+   mode before anything loads):
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\policy-report.ps1 | Out-File -Encoding utf8 .\policy-initial.json`.
+   `-ExecutionPolicy Bypass` applies to that one process and changes no setting; a default
+   Windows 11 client refuses to run an unsigned script otherwise.
 7. **Approval (loads the WinDivert driver in the VM).**
-   `.\run-matrix.ps1 -Variant WinDivert-2.2.2-A`.
-8. Copy `results\WinDivert-2.2.2-A.json` out of the VM into `spikes/driver-probe/results/`
-   (git-ignored; never committed).
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run-matrix.ps1 -Variant WinDivert-2.2.2-A`.
+8. Before restoring anything, wait a few minutes and read the events again:
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\policy-report.ps1 | Out-File -Encoding utf8 .\results\WinDivert-2.2.2-A.policy-late.json`
+   (events since the last boot, which include the probe's). Then copy `results\` and
+   `policy-initial.json` out of the VM with `Copy-Item -FromSession` into
+   `spikes/driver-probe/results/` (git-ignored; never committed). Restoring the checkpoint
+   destroys the VM's logs.
 9. Restore `clean` again and repeat steps 5 to 8 for WinDivert-2.2.1-A, 2.2.0-A, 2.2.0-B and
    2.2.0-C, one variant per restore.
 10. **Approval (needs an enforcing machine, see above).** Repeat steps 5 to 9 from an enforcing

@@ -183,8 +183,10 @@ mod tests {
     /// signing certificate in each signature, and each signature carries an RFC 3161 timestamp.
     /// This checks that WSS_VERIFY_SPECIFIC really selects each signature (signature 1 is not
     /// signature 0 again) and that the timestamp counter-signer is read. It fails on a machine
-    /// whose kernel has one signature; the secondary path is then untested there.
+    /// whose kernel has one signature; the secondary path is then untested there. Run it with
+    /// `cargo test -- --include-ignored` on the development host.
     #[test]
+    #[ignore = "needs a dual-signed, timestamped ntoskrnl.exe, as on the development host"]
     fn each_signature_of_the_kernel_image_is_read_on_its_own() {
         let report = inspect(&system32("ntoskrnl.exe"));
         let count = report.secondary_signature_count.unwrap_or(0);

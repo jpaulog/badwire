@@ -131,7 +131,14 @@ fn run_matrix_checks_the_vm_before_it_changes_anything() {
     assert_commands(
         script,
         &parsed,
-        &["<VariableExpressionAst>", "Expand-Archive", "New-Item", "Write-Host", "Write-Warning"],
+        &[
+            "<VariableExpressionAst>",
+            "Expand-Archive",
+            "New-Item",
+            "Start-Sleep",
+            "Write-Host",
+            "Write-Warning",
+        ],
     );
     assert_methods(
         script,
