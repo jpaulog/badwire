@@ -36,7 +36,8 @@ case). The host has no such key. If the key or the value is missing, the script 
 guesses. To run anywhere else, pass -ApproveRunOutsideTestVm with this computer's name exactly
 as $env:COMPUTERNAME spells it, letter case included; that loads a kernel driver on this machine,
 and the project allows it only with the user's explicit approval. PowerShell accepts abbreviated
-parameter names, so the deliberate part is the value, which must be typed.
+parameter names, so the deliberate part is the value, which must be typed. -VmName is the other
+input to this check; see its description.
 
 It needs an elevated PowerShell. It changes this machine in three ways: it unpacks archives into
 -WorkDir, writes -ResultsDir, and runs the probe, which installs and starts the WinDivert driver.
@@ -48,14 +49,18 @@ file could not be written (the record is then printed on the console); 2 usage e
 to start (not the test VM, not elevated, a file missing, a result file already present, or an
 error before the first variant).
 
-Written for Windows PowerShell 5.1, which is what the test VM has.
+Written for Windows PowerShell 5.1, which Windows 11 includes.
 
 .PARAMETER VmName
-The Hyper-V name of the test VM, as in xtask.toml (vm.name).
+The Hyper-V name of the test VM, as in xtask.toml (vm.name). The check accepts the Hyper-V guest
+that carries this name, whichever machine that is. So passing any name other than the test VM's
+is the same deliberate act as -ApproveRunOutsideTestVm, and needs the same approval.
 
 .PARAMETER Variant
 Only these variants, by archive name without .zip, such as WinDivert-2.2.2-A. Several names may
-be given separated by commas, but only the first of them can run on a clean machine.
+be given separated by commas, but only the first is run: one variant per clean machine. The
+others are named in a warning and get no result file, and the exit code is then 1. Without
+-Variant the first archive in name order is the one that runs.
 
 .PARAMETER ApproveRunOutsideTestVm
 This computer's name, to run outside the test VM. Only with the user's explicit approval.
@@ -296,10 +301,11 @@ if ($null -ne $guest -and -not [string]::IsNullOrEmpty($guestName) -and $guestNa
     } elseif ([string]::IsNullOrEmpty($guestName)) {
         $why = "$($guest.key) has no VirtualMachineName (is the Data Exchange integration service off?)"
     } else {
-        $why = "this is the Hyper-V guest '$guestName', not '$VmName'"
+        $why = "this Hyper-V guest's name is not '$VmName'"
     }
-    # The refusal names neither the override nor its value: a caller that hits it by mistake must
-    # not be one paste away from loading a driver here. The help block documents the override.
+    # The refusal names neither the override, nor its value, nor this guest's name (which -VmName
+    # would accept): a caller that hits it by mistake must not be one paste away from loading a
+    # driver here. The help block documents both parameters.
     Stop-Refused "$why. driver-probe runs only inside the test VM. Anywhere else it loads a kernel driver, which needs the user's explicit approval."
 }
 Write-Host "run-matrix: $vmCheck"
@@ -347,8 +353,16 @@ try {
         $target = Join-Path $ResultsDir "$($archive.BaseName).json"
         if (Test-Path -LiteralPath $target) { Stop-Refused "$target exists; move it away first, results are never overwritten." }
     }
+    # Only one variant can run on a clean machine (step 2 in the help). The others get no result
+    # file: a "not_run" file written for them would stand in the way of their real run, which
+    # refuses to overwrite a result, and would collide with it when results are copied to the host.
+    $skipped = @()
     if ($known.Count -gt 1) {
-        Write-Warning 'Only the first variant can run on a clean machine; the others will be recorded as not run.'
+        $skipped = @($known[1..($known.Count - 1)])
+        $known = @($known[0])
+        foreach ($other in $skipped) {
+            Write-Warning "$($other.BaseName) is not run and gets no result file: one variant per clean machine. Restore the clean checkpoint, then run -Variant $($other.BaseName)."
+        }
     }
     $probeSha256 = Get-FileSha256 $ProbeExe
 
@@ -362,6 +376,7 @@ try {
 # --- One variant at a time --------------------------------------------------------------------
 
 $allRan = $true
+if ($skipped.Count -gt 0) { $allRan = $false }
 foreach ($archive in $known) {
     $name = $archive.BaseName
     Write-Host "run-matrix: $name"

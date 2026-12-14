@@ -24,7 +24,7 @@ Events 3076 (audited) and 3077 (blocked) are kept when one of their data fields,
 name, contains "WinDivert"; the localised message is not searched. The 3089 events that carry the
 same correlation ID (signature details) are attached to each.
 
-Written for Windows PowerShell 5.1, which is what the test VM has.
+Written for Windows PowerShell 5.1, which Windows 11 includes.
 
 .PARAMETER Since
 Only events at or after this time. The default is the last boot.
@@ -258,12 +258,15 @@ function Get-DriverPolicy([bool] $Elevated) {
     if ($enforceOn -eq $true) {
         $section.mode = 'enforcement'
     } elseif ($null -eq $enforceOn) {
+        # A mode that cannot be read is an error, so that incomplete_sections lists this section.
         $section.mode = 'unknown'
+        $section.status = 'error'
         $section.detail = 'the enforce policy has an IsEnforced or IsAuthorized value that is neither true nor false'
     } elseif ($auditOn -eq $true) {
         $section.mode = 'evaluation'
     } elseif ($null -eq $auditOn) {
         $section.mode = 'unknown'
+        $section.status = 'error'
         $section.detail = 'the audit policy has an IsEnforced or IsAuthorized value that is neither true nor false'
     } else {
         $section.mode = 'not_available'

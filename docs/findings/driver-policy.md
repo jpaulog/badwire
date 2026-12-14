@@ -8,8 +8,17 @@ the empty results table that the run part fills in (T-DRV-1, T-DRV-2; spec secti
 
 ## What was built
 
-`spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, so the main
-workspace and its commit gate do not see it. MIT OR Apache-2.0, SPDX headers on every file.
+`spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task
+asks. MIT OR Apache-2.0, with an SPDX header on every source, script, manifest and ignore file
+(`Cargo.lock` and the test certificate in `tests/data/` have none).
+
+**The commit gate, CI and `cargo deny check` do not see this project**, because it is not a
+member of the main workspace: a green CI run says nothing about it. Its own checks are run by
+hand, from `spikes/driver-probe/`: `cargo fmt --check`,
+`cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and from the
+repository root `cargo deny --manifest-path spikes/driver-probe/Cargo.toml --config deny.toml check`
+(the repository's `deny.toml`, unchanged). All four passed on 14 December 2026. The manifest sets
+most lints to `warn`, so only running clippy with `-D warnings` enforces them.
 
 - **`driver-probe.exe <folder>`** resolves `<folder>\WinDivert.dll` and `<folder>\WinDivert64.sys`,
   hashes both and reads their Authenticode signatures, then loads the DLL with
@@ -34,10 +43,12 @@ workspace and its commit gate do not see it. MIT OR Apache-2.0, SPDX headers on 
   and 3077 whose event data names WinDivert, each with the 3089 signature events that share its
   correlation ID. Each section has a `status`: `ok`, `no_rights`, `not_available` or `error`,
   and `incomplete_sections` lists the ones that are not `ok`. Without elevation it does not run
-  CiTool or `Confirm-SecureBootUEFI` and says `no_rights`.
-- **`run-matrix.ps1`** runs the probe and the report for each `WinDivert-2.2.<n>-<letter>.zip`
-  in `variants/` and writes `results/<variant>.json`, never overwriting one. See "How the matrix
-  runs" below.
+  CiTool or `Confirm-SecureBootUEFI` and says `no_rights`. A policy mode that cannot be read
+  (`unknown`) sets `driver_policy.status` to `error`.
+- **`run-matrix.ps1`** runs the probe and the report for one `WinDivert-2.2.<n>-<letter>.zip`
+  in `variants/` per call and writes `results/<variant>.json`, never overwriting one. The task
+  asks for every variant in one run; "One variant per clean machine" below says why that cannot
+  give a valid result. See "How the matrix runs".
 - **`.gitignore`** in the spike ignores `variants/`, `work/` and `results/` at any depth,
   `target/`, every JSON file, any file whose name starts with "windivert" in any letter case,
   and every `.dll`, `.sys`, `.lib`, `.cat`, `.zip`, `.exe` and `.pdb` file; checked with
@@ -81,6 +92,11 @@ file (`CryptQueryObject`, `CertEnumCertificatesInStore`). A test checks this on 
 which on the development host has two signatures, each with a chain to Microsoft Root
 Certificate Authority 2010.
 
+The statements in this section about how Windows itself behaves (what
+`Get-AuthenticodeSignature` reports, how kernel Code Integrity builds its chain, where
+cross-certificates appear) are **unsourced**: they come from general knowledge of these APIs, and
+no Microsoft page was opened for them. The first run's events confirm or contradict them.
+
 Why not `Get-AuthenticodeSignature`: it reports one signature (the first, or a catalog signature
 if the file has none), only the signer and timestamper certificates without the chain or its
 status bits, and it would mean the probe starts PowerShell. A driver file can carry several signatures (for
@@ -93,14 +109,17 @@ Limits, which the report repeats in `authenticode.method`:
   roots and applies the Windows Driver Policy; a `trusted` signature here does not mean the
   driver loads, and a cross-signed chain can be trusted here and refused by the kernel. The
   3076, 3077 and 3089 events are the kernel's view and are what decides the result.
-- **Catalog signatures are not looked up.** WinDivert ships embedded-signed files, so this only
-  matters if a variant has no embedded signature; the report then says `TRUST_E_NOSIGNATURE`.
+- **Catalog signatures are not looked up.** WinDivert's files are expected to carry embedded
+  signatures; that is not checked yet, since no archive has been opened. If a variant has none,
+  the report says `TRUST_E_NOSIGNATURE` and a catalog signature, if there is one, is not found.
 - **Cross-certificates** (the cross-signing CA certificate issued by a Microsoft root) are not
   part of the chain that user-mode CryptoAPI builds. They appear only in `embedded_certificates`,
   and only for the primary signature: the certificates embedded in a nested signature are not
   listed, although its built chain is.
 - **No revocation check and no network retrieval** (`WTD_REVOKE_NONE`,
-  `WTD_CACHE_ONLY_URL_RETRIEVAL`): the VM is offline, and the result must not depend on it.
+  `WTD_CACHE_ONLY_URL_RETRIEVAL`): the result must not depend on what the machine can reach at
+  that moment. (The test VM is not offline: it has the Default Switch for internet access, spec
+  section 12.)
 - Chains use the machine's root store at the time of the run, so the same file can report
   differently on another machine.
 - At most 16 signatures are read; `secondary_signature_count` is the count the file declares.
@@ -114,8 +133,9 @@ Limits, which the report repeats in `authenticode.method`:
   ([Microsoft Learn: Data Exchange](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/integration-services-data-exchange),
   which spells the key `Guest\Parameter`; both spellings are checked). The script requires
   `VirtualMachineName` there to equal `-VmName`, default `win11` from `xtask.toml`, compared
-  without regard to case (Hyper-V shows `Win11`). The host has no such key (checked read-only on
-  the development host: `...\Virtual Machine` exists, `...\Guest\Parameters` does not). A missing
+  without regard to case (`cargo xtask vm-setup --check`, which only reads, reports the VM as
+  `Win11`). The host has no such key (checked read-only on the one development host:
+  `...\Virtual Machine` exists, `...\Guest\Parameters` does not). A missing
   key or value is a refusal, never a guess. The value name `VirtualMachineName` is not listed on
   that Microsoft page; it is what Hyper-V is known to write, **unverified until the first run in
   the VM**, where a refusal would show it. The key and the name are copied into each result.
@@ -123,7 +143,14 @@ Limits, which the report repeats in `authenticode.method`:
   overrides the VM check; the value must equal `$env:COMPUTERNAME`, letter case included. PowerShell accepts
   abbreviated parameter names, so the typed computer name is the deliberate part. There is no
   environment variable or default that does the same. This exists only for a run on the host that
-  the user approves explicitly in the session.
+  the user approves explicitly in the session, which the task allows and AGENTS.md forbids:
+  conflict 7 below. It is blocked until the owner rules.
+- **`-VmName` is the second input to the check.** The script accepts the Hyper-V guest that
+  carries the given name, so passing a name other than the test VM's is the same deliberate act
+  as the override and needs the same approval. It is a parameter because the VM's name comes
+  from `xtask.toml`.
+- **No refusal hands over a way past the check.** The refusals print neither the override, nor
+  this computer's name, nor the guest's name; a script test checks that.
 - It runs elevated; `driver-probe.exe`, `policy-report.ps1` and `variants/SHA256SUMS` exist; and
   no selected variant has a result file yet. Any other error before the first variant also
   refuses. Paths are made absolute against the PowerShell location first, so that .NET calls
@@ -144,6 +171,11 @@ report or stopped before loading; the driver may have started) or `not_run`; `pr
 cannot be written, the record is printed on the console. Exit code 0 when every selected variant
 has status `ran`, 1 otherwise.
 
+Only the first selected variant runs in one call. Any other selected variant is named in a
+warning and gets no result file, and the exit code is then 1. A `not_run` file for it would block
+its real run after the next restore, and would collide with that run's result when the results
+of five restores are copied into one folder on the host.
+
 ### One variant per clean machine
 
 From `dll/windivert.c` at tag v2.2.2 (read, not vendored):
@@ -156,7 +188,8 @@ From `dll/windivert.c` at tag v2.2.2 (read, not vendored):
 - `DeleteService` is called only after `StartService` succeeds (lines 357-375). A driver that
   fails to start (error 1275 when Code Integrity blocks it) leaves the service registered,
   pointing at that variant's `.sys` file. A driver that loads stays loaded until `sc stop
-  WinDivert` or a reboot.
+  WinDivert` or a reboot (unsourced: this is how a demand-start driver service is expected to
+  behave, not something read from the WinDivert source or a Microsoft page).
 - The `.sys` path is built in a `MAX_PATH` buffer (around line 244), so the folder may hold at
   most 242 UTF-16 units; the probe checks this before loading.
 - `WinDivertOpen` returns `FALSE` (NULL), not `INVALID_HANDLE_VALUE`, on two heap failures (lines
@@ -165,7 +198,7 @@ From `dll/windivert.c` at tag v2.2.2 (read, not vendored):
 So a second variant on the same machine would test the first variant's driver. The matrix and
 the probe itself refuse that, and the run steps restore the `clean` checkpoint before each
 variant. Neither can see a WinDivert driver that some other program loaded under another service
-name; the clean checkpoint rules that out.
+name. The run steps assume the `clean` checkpoint holds no such driver; nothing checks that.
 
 ## Research
 
@@ -193,12 +226,15 @@ GitHub REST API (`gh api repos/basil00/WinDivert/releases`), which serves the sa
 | WinDivert-2.2.0-B.zip | v2.2.0 | 2019-10-22 | 391608 | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-B.zip | none |
 | WinDivert-2.2.0-C.zip | v2.2.0 | 2019-10-25 (asset added) | 393068 | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-C.zip | none |
 
-- No SHA-256 is published anywhere: not on reqrypt.org, not in the release notes, and the API's
-  `digest` field is null for every asset. The run part records the hash of each download here.
+- No published SHA-256 was found in the three places looked at: reqrypt.org, the release notes,
+  and the API's `digest` field, which is null for every asset. The run part records the hash of
+  each download here. Such a hash shows only that a file is the one that was downloaded. That
+  the file is genuine rests on where it came from (the project's GitHub releases over HTTPS) and
+  on the signatures the probe reports; nothing compares it with a value from the author.
 - The v2.2.0 notes say "Variants A, B and C are equivalent modulo the driver signature." The
-  v2.2.1 and v2.2.2 notes contain only the version title. B and C exist only for 2.2.0, which
-  predates the fixes in 2.2.1 and 2.2.2, so "each official variant" (T-DRV-2) means these five
-  archives.
+  v2.2.1 and v2.2.2 notes contain only the version title, so what those two releases changed
+  was not read. B and C exist only for 2.2.0, the oldest of the three, so "each official variant"
+  (T-DRV-2) is taken to mean these five archives (conflict 4).
 - Nothing was downloaded. Whether the reqrypt.org copy of 2.2.2-A is byte-identical to the
   GitHub one is unknown until both are hashed.
 - The spec cites [WinDivert issue 414](https://github.com/basil00/WinDivert/issues/414)
@@ -284,7 +320,8 @@ force") and is not cited as evidence.
   the counters. A VM meant to reach enforcement must not run the probe on the way there; the
   evaluation-mode runs must start from a checkpoint and be rolled back afterwards, which the run
   steps do. The same applies to the host: a probe run there would reset the host's own progress.
-- A hosted CI runner is a fresh image and is therefore in evaluation (spec section 12).
+- A hosted CI runner is a fresh image and is probably in evaluation. Spec section 12 says
+  "probably" too; nobody has read the mode on one.
 
 ### What an enforcing test needs
 
@@ -298,6 +335,13 @@ No machine is known to be enforcing today. T-DRV-2 in enforcement needs one of:
    with at least 3 restarts and no violating driver loaded (no probe run), checked with
    `policy-report.ps1`, then checkpointed. Its duration is at least about 10.5 days and may be
    longer, since "active use" is not defined.
+
+Route 2 does not fit the test VM as the suite uses it. `cargo xtask vm-test` restores `clean` at
+the start of every run (spec section 12), and a restore most likely rewinds the evaluation
+counters with the rest of the disk (inferred, see above). So the VM cannot reach enforcement
+while the suite runs on it. Route 2 needs a second VM that is left alone, or at least 10.5 days
+in which nothing restores this one. The spec's plan for T-DRV-2 does not account for this
+(conflict 9).
 
 ## Results
 
@@ -318,6 +362,8 @@ No machine is known to be enforcing today. T-DRV-2 in enforcement needs one of:
 
 Archive hashes (SHA-256, recorded at download): not downloaded yet.
 
+Whether this table and the hashes may be committed at all is conflict 8 below.
+
 ## Conflicts and open questions
 
 These are reported, not resolved:
@@ -328,9 +374,12 @@ These are reported, not resolved:
    denies `unsafe_code`, and every block has a `// SAFETY:` comment. It needs human review.
 2. **Driver tests outside `cargo xtask vm-test`.** AGENTS.md says driver tests run only inside the
    test VM through `cargo xtask vm-test`, and that a task needing it while it is missing must stop
-   and report. `vm-test` still exits with "not implemented yet" (task M0-08), and the task asks
+   and report. On `main`, `vm-test` still exits with "not implemented yet" (task M0-08); on 14
+   December 2026 it exists on an unmerged branch and has not run against the VM. The task asks
    for `run-matrix.ps1`. The run part needs the user to decide whether `run-matrix.ps1` may run in
-   the VM by hand, or must wait for `vm-test`.
+   the VM by hand, or must go through `vm-test`. Once `vm-test` works, check first whether the
+   restore, the copy into the VM and the copy out can go through the harness: the exception may
+   then not be needed.
 3. **The spec's evaluation wording.** Spec section 14 says "250 hours of uptime and three restarts
    with no violation". Microsoft says "250 hours of active use" and two restarts on Windows
    Server; the 26H2 "What's new" page says 100 hours. The spec was not edited (outside this
@@ -345,6 +394,12 @@ These are reported, not resolved:
    - the service name `WinDivert` (`WINDIVERT_DEVICE_NAME` in `include/windivert_device.h`,
      read at tag v2.2.2 only) for the 2.2.0 and 2.2.1 archives;
    - the line references into `dll/windivert.c`, read at tag v2.2.2 only;
+   - that a service marked for deletion keeps its registry key until its driver stops
+     (`service_key` in `src/sys.rs`; unsourced). The one-variant-per-machine guard in the probe
+     and in run-matrix rests on it. If it is wrong, a second variant on the same machine would
+     open the first variant's driver and its result would be mislabelled, and `driver_version`
+     could not show it, since every archive reports 2.2. The run steps do not depend on the
+     guard: they restore `clean` before each variant;
    - `load`, `open`, `get_param` and `close` in the probe, which have never run;
    - both scripts as a whole: they were parsed by the Windows PowerShell 5.1 parser, never run;
    - whether `driver-probe.exe`, which is not code-signed, starts in the VM: if Smart App
@@ -357,11 +412,52 @@ These are reported, not resolved:
    and publish fields from the workspace and to set `[lints] workspace = true`. The spike has its
    own workspace root, as the task asks, so it cannot; it sets them itself, with the workspace's
    lints plus `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks` and
-   `multiple_unsafe_ops_per_block`.
+   `multiple_unsafe_ops_per_block`. Three more departures from AGENTS.md's conventions follow
+   from the same choice: the crate is named `driver-probe`, not `badwire-<name>`; argument and
+   path errors are `Result<_, String>` (`src/args.rs`, `src/paths.rs`), which is a binary's
+   message to its user and not a library's typed error; and the gate does not run here (see
+   "What was built").
+7. **A probe run on the host.** AGENTS.md: "Never load any driver on the host, WinDivert
+   included, or run a binary there that opens it." It gives no exception. The task: "Run it on
+   the host only if the user approves that explicitly in this session." This branch built what
+   the task allows: `-ApproveRunOutsideTestVm` in `run-matrix.ps1`, and run step 11. Both are
+   **blocked until the owner rules.** If a host run is to be possible, AGENTS.md needs an
+   exception (outside this task's files); if not, the override and step 11 should be removed.
+   Two facts for that ruling:
+   - `driver-probe.exe` has no check of its own. Started directly and elevated, with a folder
+     of unpacked WinDivert files, it loads the driver on any machine; `cargo run -- <folder>` in
+     this folder does the same. The task fixes the probe's command line, so no guard was added.
+   - What stands between the host and a driver load today: the archives stay zipped on the host
+     (run step 1), only `run-matrix.ps1` unpacks them, after its checks, and the load needs
+     elevation.
+8. **Results in the repository.** AGENTS.md: "Never commit ... probe results." The task asks this
+   file for "a table of variant by policy mode by result, the evidence (error codes, event IDs,
+   signer chains)" and the SHA-256 of each archive. The raw `results/*.json` files are
+   git-ignored and stay out either way. Whether the summary table, the evidence and the hashes
+   count as probe results is for the owner; it blocks the commit of the run part, not this one.
+9. **Spec questions this work raises.** The spec was not edited (outside this task's files).
+   - *Section 3, "The driver installs itself on the first `WinDivertOpen` call".* The 2.2.2
+     source says more (see "One variant per clean machine"): `WinDivertOpen` uses a WinDivert
+     driver that is already loaded or a service that is already registered, whatever file it
+     points at, and a failed start leaves the service registered. That bears on "Driver lifecycle
+     and licensing" in the same section: pinning the SHA-256 of the shipped files does not show
+     which driver is in use if another tool loaded its own first, and
+     `badwire service uninstall` has a left-over service to consider after a blocked start.
+   - *T-DRV-1 is only partly covered here.* The probe covers "loads, reports its version". It
+     does not cover "unloads on uninstall" or "`doctor` is clean before and after", which need
+     `badwire` itself (task M0-09).
+   - *`doctor` and CiTool's names.* CiTool lists the vulnerable driver blocklist
+     (`{d2bda982-...}`) as "Microsoft Windows Driver Policy", the name the spec uses for a
+     different policy (the cross-signed driver policy, `{8F9CB695-...}` and `{784C4414-...}`).
+     `doctor` must match on the policy IDs, not the name. `CiTool -lp` also needs elevation.
+   - *T-DRV-2's plan and the 250 hours.* Reaching enforcement takes at least about 10.5 days
+     without a restore, and `vm-test` restores `clean` on every run ("What an enforcing test
+     needs").
 
 ## Run part: steps
 
-In order. Steps marked **approval** need the user's explicit approval in the session.
+In order. Steps marked **approval** need the user's explicit approval in the session. Steps 4,
+5, 7, 8, 9 and 10 are the hand-run route of conflict 2 and wait for that decision.
 
 1. **Approval (downloads WinDivert binaries).** On the host, download the five archives from the
    URLs in the table into `spikes/driver-probe/variants/` (git-ignored). Do not unpack them.
@@ -396,9 +492,11 @@ In order. Steps marked **approval** need the user's explicit approval in the ses
    2.2.0-C, one variant per restore.
 10. **Approval (needs an enforcing machine, see above).** Repeat steps 5 to 9 from an enforcing
     checkpoint, if the user provides one.
-11. **Approval, only if the user chooses it (step H-3 and a host run).** On the host, read-only:
-    `policy-report.ps1`. A probe run on the host needs `-ApproveRunOutsideTestVm <host name>`; it
-    loads the driver there, leaves the WinDivert service until a reboot, and, if the host is in
-    evaluation and WinDivert violates the policy, resets the host's evaluation counters.
+11. **On the host: the report only.** `policy-report.ps1` reads and loads nothing, so it may run
+    on the host if the user wants the host's policy mode (step H-3). **A probe run on the host is
+    blocked** (conflict 7): AGENTS.md forbids it, and it is not part of this plan. For the
+    owner's ruling, what it would do: load the driver there, leave the WinDivert service until a
+    reboot, and, if the host is in evaluation and WinDivert violates the policy, reset the host's
+    evaluation counters.
 12. Fill in the results table, the evidence and the go or no-go paragraph; the user reviews it
     (step H-4).

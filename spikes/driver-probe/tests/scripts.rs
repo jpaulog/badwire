@@ -122,6 +122,10 @@ fn policy_report_only_reads() {
     assert!(text.contains("784c4414-79f4-4c32-a6a5-f0fb42a51d0d"));
     assert!(text.contains("8f9cb695-5d48-48d6-a329-7202b44607e3"));
     assert!(text.contains("@(3076, 3077)"));
+    // A mode that could not be read never leaves the section's status at "ok".
+    let unknown = "$section.mode = 'unknown'\n        $section.status = 'error'";
+    assert_eq!(text.matches("$section.mode = 'unknown'").count(), 2);
+    assert_eq!(text.replace("\r\n", "\n").matches(unknown).count(), 2);
 }
 
 #[test]
@@ -191,6 +195,12 @@ fn run_matrix_checks_the_vm_before_it_changes_anything() {
             "{script} refusal hands over the override: {line}"
         );
     }
+    assert!(!text.contains("'$guestName', not"), "{script} refusal names the guest");
+    // Only the first selected variant runs; the others are dropped before the first change, so
+    // no "not_run" file is written for them.
+    let only_first = position(script, &text, "$known = @($known[0])");
+    assert!(only_first < first_change);
+    assert!(text.contains("if ($skipped.Count -gt 0) { $allRan = $false }"));
     assert!(elevated < first_change);
     // Results are never overwritten: the check comes before the first change too.
     assert!(position(script, &text, "results are never overwritten") < first_change);

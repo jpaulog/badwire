@@ -160,8 +160,10 @@ impl WinDivert {
     ///
     /// Precondition, which this function cannot check: `dll` is an official WinDivert 2.x
     /// `WinDivert.dll`. Loading any DLL runs its code, and the three exports are called with the
-    /// signatures of WinDivert 2.2. `run-matrix.ps1` establishes this by checking each archive's
-    /// SHA-256 against the hashes recorded when it was downloaded from the official release.
+    /// signatures of WinDivert 2.2. Nothing in this program establishes it. `run-matrix.ps1`
+    /// checks each archive's SHA-256 against the hash recorded when it was downloaded, which
+    /// shows only that the bytes are the ones downloaded: WinDivert publishes no hash, so that
+    /// the file is genuine rests on where it was downloaded from.
     pub(crate) fn load(dll: &Path) -> Result<WinDivert, LoadError> {
         let wide = to_wide(dll)
             .ok_or_else(|| LoadError { step: "path".to_owned(), code: ERROR_INVALID_PARAMETER })?;
