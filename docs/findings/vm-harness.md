@@ -240,7 +240,7 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
    check; the VM was left as it was". A checkpoint whose ID is not a GUID is refused before the
    build. The watchdog therefore leaves a hung VM alone when the checkpoint was replaced during
    the run, and says so; whether it should rather restore the new checkpoint of that name is
-   for the owner to decide (see "Open questions"). The comparison runs in a Windows test through
+   for the owner to decide (see "Open questions for the owner"). The comparison runs in a Windows test through
    the real PowerShell, on a stand-in for the checkpoint (same ID in another case passes,
    another ID throws). Against Hyper-V it has run once, on the third real run (commit da4485d):
    the check read the ID of `clean` and the restore, which refuses any other ID, succeeded. The
@@ -356,7 +356,7 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     and then the run says "latest is STALE: ... do not read it as this run's result". At the
     start the message goes, through `Host::remove_latest` like every other removal, to
     `harness.log` (and stderr) and under `warnings` in `summary.json`, not into `reason`, since
-    a stale `latest` does not fail the run (see "Open questions"); at the end it is the last
+    a stale `latest` does not fail the run (see "Open questions for the owner"); at the end it is the last
     line of the output. The failures are injected in tier 1 tests; none
     was provoked on a real file system. `latest` can show another run in two more cases. A
     usage error (exit 2) leaves `latest` alone, because nothing ran. And two runs at once
@@ -374,7 +374,7 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     before the build, so an empty run cannot pass.
 22. **No retries yet.** §12's flake policy is not applied automatically; a failure is reported
     once. **No lock** stops two runs at once on one VM; a second run would restore the VM under
-    the first. Both are open (see "Open questions").
+    the first. Both are open (see "Open questions for the owner").
 23. **The release build.** `cargo build --release --locked --target x86_64-pc-windows-msvc
     --target-dir target/vm-build -p badwire-probe -p badwire-vmtests` with
     `CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+crt-static`. Giving `--target` means the flag
@@ -402,7 +402,10 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     cover the parser (an elevated, a filtered, a System and a Medium Plus token, and malformed
     output) and the harness's reasons; a Windows test runs the real `whoami.exe` on the host
     and checks only that it gets an answer (by hand, the same command in the agent's
-    non-elevated shell listed `S-1-16-8192`, Medium). It has not run inside the VM yet.
+    non-elevated shell listed `S-1-16-8192`, Medium). The binary itself, run on the host from
+    that shell with `--filter T-DRV-1` (a test that is not implemented, so nothing else ran),
+    wrote `"elevated": false` to `results.json` and nothing about elevation to stderr. It has
+    not run inside the VM yet.
 
 ### The timeout and the process tree
 
@@ -461,7 +464,10 @@ The walk's error output is kept: `kill_tree` returns how the script ended and it
 the caller writes them to `powershell.log` under the call that timed out (for a host probe, as
 an entry of its own; after a build, in `build.log`). Tier 1 tests check the report's form and
 that the recorder writes it; the Windows test below checks that a real timeout returns the
-report with exit code 0 and no error output. A Windows test starts PowerShell, which starts
+report with exit code 0 and no error output. That report does not show that the walk found or
+ended anything: the script runs with `$ErrorActionPreference = 'SilentlyContinue'` and ignores
+an error of `Kill()`, so it exits 0 with no error output either way. A Windows test starts
+PowerShell, which starts
 `ping -n 120` and records its process
 ID, times the run out after 15 s, and checks that the `ping` is gone; it passes.
 
