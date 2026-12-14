@@ -486,8 +486,8 @@ fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInf
     let mut outcomes =
         vec![Outcome::ok(Check::Vm, format!("{} exists and is {}", quote(&vm.name), vm.state))];
     let retake = format!(
-        "then take the checkpoint {} again, because a restore also restores these settings",
-        quote(&config.vm.checkpoint)
+        "then start it. A restore also restores these settings, so {}",
+        retake_checkpoint(&vm.name, &config.vm.checkpoint)
     );
 
     // Generation 2 and Secure Boot are required: T-DRV-1 and T-DRV-2 test whether the driver
@@ -520,7 +520,7 @@ fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInf
             ),
             format!(
                 "With the VM off, run Set-VMFirmware -VMName {} -EnableSecureBoot On \
-                 -SecureBootTemplate MicrosoftWindows, {retake}.",
+                 -SecureBootTemplate MicrosoftWindows, {retake}",
                 quote(&vm.name)
             ),
         ),
@@ -539,7 +539,7 @@ fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInf
             ),
             format!(
                 "With the VM off, run Set-VM -Name {} -ProcessorCount {REFERENCE_PROCESSORS}, \
-                 {retake}.",
+                 {retake}",
                 quote(&vm.name)
             ),
         )
@@ -558,7 +558,7 @@ fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInf
             ),
             format!(
                 "With the VM off, run Set-VM -Name {} -StaticMemory -MemoryStartupBytes 8GB, \
-                 {retake}.",
+                 {retake}",
                 quote(&vm.name)
             ),
         )
@@ -573,12 +573,7 @@ fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInf
 /// A production checkpoint, or a standard one taken while the VM was off, holds no saved state,
 /// and restoring it returns a VM that is off; section 12 needs one that resumes in seconds.
 fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
-    let take_it = format!(
-        "With the VM set up and running, run Set-VM -Name {vm} -CheckpointType Standard, then \
-         Checkpoint-VM -Name {vm} -SnapshotName {name}.",
-        vm = quote(&vm.name),
-        name = quote(name)
-    );
+    let take_it = format!("With the VM set up, {}", retake_checkpoint(&vm.name, name));
     let matching: Vec<_> = vm.checkpoints.iter().filter(|c| same_name(&c.name, name)).collect();
     let checkpoint = match matching.as_slice() {
         [] => {
@@ -614,7 +609,7 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
             Check::Checkpoint,
             Status::Missing,
             format!("{} is a {} checkpoint, not Standard", quote(name), checkpoint.snapshot_type),
-            format!("Remove it (Remove-VMCheckpoint), then take it again. {take_it}"),
+            take_it.clone(),
         );
     }
     let Some(states) = &vm.saved_states else {
@@ -639,9 +634,10 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
                 states.iter().filter(|state| same_name(&state.name, name)).collect();
             if by_name.len() == 1 { by_name.first().copied() } else { None }
         });
-    // Two signals, neither verified on a real host yet: WMI's IsSaved and the state that
-    // Get-VMSnapshot records. Only when they agree does the check call the checkpoint good or
-    // tell the user to remove it.
+    // Two signals: WMI's IsSaved and the state that Get-VMSnapshot records. On the development
+    // host (docs/findings/vm-harness.md) a standard checkpoint taken with the VM running reads
+    // IsSaved true and state Saved, and one taken with the VM off reads false and Off. Only when
+    // the two agree does the check call the checkpoint good or tell the user to replace it.
     let is_saved = state.and_then(|state| state.is_saved);
     let recorded = match checkpoint.state.as_deref() {
         None => "unknown",
@@ -653,8 +649,9 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
         is_saved.map_or("unknown", |saved| if saved { "true" } else { "false" })
     );
     match (is_saved, recorded) {
-        // Only a state known to hold a running VM counts; an empty or unknown one does not.
-        (Some(true), "Running") => Outcome::ok(
+        // Only the state seen on a checkpoint of a running VM counts; an empty or unknown one
+        // does not.
+        (Some(true), "Saved") => Outcome::ok(
             Check::Checkpoint,
             format!("{} is a Standard checkpoint of the running VM ({signals})", quote(name)),
         ),
@@ -662,11 +659,11 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
             Check::Checkpoint,
             Status::Missing,
             format!(
-                "{} holds no running state (a production checkpoint, or one taken while the VM \
-                 was off), so a restore returns a VM that is off ({signals})",
+                "{} holds no running state: it was taken with the VM off, so a restore returns a \
+                 VM that is off ({signals})",
                 quote(name)
             ),
-            format!("Remove it (Remove-VMCheckpoint), then take it again. {take_it}"),
+            take_it,
         ),
         (Some(_), _) => Outcome::not_ok(
             Check::Checkpoint,
@@ -775,12 +772,11 @@ fn check_network(runner: &dyn Runner, config: &Config, vm: Option<&VmInfo>) -> V
                     Status::Missing,
                     format!("no adapter of {} is on {}: {found}", quote(&vm.name), quote(switch)),
                     format!(
-                        "With the VM off, run Add-VMNetworkAdapter -VMName {} -SwitchName {}, \
-                         then set its static address inside the VM and take the checkpoint {} \
-                         again.",
+                        "Run Add-VMNetworkAdapter -VMName {} -SwitchName {} and set its static \
+                         address inside the VM; then, {}",
                         quote(&vm.name),
                         quote(switch),
-                        quote(&config.vm.checkpoint)
+                        retake_checkpoint(&vm.name, &config.vm.checkpoint)
                     ),
                 )
             }
@@ -897,6 +893,19 @@ fn address_outcome(
         }
     }
     Outcome::ok(check, format!("{expected}, static, on {}", quote(&printable(&found.interface))))
+}
+
+/// How to replace the checkpoint once the VM is as it should be. The check requires exactly
+/// one checkpoint with the name, so the old one goes first.
+fn retake_checkpoint(vm: &str, checkpoint: &str) -> String {
+    format!(
+        "with the VM running, remove or rename any checkpoint named {checkpoint} \
+         (Remove-VMCheckpoint, Rename-VMCheckpoint), because the check requires exactly one, \
+         then run Set-VM -Name {vm} -CheckpointType Standard and Checkpoint-VM -Name {vm} \
+         -SnapshotName {checkpoint}.",
+        vm = quote(vm),
+        checkpoint = quote(checkpoint)
+    )
 }
 
 /// `text` with every control character replaced by U+FFFD, so text from the guest or from
@@ -1116,11 +1125,11 @@ fn check_direct(
         );
     let instruction = format!(
         "Inside the VM, in an elevated PowerShell, run New-NetIPAddress -InterfaceAlias {} \
-         -IPAddress {} -PrefixLength {}, then take the checkpoint {} again.",
+         -IPAddress {} -PrefixLength {}; then, {}",
         quote(&alias),
         config.network.vm_address.address,
         config.network.vm_address.prefix_length,
-        quote(&config.vm.checkpoint)
+        retake_checkpoint(&vm.name, &config.vm.checkpoint)
     );
     outcomes.push(address_outcome(
         Check::VmAddress,

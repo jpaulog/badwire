@@ -111,7 +111,7 @@ fn vm_ok() -> Value {
         "secure_boot": "On",
         "secure_boot_template": "MicrosoftWindows",
         "checkpoints": [
-            { "name": "clean", "id": CHECKPOINT_ID, "snapshot_type": "Standard", "state": "Running" },
+            { "name": "clean", "id": CHECKPOINT_ID, "snapshot_type": "Standard", "state": "Saved" },
         ],
         "saved_states": [
             {
@@ -483,7 +483,8 @@ fn secure_boot_off_is_missing() {
     assert_status(&report, Check::SecureBoot, Status::Missing);
     let text = instruction(&report, Check::SecureBoot);
     assert!(text.contains("Set-VMFirmware -VMName 'win11' -EnableSecureBoot On"), "{text}");
-    assert!(text.contains("take the checkpoint 'clean' again"), "{text}");
+    assert!(text.contains("remove or rename any checkpoint named 'clean'"), "{text}");
+    assert!(text.contains("Checkpoint-VM -Name 'win11' -SnapshotName 'clean'"), "{text}");
 }
 
 #[test]
@@ -532,7 +533,7 @@ fn a_checkpoint_of_another_type_is_missing() {
 }
 
 #[test]
-fn a_checkpoint_without_running_state_is_missing() {
+fn a_checkpoint_taken_with_the_vm_off_is_missing() {
     let runner = FakeRunner::healthy().answer(
         "vm",
         vm_with(|vm| {
@@ -543,9 +544,29 @@ fn a_checkpoint_without_running_state_is_missing() {
     let report = run(&runner);
     assert_status(&report, Check::Checkpoint, Status::Missing);
     let detail = &outcome(&report, Check::Checkpoint).detail;
-    assert!(detail.contains("production checkpoint"), "{detail}");
-    assert!(detail.contains("returns a VM that is off"), "{detail}");
-    assert!(instruction(&report, Check::Checkpoint).contains("Remove-VMCheckpoint"));
+    assert!(detail.contains("it was taken with the VM off"), "{detail}");
+    assert!(detail.contains("IsSaved false, recorded state Off"), "{detail}");
+    let text = instruction(&report, Check::Checkpoint);
+    assert!(text.contains("with the VM running, remove or rename"), "{text}");
+    assert!(text.contains("Remove-VMCheckpoint"), "{text}");
+}
+
+#[test]
+fn a_checkpoint_of_the_running_vm_passes_with_both_signals() {
+    let report = run(&FakeRunner::healthy());
+    assert_eq!(
+        outcome(&report, Check::Checkpoint).detail,
+        "'clean' is a Standard checkpoint of the running VM (IsSaved true, recorded state Saved)"
+    );
+}
+
+#[test]
+fn the_adapter_instruction_replaces_the_checkpoint_without_turning_the_vm_off() {
+    let runner = FakeRunner::healthy()
+        .answer("vm", vm_with(|vm| vm["adapters"][1]["switch_name"] = Value::Null));
+    let text = instruction(&run(&runner), Check::VmAdapter).to_owned();
+    assert!(!text.contains("VM off"), "{text}");
+    assert!(text.contains("remove or rename any checkpoint named 'clean'"), "{text}");
 }
 
 #[test]
@@ -1113,7 +1134,7 @@ fn a_refused_powershell_direct_call_points_at_the_guest_account() {
 
 #[test]
 fn checkpoint_signals_that_disagree_are_could_not_check() {
-    for (is_saved, state) in [(true, "Off"), (false, "Running")] {
+    for (is_saved, state) in [(true, "Off"), (false, "Saved"), (true, "Running")] {
         let runner = FakeRunner::healthy().answer(
             "vm",
             vm_with(|vm| {

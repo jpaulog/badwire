@@ -52,12 +52,16 @@ what could not be verified on the development host, because Hyper-V refused this
    VM, so a restore returns a running machine". The check requires exactly one checkpoint with
    the configured name, and its `SnapshotType` must be `Standard`. Two signals must then agree:
    its WMI settings (`Msvm_VirtualSystemSettingData.IsSaved`) and the VM state that
-   `Get-VMSnapshot` recorded. Saved state with recorded state `Running` passes; no other state
-   counts, so an empty or unknown state gives `could not check`. No saved state with state `Off`
-   fails as a production checkpoint, or one taken while the VM was off; only
-   then is the user told to remove it. When the signals disagree, the check reports `could not
-   check` with both values. Two
-   checkpoints with the name fail too, because a restore by name would be ambiguous.
+   `Get-VMSnapshot` recorded. On the development host (see "Verified on the first real run")
+   a standard checkpoint taken with the VM running reads `IsSaved` true and state `Saved`, and
+   one taken with the VM off reads false and `Off`. So `IsSaved` true with state `Saved` passes.
+   `IsSaved` false with state `Off` fails as "taken with the VM off", with the instruction to
+   replace it with one taken while the VM runs. Every other combination, including an empty or
+   unknown state, gives `could not check` with both values. Two checkpoints with the name fail
+   too, because a restore by name would be ambiguous. Every instruction that ends in taking the
+   checkpoint again says to remove or rename the old one first, for the same reason. What a
+   production checkpoint reads has not been observed; it falls under `could not check` unless it
+   reads false and `Off`.
 3. **Two VMs or two switches with one name.** Hyper-V allows duplicate names. The check fails and
    asks the user to rename all but one, so the harness never picks one silently.
 4. **Static addresses.** §12 says "static addresses" without naming them. The values are the
@@ -100,30 +104,46 @@ what could not be verified on the development host, because Hyper-V refused this
 12. **The checkpoint's name is configurable.** The task puts the checkpoint name in `xtask.toml`,
     while §12 names it `clean`. The file sets `clean`, and the spec is unchanged.
 
-## Not verified on this host
+## Verified on the first real run
 
-On 14 December 2026 Hyper-V refused this logon. The account is listed in Hyper-V Administrators,
-but the session started before it was added. The real run therefore stopped at the access check,
-as intended. The following steps ran only against the fake runner and the PowerShell parser, and
-need a run on the host after the user signs out and in again:
+On 14 December 2026, after the user signed out and in, Hyper-V accepted this logon and
+`cargo xtask vm-setup --check` ran every check against the VM `Win11`. Read-only queries
+confirmed the scripts' assumptions:
 
-- the VM, network and PowerShell Direct scripts against a real VM;
-- that `Msvm_VirtualSystemSettingData.InstanceID` contains the checkpoint ID reported by
-  `Get-VMSnapshot`, and that `IsSaved` is true for a standard checkpoint of a running VM and false
-  for a production one. When the ID does not match, the check falls back to the checkpoint's name.
-  When neither matches, it reports `could not check` instead of guessing;
-- that `Get-VMNetworkAdapter -ManagementOS` finds the host's adapter on an internal switch and
-  that its MAC address matches `Get-NetAdapter`;
-- how `Invoke-Command -VMId` reports a wrong password or an account that is not an
+| Checkpoint | `Get-VMSnapshot` State | `IsSaved` | `InstanceID` | How it was taken |
+| --- | --- | --- | --- | --- |
+| Automatic Checkpoint - Win11 - (13/12/2026 - 20:23:14) | `Off` | false | `Microsoft:9AD3DDB8-...` | automatically, VM off |
+| Clean state | `Saved` | true | `Microsoft:527EBC33-...` | by the user, VM running |
+| clean | `Saved` | true | `Microsoft:8C659387-...` | by the user, VM running |
+
+All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` false with type
+`Microsoft:Hyper-V:System:Realized`; the script keeps only `Microsoft:Hyper-V:Snapshot:*`.
+
+- **`InstanceID`** is `Microsoft:` followed by the checkpoint's ID in upper case, so the
+  case-insensitive match on the ID works; the fallback to the name was not needed.
+- **The VM query** read the VM `Win11` for the configured `win11` (names match without regard to
+  case), its generation, firmware, processors, memory, checkpoints and adapters.
+- **The network query** found the internal switch `badwire-test`, the host adapter
+  `vEthernet (badwire-test)` by MAC address (`00155D012102` from `Get-VMNetworkAdapter
+  -ManagementOS`, `00-15-5D-01-21-02` from `Get-NetAdapter`), and its static address
+  192.168.77.1/24. No hidden adapter shares that MAC address.
+- **The credential and PowerShell Direct:** `Describe` found `badwire-vm` with an account and a
+  password, and `Password` built the `PSCredential` that PowerShell Direct accepted: the VM
+  answered with its name and Windows build. The stored-credential path has therefore run. The
+  buffer zeroing ran too but cannot be observed from outside.
+- **Guest addresses:** the guest reports MAC addresses as `00-15-5D-01-21-01`, which normalises to
+  the host's `00155D012101` for the VM's adapter, so the VM-address check can match the adapter
+  once one is on the internal switch.
+
+## Not verified yet
+
+- The VM-address check against a real adapter on the internal switch: the VM has none yet.
+- What a production checkpoint reads in `IsSaved` and `Get-VMSnapshot`'s State.
+- How `Invoke-Command -VMId` reports a wrong password or an account that is not an
   administrator. The check treats an access-denied error there as the VM refusing the account,
-  because Hyper-V has already accepted this logon;
-- the success path of the credential code: `Describe` on a stored credential, `Password`, and the
-  zeroing and freeing of the buffer. Only a lookup of a missing name was run. No test creates or
-  deletes a credential in the user's Credential Manager, so this path first runs when the user
-  has created `badwire-vm`.
-
-The access script, the credential lookup (for a name that does not exist) and the parsing of
-every script were run for real.
+  because Hyper-V has already accepted this logon. No credential was changed to test it.
+- `Add-VMNetworkAdapter` on the running VM. Microsoft documents hot add of network adapters for
+  Generation 2 VMs, so the instruction no longer says to turn the VM off; it was not run here.
 
 ## Open questions for the rest of M0-08
 
@@ -131,7 +151,8 @@ every script were run for real.
   running machine in seconds". Microsoft's documentation implies that applying a standard
   checkpoint resumes the saved running state, but does not say so outright. `vm-test` should
   check the VM's state after `Restore-VMCheckpoint`, and call `Start-VM` if it is `Saved` or
-  `Off`, before it waits for PowerShell Direct. Confirm this on the host.
+  `Off`, before it waits for PowerShell Direct. A good checkpoint records state `Saved`, which
+  suggests the VM comes back saved and needs `Start-VM`. Confirm this on the host.
 - **Descendant processes on a timeout.** When a call passes its time limit, only
   `powershell.exe` is ended, not processes it started, such as `csc.exe` from `Add-Type`. Reading
   their output is bounded, so `--check` cannot hang, but a descendant may keep running. A Windows
