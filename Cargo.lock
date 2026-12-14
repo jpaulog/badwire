@@ -119,6 +119,14 @@ name = "badwire-service"
 version = "0.0.0"
 
 [[package]]
+name = "badwire-vmtests"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -534,6 +542,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "badwire-vmtests",
  "serde",
  "serde_json",
  "toml",

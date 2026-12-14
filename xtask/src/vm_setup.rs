@@ -44,6 +44,10 @@ pub(crate) enum Check {
     Memory,
     /// The checkpoint exists, is Standard and holds the running VM.
     Checkpoint,
+    /// Automatic checkpoints are off, so starting the VM takes no checkpoint.
+    AutomaticCheckpoints,
+    /// The VM has an adapter on the Hyper-V Default Switch.
+    DefaultSwitch,
     /// The switch exists and is Internal.
     Switch,
     /// The VM has an adapter on the switch.
@@ -54,8 +58,12 @@ pub(crate) enum Check {
     Credential,
     /// PowerShell Direct answers with the credential.
     PowerShellDirect,
+    /// The PowerShell Direct session runs elevated.
+    Elevation,
     /// The VM has the configured static address.
     VmAddress,
+    /// OpenSSH Server is installed and running in the VM.
+    OpenSsh,
 }
 
 impl Check {
@@ -69,12 +77,16 @@ impl Check {
             Self::Processors => "Processors",
             Self::Memory => "Memory",
             Self::Checkpoint => "Checkpoint",
+            Self::AutomaticCheckpoints => "Auto checkpoints",
+            Self::DefaultSwitch => "Default Switch",
             Self::Switch => "Switch",
             Self::VmAdapter => "VM adapter",
             Self::HostAddress => "Host address",
             Self::Credential => "Credential",
             Self::PowerShellDirect => "PowerShell Direct",
+            Self::Elevation => "Elevation",
             Self::VmAddress => "VM address",
+            Self::OpenSsh => "OpenSSH Server",
         }
     }
 }
@@ -150,6 +162,8 @@ impl Outcome {
 pub(crate) struct Report {
     /// The outcomes, in report order.
     pub(crate) outcomes: Vec<Outcome>,
+    /// The VM, when exactly one has the configured name.
+    pub(crate) vm: Option<VmInfo>,
 }
 
 impl Report {
@@ -232,6 +246,8 @@ pub(crate) fn check(runner: &dyn Runner, config: &Config) -> Report {
             Check::Processors,
             Check::Memory,
             Check::Checkpoint,
+            Check::AutomaticCheckpoints,
+            Check::DefaultSwitch,
         ] {
             outcomes.push(needs_hyper_v(check));
         }
@@ -255,7 +271,7 @@ pub(crate) fn check(runner: &dyn Runner, config: &Config) -> Report {
     // PowerShell Direct, and the address inside the VM.
     outcomes.extend(check_direct(runner, config, hyper_v_ok, vm.as_ref(), credential_ok));
 
-    Report { outcomes }
+    Report { outcomes, vm }
 }
 
 /// The outcome of a Hyper-V check skipped because Hyper-V access failed.
@@ -434,8 +450,15 @@ fn check_access(runner: &dyn Runner) -> Outcome {
 
 /// The VM checks. Returns their outcomes and the VM, if exactly one was found.
 fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInfo>) {
-    let dependents =
-        [Check::Generation, Check::SecureBoot, Check::Processors, Check::Memory, Check::Checkpoint];
+    let dependents = [
+        Check::Generation,
+        Check::SecureBoot,
+        Check::Processors,
+        Check::Memory,
+        Check::Checkpoint,
+        Check::AutomaticCheckpoints,
+        Check::DefaultSwitch,
+    ];
     let name = &config.vm.name;
     let skip_all = |first: Outcome, reason: &str| {
         let mut outcomes = vec![first];
@@ -565,7 +588,59 @@ fn check_vm(runner: &dyn Runner, config: &Config) -> (Vec<Outcome>, Option<VmInf
     });
 
     outcomes.push(check_checkpoint(&vm, &config.vm.checkpoint));
+
+    // Automatic checkpoints would make every Start-VM of the harness take a checkpoint. Whether
+    // a restore brings back the setting the checkpoint was taken with is not known yet, so the
+    // instruction turns it off before the checkpoint is taken again.
+    outcomes.push(if vm.automatic_checkpoints {
+        Outcome::not_ok(
+            Check::AutomaticCheckpoints,
+            Status::Missing,
+            "on: Hyper-V would take a checkpoint each time the harness starts the VM",
+            format!(
+                "Run Set-VM -Name {} -AutomaticCheckpointsEnabled $false; then, {}",
+                quote(&vm.name),
+                retake_checkpoint(&vm.name, &config.vm.checkpoint)
+            ),
+        )
+    } else {
+        Outcome::ok(Check::AutomaticCheckpoints, "off")
+    });
+
+    // Section 12's second adapter, for internet access. No test of M0 needs it, so its absence
+    // is a warning.
+    outcomes.push(match vm.adapters.iter().find(|adapter| on_default_switch(adapter)) {
+        Some(adapter) => Outcome::ok(
+            Check::DefaultSwitch,
+            format!("{} has adapter {} on it", quote(&vm.name), quote(&adapter.name)),
+        ),
+        None => Outcome::not_ok(
+            Check::DefaultSwitch,
+            Status::Warning,
+            format!(
+                "no adapter of {} is on the Default Switch, so the VM has no internet access",
+                quote(&vm.name)
+            ),
+            format!(
+                "Run Add-VMNetworkAdapter -VMName {} -SwitchName 'Default Switch'; then, {}",
+                quote(&vm.name),
+                retake_checkpoint(&vm.name, &config.vm.checkpoint)
+            ),
+        ),
+    });
     (outcomes, Some(vm))
+}
+
+/// The ID Hyper-V gives its Default Switch on every host.
+const DEFAULT_SWITCH_ID: &str = "c08cb7b8-9b3c-408e-8e30-5e16a3aeb444";
+
+/// True if `adapter` is connected to the Hyper-V Default Switch, by its fixed ID or, when no ID
+/// was reported, by its name.
+fn on_default_switch(adapter: &AdapterInfo) -> bool {
+    match adapter.switch_id.as_deref() {
+        Some(id) if !id.is_empty() => id.eq_ignore_ascii_case(DEFAULT_SWITCH_ID),
+        _ => on_switch(adapter, "Default Switch"),
+    }
 }
 
 /// Whether the checkpoint exists, is Standard and holds the running VM's state.
@@ -1002,13 +1077,17 @@ fn check_direct(
     vm: Option<&VmInfo>,
     credential_ok: bool,
 ) -> Vec<Outcome> {
-    let address_skipped = |reason: &str| Outcome::skipped(Check::VmAddress, reason);
-    let skip = |reason: &str| {
-        vec![
-            Outcome::skipped(Check::PowerShellDirect, reason),
-            address_skipped("needs PowerShell Direct"),
-        ]
+    // The checks that read what PowerShell Direct answers, skipped when it does not.
+    let dependents = || {
+        [Check::Elevation, Check::VmAddress, Check::OpenSsh]
+            .map(|check| Outcome::skipped(check, "needs PowerShell Direct"))
     };
+    let with_dependents = |direct: Outcome| {
+        let mut outcomes = vec![direct];
+        outcomes.extend(dependents());
+        outcomes
+    };
+    let skip = |reason: &str| with_dependents(Outcome::skipped(Check::PowerShellDirect, reason));
     if !hyper_v_ok {
         return skip("needs Hyper-V access, which is not available");
     }
@@ -1026,21 +1105,20 @@ fn check_direct(
             quote(&vm.name)
         );
         // Not a failure of an earlier check, so this skip carries its own instruction.
-        return vec![
-            Outcome::not_ok(Check::PowerShellDirect, Status::Skipped, reason, instruction),
-            address_skipped("needs PowerShell Direct"),
-        ];
+        return with_dependents(Outcome::not_ok(
+            Check::PowerShellDirect,
+            Status::Skipped,
+            reason,
+            instruction,
+        ));
     }
     if !is_guid(&vm.id) {
-        return vec![
-            Outcome::not_ok(
-                Check::PowerShellDirect,
-                Status::CouldNotCheck,
-                format!("Hyper-V gave the VM an ID that is not a GUID: {:?}", vm.id),
-                "Report it as a harness bug with this output.",
-            ),
-            address_skipped("needs PowerShell Direct"),
-        ];
+        return with_dependents(Outcome::not_ok(
+            Check::PowerShellDirect,
+            Status::CouldNotCheck,
+            format!("Hyper-V gave the VM an ID that is not a GUID: {:?}", vm.id),
+            "Report it as a harness bug with this output.",
+        ));
     }
 
     let report: DirectReport =
@@ -1089,7 +1167,7 @@ fn check_direct(
                     ),
                     other => call_failure(Check::PowerShellDirect, "PowerShell Direct", other),
                 };
-                return vec![direct, address_skipped("needs PowerShell Direct")];
+                return with_dependents(direct);
             }
         };
 
@@ -1101,6 +1179,74 @@ fn check_direct(
             printable(&report.build)
         ),
     )];
+    outcomes.push(elevation_outcome(&report, &config.vm.credential));
+    outcomes.push(vm_address_outcome(&report, config, vm));
+    outcomes.push(open_ssh_outcome(&report, vm, &config.vm.checkpoint));
+    outcomes
+}
+
+/// Whether the PowerShell Direct session runs elevated. The harness adds a firewall rule in the
+/// VM and runs the tests elevated, so a session without administrator rights cannot be used.
+fn elevation_outcome(report: &DirectReport, credential: &str) -> Outcome {
+    if report.elevated {
+        return Outcome::ok(
+            Check::Elevation,
+            format!("the session of {} runs elevated", quote(&printable(&report.user))),
+        );
+    }
+    Outcome::not_ok(
+        Check::Elevation,
+        Status::Missing,
+        format!(
+            "the session of {} does not run elevated: the account is not an administrator of \
+             the VM, or Windows gave it a filtered token",
+            quote(&printable(&report.user))
+        ),
+        format!(
+            "Store a local administrator account of the VM whose PowerShell Direct session is \
+             elevated in the credential {}. {}",
+            quote(credential),
+            credential_instruction(credential)
+        ),
+    )
+}
+
+/// Whether OpenSSH Server runs in the VM, as section 12 asks; T-SAFE-2 connects to it.
+fn open_ssh_outcome(report: &DirectReport, vm: &VmInfo, checkpoint: &str) -> Outcome {
+    let retake = retake_checkpoint(&vm.name, checkpoint);
+    match &report.sshd {
+        None => Outcome::not_ok(
+            Check::OpenSsh,
+            Status::Missing,
+            "the sshd service is not installed in the VM",
+            format!(
+                "Inside the VM, in an elevated PowerShell, run Add-WindowsCapability -Online \
+                 -Name OpenSSH.Server~~~~0.0.1.0, Set-Service sshd -StartupType Automatic and \
+                 Start-Service sshd; then, {retake}"
+            ),
+        ),
+        Some(service) if service.status == "Running" => Outcome::ok(
+            Check::OpenSsh,
+            format!("sshd is running, start type {}", printable(&service.start_type)),
+        ),
+        Some(service) => Outcome::not_ok(
+            Check::OpenSsh,
+            Status::Missing,
+            format!(
+                "sshd is {}, start type {}",
+                printable(&service.status),
+                printable(&service.start_type)
+            ),
+            format!(
+                "Inside the VM, in an elevated PowerShell, run Set-Service sshd -StartupType \
+                 Automatic and Start-Service sshd; then, {retake}"
+            ),
+        ),
+    }
+}
+
+/// Whether the VM has the configured static address on its adapter on the internal switch.
+fn vm_address_outcome(report: &DirectReport, config: &Config, vm: &VmInfo) -> Outcome {
     let switch_mac = vm
         .adapters
         .iter()
@@ -1109,8 +1255,7 @@ fn check_direct(
         .filter(|mac| normalise_mac(mac).chars().any(|c| c != '0'));
     let Some(switch_mac) = switch_mac else {
         // Without the adapter's MAC address, an address on any other adapter would pass.
-        outcomes.push(address_skipped("needs the VM's adapter on the internal switch"));
-        return outcomes;
+        return Outcome::skipped(Check::VmAddress, "needs the VM's adapter on the internal switch");
     };
     let addresses: Vec<&AddressInfo> = report.addresses.iter().collect();
     let alias = report
@@ -1131,15 +1276,14 @@ fn check_direct(
         config.network.vm_address.prefix_length,
         retake_checkpoint(&vm.name, &config.vm.checkpoint)
     );
-    outcomes.push(address_outcome(
+    address_outcome(
         Check::VmAddress,
         "the VM",
         config.network.vm_address,
         &addresses,
         Some(switch_mac),
         instruction,
-    ));
-    outcomes
+    )
 }
 
 /// True for a GUID written as 8-4-4-4-12 hex digits.

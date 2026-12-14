@@ -1,0 +1,1505 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `cargo xtask vm-test`: the one command of section 12.
+//!
+//! In order, each a step in `summary.json`:
+//!
+//! 1. `check`: the checks of `vm-setup --check`. If any is not ok or a warning, the run stops
+//!    here and changes nothing. Warnings are listed and do not stop it.
+//! 2. `build`: the release build of `badwire-probe` and `badwire-vmtests` with a static C
+//!    runtime, checked to import no C runtime DLL. It comes before the restore, so a build
+//!    error leaves the VM untouched.
+//! 3. `restore`: the checkpoint, after turning the VM off if it runs. Then `start`, if the VM is
+//!    saved or off afterwards, which the harness refuses while automatic checkpoints are on.
+//! 4. `wait`: PowerShell Direct must answer, from an elevated session, within 300 s.
+//! 5. `clock`: the guest's clock must be within 2 s of the host's, waiting up to 120 s for time
+//!    synchronisation. The harness never sets a clock.
+//! 6. `copy`: the binaries into `C:\badwire-test\bin`, checked by SHA-256 on both sides.
+//! 7. `firewall`: for a test with a part across the internal switch, an inbound rule in the
+//!    guest for `badwire-probe`, from the host's address to the VM's only.
+//! 8. `service`: skipped until `badwired` exists (section 12's step 3).
+//! 9. `run`: `badwire-vmtests`, started detached in the guest and polled every 10 s.
+//! 10. `switch`: the host's part of T-SMOKE-1: an echo server in the guest, `connect` and `tcp`
+//!     runs from the host.
+//! 11. `collect`: Event Log excerpts and the guest's results folder, copied to `vm/`.
+//!
+//! The watchdog: from the restore on, if the VM gives no answer for 60 s, the harness restores
+//! the checkpoint and fails the run with that reason.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use badwire_vmtests::catalog::{self, Entry, Parts, Selection, Suite};
+use badwire_vmtests::checks::{self, CheckError};
+use badwire_vmtests::report::{self, GuestReport, RESULTS_FILE, TestReport, TestResult};
+use badwire_vmtests::smoke;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::config::{self, Config};
+use crate::powershell::{
+    CallError, Recorder, RunError, Runner, Script, WindowsPowerShell, call, quote,
+};
+use crate::process::{self, Ended};
+use crate::vm_actions::{
+    self, Collected, FirewallReport, GUEST_BIN, GUEST_RESULTS, Launch, Launched, Linked,
+    PingReport, PollReport, PrepareReport, RestoreReport, StartReport, Stopped,
+};
+use crate::vm_build::{self, Built};
+use crate::vm_setup::{self, Status};
+
+/// Version of `summary.json`. Raised when a key is removed, renamed or changes meaning.
+pub(crate) const SUMMARY_SCHEMA_VERSION: u32 = 1;
+
+/// How long the VM may give no answer before the watchdog restores it (section 12).
+pub(crate) const WATCHDOG: Duration = Duration::from_secs(60);
+
+/// How long PowerShell Direct may take to answer after the restore.
+pub(crate) const BOOT_DEADLINE: Duration = Duration::from_secs(300);
+
+/// The pause between two attempts that failed quickly.
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_secs(5);
+
+/// How far the guest's clock may be from the host's, in milliseconds.
+pub(crate) const CLOCK_TOLERANCE_MS: i64 = 2_000;
+
+/// How long to wait for the guest's clock to be synchronised.
+pub(crate) const CLOCK_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How often the running tests are polled; each poll is also the watchdog's heartbeat.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long the guest's echo server serves the host's part of T-SMOKE-1.
+const SWITCH_ECHO_SECONDS: u64 = 30;
+
+/// How long the echo server may take to announce its address.
+const ANNOUNCE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Time limit of one host probe run.
+const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most bytes read from a guest file in one call.
+const READ_LIMIT: u32 = 1024 * 1024;
+
+/// How long `badwire-vmtests` may run in each suite before it is stopped.
+pub(crate) fn suite_timeout(suite: Option<Suite>) -> Duration {
+    match suite {
+        Some(Suite::Smoke) => Duration::from_secs(15 * 60),
+        Some(Suite::Soak) => Duration::from_secs(3 * 3600),
+        Some(Suite::Full) | None => Duration::from_secs(4 * 3600),
+    }
+}
+
+/// What the host does besides PowerShell: time, the build, host processes and the `latest`
+/// link. Tier 1 tests use a fake with a virtual clock.
+pub(crate) trait Host {
+    /// Monotonic time since an arbitrary start.
+    fn now(&self) -> Duration;
+    /// The wall clock, in milliseconds since the Unix epoch, UTC.
+    fn utc_ms(&self) -> i64;
+    /// Waits.
+    fn sleep(&self, duration: Duration);
+    /// Builds the VM binaries, writing the build's output to `log`.
+    fn build(&self, log: &Path) -> Result<Built, String>;
+    /// Runs `badwire-probe` on the host with `args`, its output going to the two files.
+    fn probe(&self, program: &Path, args: &[String], stdout: &Path, stderr: &Path) -> ProbeRun;
+    /// Points `root/latest` at `run`. Returns how: `junction` or `copy`.
+    fn link_latest(&self, root: &Path, run: &Path) -> Result<&'static str, String>;
+}
+
+/// The result of a probe run on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeRun {
+    /// The exit code; `None` if it did not exit by itself.
+    pub(crate) code: Option<i32>,
+    /// Its standard output.
+    pub(crate) stdout: String,
+    /// Why it could not run, or the last line of its error output.
+    pub(crate) error: Option<String>,
+}
+
+/// What a run selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// `--suite`.
+    pub(crate) suite: Option<Suite>,
+    /// `--filter`.
+    pub(crate) filter: Option<String>,
+    /// The tests.
+    pub(crate) selection: Selection,
+}
+
+impl Plan {
+    /// True if a selected test has a part the host runs across the internal switch.
+    fn has_host_part(&self) -> bool {
+        self.selection.run.iter().any(|entry| entry.parts == Parts::GuestAndHost)
+    }
+}
+
+/// How the run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunResult {
+    /// Every selected test that is built passed.
+    Passed,
+    /// A test failed, or the run stopped.
+    Failed,
+}
+
+/// How a step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StepResult {
+    /// Done.
+    Ok,
+    /// Failed; the detail says why.
+    Failed,
+    /// Not done; the detail says why.
+    Skipped,
+}
+
+/// One step of the run.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Step {
+    /// Its name, such as `restore`.
+    pub(crate) name: &'static str,
+    /// How it ended.
+    pub(crate) result: StepResult,
+    /// How long it took, in seconds.
+    pub(crate) duration_s: f64,
+    /// What it found or why it failed.
+    pub(crate) detail: String,
+}
+
+/// The VM a run used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VmSummary {
+    /// `vm.name` from `xtask.toml`.
+    pub(crate) name: String,
+    /// `vm.checkpoint`.
+    pub(crate) checkpoint: String,
+}
+
+/// `summary.json`. Its keys are listed in AGENTS.md and section 12.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Summary {
+    /// [`SUMMARY_SCHEMA_VERSION`].
+    pub(crate) schema_version: u32,
+    /// `smoke`, `full` or `soak`; `null` when only a filter was given.
+    pub(crate) suite: Option<String>,
+    /// The filter, or `null`.
+    pub(crate) filter: Option<String>,
+    /// Start of the run, RFC 3339 UTC, from the host's clock.
+    pub(crate) started_at: String,
+    /// End of the run, likewise.
+    pub(crate) ended_at: String,
+    /// Length of the run in seconds.
+    pub(crate) duration_s: f64,
+    /// `passed` or `failed`.
+    pub(crate) result: RunResult,
+    /// Why the run stopped before its tests could finish, or `null`.
+    pub(crate) reason: Option<String>,
+    /// The guest's Windows build, once PowerShell Direct answered; otherwise `null`.
+    pub(crate) windows_build: Option<String>,
+    /// The VM and checkpoint.
+    pub(crate) vm: VmSummary,
+    /// The warnings of the setup checks.
+    pub(crate) warnings: Vec<String>,
+    /// The steps, in order.
+    pub(crate) steps: Vec<Step>,
+    /// Every selected test, in catalog order.
+    pub(crate) tests: Vec<TestReport>,
+    /// The run's own files, relative to the run folder.
+    pub(crate) artefacts: Vec<String>,
+}
+
+impl Summary {
+    /// True if the run passed.
+    pub(crate) fn passed(&self) -> bool {
+        self.result == RunResult::Passed
+    }
+}
+
+/// Why the run stopped early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Halt {
+    /// Before the restore; nothing was changed.
+    Refused(String),
+    /// After the restore, with the VM answering.
+    Failed(String),
+    /// The VM gave no answer for [`WATCHDOG`] or longer.
+    Unresponsive(String),
+}
+
+/// Why a guest call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuestError {
+    /// No answer within the call's time limit.
+    NoAnswer(String),
+    /// An answer that was an error.
+    Failed(String),
+}
+
+/// The host's part of a test.
+#[derive(Debug, Clone, PartialEq)]
+struct Part {
+    result: TestResult,
+    message: String,
+    artefacts: Vec<String>,
+    duration_s: f64,
+}
+
+/// One run in progress.
+struct Run<'a> {
+    runner: &'a dyn Runner,
+    host: &'a dyn Host,
+    config: &'a Config,
+    dir: &'a Path,
+    echo: bool,
+    steps: Vec<Step>,
+    warnings: Vec<String>,
+    windows_build: Option<String>,
+    vm_id: String,
+    last_answer: Duration,
+    restored_at_ms: i64,
+    tests_started: bool,
+    vmtests_exit: Option<Option<i32>>,
+    switch: Option<Part>,
+    host_probe: Option<PathBuf>,
+}
+
+/// Runs `plan` against the VM of `config`, writing into the run folder `dir`.
+pub(crate) fn run(
+    runner: &dyn Runner,
+    host: &dyn Host,
+    config: &Config,
+    plan: &Plan,
+    dir: &Path,
+    echo: bool,
+) -> Summary {
+    let started_ms = host.utc_ms();
+    let started = host.now();
+    let mut run = Run {
+        runner,
+        host,
+        config,
+        dir,
+        echo,
+        steps: Vec::new(),
+        warnings: Vec::new(),
+        windows_build: None,
+        vm_id: String::new(),
+        last_answer: started,
+        restored_at_ms: started_ms,
+        tests_started: false,
+        vmtests_exit: None,
+        switch: None,
+        host_probe: None,
+    };
+    let halt = run.execute(plan).err();
+    let reason = match halt {
+        None => None,
+        Some(Halt::Refused(reason)) => Some(format!("{reason}; nothing was changed")),
+        Some(Halt::Failed(reason)) => Some(reason),
+        Some(Halt::Unresponsive(reason)) => Some(run.watchdog(&reason)),
+    };
+    let tests = run.tests(plan, reason.as_deref());
+    let failed = reason.is_some() || tests.iter().any(|test| test.result.is_failure());
+    Summary {
+        schema_version: SUMMARY_SCHEMA_VERSION,
+        suite: plan.suite.map(|suite| suite.name().to_owned()),
+        filter: plan.filter.clone(),
+        started_at: rfc3339(started_ms),
+        ended_at: rfc3339(host.utc_ms()),
+        duration_s: host.now().saturating_sub(started).as_secs_f64(),
+        result: if failed { RunResult::Failed } else { RunResult::Passed },
+        reason,
+        windows_build: run.windows_build,
+        vm: VmSummary { name: config.vm.name.clone(), checkpoint: config.vm.checkpoint.clone() },
+        warnings: run.warnings,
+        steps: run.steps,
+        tests,
+        artefacts: Vec::new(),
+    }
+}
+
+impl Run<'_> {
+    /// Writes a line to `harness.log`, and to stderr when the run is interactive.
+    fn say(&self, line: &str) {
+        let elapsed = self.host.now().as_secs_f64();
+        if let Ok(mut file) =
+            fs::OpenOptions::new().create(true).append(true).open(self.dir.join("harness.log"))
+        {
+            let _ = writeln!(file, "[{elapsed:9.1} s] {line}");
+        }
+        if self.echo {
+            eprintln!("vm-test: {line}");
+        }
+    }
+
+    /// Records a step that began at `since`.
+    fn step(&mut self, name: &'static str, since: Duration, result: StepResult, detail: String) {
+        let label = match result {
+            StepResult::Ok => "ok",
+            StepResult::Failed => "failed",
+            StepResult::Skipped => "skipped",
+        };
+        self.say(&format!("{name}: {label}: {detail}"));
+        let duration_s = self.host.now().saturating_sub(since).as_secs_f64();
+        self.steps.push(Step { name, result, duration_s, detail });
+    }
+
+    /// Records step `name` as failed with `reason` and returns `halt` built from it.
+    fn fail(
+        &mut self,
+        name: &'static str,
+        since: Duration,
+        reason: String,
+        halt: fn(String) -> Halt,
+    ) -> Halt {
+        self.step(name, since, StepResult::Failed, reason.clone());
+        halt(reason)
+    }
+
+    /// Runs a guest script. A good answer resets the watchdog.
+    fn guest<T: DeserializeOwned>(&mut self, what: &str, script: &Script) -> Result<T, GuestError> {
+        match call::<T>(self.runner, script) {
+            Ok(value) => {
+                self.last_answer = self.host.now();
+                Ok(value)
+            }
+            Err(CallError::Run(RunError::TimedOut { after })) => Err(GuestError::NoAnswer(
+                format!("{what} gave no answer within {} s", after.as_secs()),
+            )),
+            Err(error) => Err(GuestError::Failed(format!("{what} failed: {error}"))),
+        }
+    }
+
+    /// Turns a guest error in step `name` into a halt: no answer starts the watchdog.
+    fn halt_on(&mut self, name: &'static str, since: Duration, error: GuestError) -> Halt {
+        match error {
+            GuestError::NoAnswer(reason) => self.fail(name, since, reason, Halt::Unresponsive),
+            GuestError::Failed(reason) => self.fail(name, since, reason, Halt::Failed),
+        }
+    }
+
+    /// The watchdog: restores the checkpoint after the VM stopped answering, and returns the
+    /// run's reason.
+    fn watchdog(&mut self, reason: &str) -> String {
+        let since = self.host.now();
+        let checkpoint = quote(&self.config.vm.checkpoint);
+        let script = vm_actions::restore(&self.vm_id, &self.config.vm.checkpoint);
+        match call::<RestoreReport>(self.runner, &script) {
+            Ok(report) => {
+                let detail = format!(
+                    "restored {checkpoint} after the VM gave no answer for {} s; the VM is {}",
+                    WATCHDOG.as_secs(),
+                    report.state
+                );
+                self.step("watchdog", since, StepResult::Ok, detail);
+                format!(
+                    "the VM gave no answer for {} s ({reason}); the checkpoint {checkpoint} was \
+                     restored",
+                    WATCHDOG.as_secs()
+                )
+            }
+            Err(error) => {
+                self.step(
+                    "watchdog",
+                    since,
+                    StepResult::Failed,
+                    format!("restore failed: {error}"),
+                );
+                format!(
+                    "the VM gave no answer for {} s ({reason}), and restoring the checkpoint \
+                     {checkpoint} failed too: {error}",
+                    WATCHDOG.as_secs()
+                )
+            }
+        }
+    }
+
+    fn execute(&mut self, plan: &Plan) -> Result<(), Halt> {
+        let vm_id = self.preflight()?;
+        self.vm_id = vm_id;
+        let built = self.build()?;
+        self.restore_and_start()?;
+        let (ping, before, after) = self.wait_for_guest()?;
+        self.wait_for_clock(&ping, before, after)?;
+        self.copy_in(&built)?;
+        if plan.has_host_part() {
+            self.add_firewall_rule()?;
+        } else {
+            let now = self.host.now();
+            self.step(
+                "firewall",
+                now,
+                StepResult::Skipped,
+                String::from("no selected test needs it"),
+            );
+        }
+        let now = self.host.now();
+        self.step(
+            "service",
+            now,
+            StepResult::Skipped,
+            String::from(
+                "section 12's step 3 (install badwired, run badwire doctor --json) waits for the \
+                 service, which is not built yet",
+            ),
+        );
+        let ran = self.run_tests(plan);
+        if let Err(Halt::Unresponsive(reason)) = ran {
+            return Err(Halt::Unresponsive(reason));
+        }
+        let switched = match ran {
+            Ok(()) if plan.has_host_part() => self.switch_part(),
+            _ => Ok(()),
+        };
+        if let Err(Halt::Unresponsive(reason)) = switched {
+            return Err(Halt::Unresponsive(reason));
+        }
+        let collected = self.collect();
+        ran?;
+        switched?;
+        collected
+    }
+
+    /// Step 1: the setup checks. Returns the VM's ID.
+    fn preflight(&mut self) -> Result<String, Halt> {
+        let since = self.host.now();
+        let report = vm_setup::check(self.runner, self.config);
+        let text = report.render(self.config);
+        let _ = fs::write(self.dir.join("setup-check.txt"), &text);
+        self.warnings = report
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.status == Status::Warning)
+            .map(|outcome| format!("{}: {}", outcome.check.title(), outcome.detail))
+            .collect();
+        let count = |status: Status| {
+            report.outcomes.iter().filter(|outcome| outcome.status == status).count()
+        };
+        if !report.passed() {
+            if self.echo {
+                eprintln!("{text}");
+            }
+            let problems: Vec<String> = report
+                .outcomes
+                .iter()
+                .filter(|outcome| !matches!(outcome.status, Status::Ok | Status::Warning))
+                .filter(|outcome| {
+                    outcome.status != Status::Skipped || outcome.instruction.is_some()
+                })
+                .map(|outcome| format!("{}: {}", outcome.check.title(), outcome.detail))
+                .collect();
+            let reason = format!(
+                "the VM is not ready ({}); setup-check.txt has the instructions",
+                problems.join("; ")
+            );
+            return Err(self.fail("check", since, reason, Halt::Refused));
+        }
+        let Some(vm) = report.vm else {
+            return Err(self.fail("check", since, String::from("no VM was read"), Halt::Refused));
+        };
+        let detail = format!(
+            "{} ok, {} warning (setup-check.txt)",
+            count(Status::Ok),
+            count(Status::Warning)
+        );
+        self.step("check", since, StepResult::Ok, detail);
+        Ok(vm.id)
+    }
+
+    /// Step 2: the static release build.
+    fn build(&mut self) -> Result<Built, Halt> {
+        let since = self.host.now();
+        self.say("building the VM binaries with a static C runtime");
+        match self.host.build(&self.dir.join("build.log")) {
+            Ok(built) => {
+                let names: Vec<String> = built
+                    .files
+                    .iter()
+                    .filter_map(|file| file.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                let detail =
+                    format!("{}, none importing a C runtime DLL (build.log)", names.join(", "));
+                self.step("build", since, StepResult::Ok, detail);
+                self.host_probe = built.files.first().cloned();
+                Ok(built)
+            }
+            Err(error) => Err(self.fail("build", since, error, Halt::Refused)),
+        }
+    }
+
+    /// Step 3: restore, then start the VM if the restore left it saved or off.
+    fn restore_and_start(&mut self) -> Result<(), Halt> {
+        let since = self.host.now();
+        self.restored_at_ms = self.host.utc_ms();
+        self.last_answer = since;
+        let checkpoint = quote(&self.config.vm.checkpoint);
+        self.say(&format!("restoring {checkpoint}"));
+        let script = vm_actions::restore(&self.vm_id, &self.config.vm.checkpoint);
+        let report: RestoreReport = match call(self.runner, &script) {
+            Ok(report) => report,
+            Err(error) => {
+                let reason = format!("restoring {checkpoint} failed: {error}");
+                return Err(self.fail("restore", since, reason, Halt::Failed));
+            }
+        };
+        let turned_off = if report.turned_off { ", turned off first" } else { "" };
+        let detail = format!(
+            "{checkpoint} restored; the VM was {}{turned_off} and is {}",
+            report.state_before, report.state
+        );
+        if report.automatic_checkpoints {
+            let reason = format!(
+                "{detail}, but automatic checkpoints are on, so the harness does not start it: \
+                 run Set-VM -Name {} -AutomaticCheckpointsEnabled $false, then take the \
+                 checkpoint again",
+                quote(&self.config.vm.name)
+            );
+            return Err(self.fail("restore", since, reason, Halt::Failed));
+        }
+        self.step("restore", since, StepResult::Ok, detail);
+        let since = self.host.now();
+        match report.state.as_str() {
+            "Running" => {
+                self.step("start", since, StepResult::Skipped, String::from("the VM runs"));
+                Ok(())
+            }
+            "Saved" | "Off" => {
+                match call::<StartReport>(self.runner, &vm_actions::start(&self.vm_id)) {
+                    Ok(started) if started.state == "Running" => {
+                        let detail = format!("started from {}; the VM is Running", report.state);
+                        self.step("start", since, StepResult::Ok, detail);
+                        Ok(())
+                    }
+                    Ok(started) => {
+                        let reason = format!("Start-VM left the VM {}", started.state);
+                        Err(self.fail("start", since, reason, Halt::Failed))
+                    }
+                    Err(error) => {
+                        let reason = format!("starting the VM failed: {error}");
+                        Err(self.fail("start", since, reason, Halt::Failed))
+                    }
+                }
+            }
+            other => {
+                let reason =
+                    format!("the restore left the VM {other}, which the harness does not start");
+                Err(self.fail("start", since, reason, Halt::Failed))
+            }
+        }
+    }
+
+    /// Step 4: PowerShell Direct answers, from an elevated session. Returns the answer and the
+    /// host's clock just before and after it.
+    fn wait_for_guest(&mut self) -> Result<(PingReport, i64, i64), Halt> {
+        let since = self.host.now();
+        let deadline = since + BOOT_DEADLINE;
+        let script = vm_actions::ping(&self.vm_id, &self.config.vm.credential);
+        loop {
+            let before = self.host.utc_ms();
+            let answer = self.guest::<PingReport>("PowerShell Direct", &script);
+            let after = self.host.utc_ms();
+            let error = match answer {
+                Ok(ping) if !ping.elevated => {
+                    let reason = format!(
+                        "the PowerShell Direct session of {} is not elevated; the tests run \
+                         elevated (see vm-setup --check)",
+                        quote(&ping.user)
+                    );
+                    return Err(self.fail("wait", since, reason, Halt::Failed));
+                }
+                Ok(ping) => {
+                    self.windows_build = Some(ping.build.clone());
+                    let detail = format!(
+                        "PowerShell Direct answered as {}, Windows build {}, elevated",
+                        ping.computer, ping.build
+                    );
+                    self.step("wait", since, StepResult::Ok, detail);
+                    return Ok((ping, before, after));
+                }
+                Err(GuestError::NoAnswer(message) | GuestError::Failed(message)) => message,
+            };
+            if self.host.now() >= deadline {
+                let reason = format!(
+                    "PowerShell Direct did not answer within {} s after the restore: {error}",
+                    BOOT_DEADLINE.as_secs()
+                );
+                return Err(self.fail("wait", since, reason, Halt::Failed));
+            }
+            self.host.sleep(RETRY_PAUSE);
+        }
+    }
+
+    /// Step 5: the guest's clock is within [`CLOCK_TOLERANCE_MS`] of the host's.
+    fn wait_for_clock(&mut self, first: &PingReport, before: i64, after: i64) -> Result<(), Halt> {
+        let since = self.host.now();
+        let deadline = since + CLOCK_DEADLINE;
+        let script = vm_actions::ping(&self.vm_id, &self.config.vm.credential);
+        let mut offset = clock_offset(before, after, first.utc_ms);
+        loop {
+            if offset.abs() <= CLOCK_TOLERANCE_MS {
+                let detail = format!(
+                    "the guest's clock is within {} ms of the host's (tolerance {CLOCK_TOLERANCE_MS} ms)",
+                    offset.abs()
+                );
+                self.step("clock", since, StepResult::Ok, detail);
+                return Ok(());
+            }
+            if self.host.now() >= deadline {
+                let side = if offset < 0 { "behind" } else { "ahead of" };
+                let reason = format!(
+                    "the guest's clock is {:.1} s {side} the host's after {} s of waiting for time \
+                     synchronisation (tolerance {} s). The harness never sets a clock; check that \
+                     the VM's Time Synchronization integration service is on \
+                     (Get-VMIntegrationService -VMName {})",
+                    offset.unsigned_abs() as f64 / 1000.0,
+                    CLOCK_DEADLINE.as_secs(),
+                    CLOCK_TOLERANCE_MS / 1000,
+                    quote(&self.config.vm.name)
+                );
+                return Err(self.fail("clock", since, reason, Halt::Failed));
+            }
+            self.host.sleep(RETRY_PAUSE);
+            let before = self.host.utc_ms();
+            match self.guest::<PingReport>("PowerShell Direct", &script) {
+                Ok(ping) => offset = clock_offset(before, self.host.utc_ms(), ping.utc_ms),
+                Err(GuestError::NoAnswer(reason)) => {
+                    return Err(self.fail("clock", since, reason, Halt::Unresponsive));
+                }
+                Err(GuestError::Failed(_)) if self.host.now() < self.last_answer + WATCHDOG => {}
+                Err(GuestError::Failed(reason)) => {
+                    return Err(self.fail("clock", since, reason, Halt::Unresponsive));
+                }
+            }
+        }
+    }
+
+    /// Step 6: the binaries into the guest, checked by hash.
+    fn copy_in(&mut self, built: &Built) -> Result<(), Halt> {
+        let since = self.host.now();
+        let files: Vec<&Path> = built.files.iter().map(PathBuf::as_path).collect();
+        let script = vm_actions::prepare(&self.vm_id, &self.config.vm.credential, &files);
+        let report: PrepareReport = match self.guest("copying the binaries", &script) {
+            Ok(report) => report,
+            Err(error) => return Err(self.halt_on("copy", since, error)),
+        };
+        for file in &report.host {
+            let copied =
+                report.guest.iter().find(|guest| guest.name.eq_ignore_ascii_case(&file.name));
+            let problem = match copied {
+                None => Some(format!("{} is missing in the VM after the copy", file.name)),
+                Some(copied)
+                    if !copied.sha256.eq_ignore_ascii_case(&file.sha256)
+                        || file.sha256.is_empty() =>
+                {
+                    Some(format!("{} differs in the VM after the copy (SHA-256)", file.name))
+                }
+                Some(_) => None,
+            };
+            if let Some(problem) = problem {
+                return Err(self.fail("copy", since, problem, Halt::Failed));
+            }
+        }
+        if report.host.len() != built.files.len() {
+            let reason = format!(
+                "{} of {} files were hashed on the host",
+                report.host.len(),
+                built.files.len()
+            );
+            return Err(self.fail("copy", since, reason, Halt::Failed));
+        }
+        let detail = format!(
+            "{} files copied to {GUEST_BIN}, SHA-256 equal on both sides",
+            report.host.len()
+        );
+        self.step("copy", since, StepResult::Ok, detail);
+        Ok(())
+    }
+
+    /// Step 7: the inbound rule in the guest for the host's part across the switch.
+    fn add_firewall_rule(&mut self) -> Result<(), Halt> {
+        let since = self.host.now();
+        let program = format!("{GUEST_BIN}\\badwire-probe.exe");
+        let script = vm_actions::firewall(
+            &self.vm_id,
+            &self.config.vm.credential,
+            &program,
+            self.config.network.vm_address.address,
+            self.config.network.host_address.address,
+        );
+        let report: FirewallReport = match self.guest("adding the firewall rule", &script) {
+            Ok(report) => report,
+            Err(error) => return Err(self.halt_on("firewall", since, error)),
+        };
+        let profiles: Vec<String> =
+            report.profiles.iter().map(|p| format!("{} {}", p.alias, p.category)).collect();
+        if report.enabled != "True" {
+            let reason = format!("the rule {} reads Enabled {}", report.name, report.enabled);
+            return Err(self.fail("firewall", since, reason, Halt::Failed));
+        }
+        let detail = format!(
+            "inbound TCP to badwire-probe from {} to {} allowed (rule {}); guest profiles: {}",
+            self.config.network.host_address.address,
+            self.config.network.vm_address.address,
+            report.name,
+            if profiles.is_empty() { String::from("none") } else { profiles.join(", ") }
+        );
+        self.step("firewall", since, StepResult::Ok, detail);
+        Ok(())
+    }
+
+    /// Starts `launch` in the guest and polls it until it ends or `limit` passes. Returns its
+    /// exit code, `None` if it left none. Polling is the watchdog's heartbeat.
+    fn launch_and_wait(
+        &mut self,
+        name: &'static str,
+        since: Duration,
+        launch: &Launch,
+        limit: Duration,
+    ) -> Result<Option<i32>, Halt> {
+        let script = match vm_actions::launch(&self.vm_id, &self.config.vm.credential, launch) {
+            Ok(script) => script,
+            Err(reason) => return Err(self.fail(name, since, reason, Halt::Failed)),
+        };
+        let launched: Launched = match self.guest("starting a process in the VM", &script) {
+            Ok(launched) => launched,
+            Err(error) => return Err(self.halt_on(name, since, error)),
+        };
+        self.wait_for_exit(name, since, &launched, &launch.exit, limit)
+    }
+
+    /// Polls `launched` until it ends or `limit` passes.
+    fn wait_for_exit(
+        &mut self,
+        name: &'static str,
+        since: Duration,
+        launched: &Launched,
+        exit_file: &str,
+        limit: Duration,
+    ) -> Result<Option<i32>, Halt> {
+        let deadline = self.host.now() + limit;
+        let script = vm_actions::poll(&self.vm_id, &self.config.vm.credential, launched, exit_file);
+        loop {
+            self.host.sleep(POLL_INTERVAL);
+            match self.guest::<PollReport>("polling the VM", &script) {
+                Ok(report) if !report.alive => {
+                    return Ok(report.exit_code.and_then(|code| code.trim().parse().ok()));
+                }
+                Ok(_) => {}
+                Err(GuestError::NoAnswer(reason)) => {
+                    return Err(self.fail(name, since, reason, Halt::Unresponsive));
+                }
+                Err(GuestError::Failed(reason)) => {
+                    if self.host.now() >= self.last_answer + WATCHDOG {
+                        return Err(self.fail(name, since, reason, Halt::Unresponsive));
+                    }
+                    self.say(&format!("{reason}; trying again"));
+                }
+            }
+            if self.host.now() >= deadline {
+                let stopped = self.stop_guest_processes();
+                let reason =
+                    format!("the process did not finish within {} s; {stopped}", limit.as_secs());
+                return Err(self.fail(name, since, reason, Halt::Failed));
+            }
+        }
+    }
+
+    /// Stops the harness's processes in the guest. Returns what happened, for a message.
+    fn stop_guest_processes(&mut self) -> String {
+        let script = vm_actions::stop(&self.vm_id, &self.config.vm.credential);
+        match self.guest::<Stopped>("stopping the processes in the VM", &script) {
+            Ok(stopped) => {
+                format!("{} of its processes in the VM were stopped", stopped.stopped.len())
+            }
+            Err(GuestError::NoAnswer(reason) | GuestError::Failed(reason)) => reason,
+        }
+    }
+
+    /// Step 9: `badwire-vmtests` in the guest.
+    fn run_tests(&mut self, plan: &Plan) -> Result<(), Halt> {
+        let since = self.host.now();
+        let mut arguments = Vec::new();
+        if let Some(suite) = plan.suite {
+            arguments.extend([String::from("--suite"), suite.name().to_owned()]);
+        }
+        if let Some(filter) = &plan.filter {
+            arguments.extend([String::from("--filter"), filter.clone()]);
+        }
+        arguments.extend([
+            String::from("--out"),
+            GUEST_RESULTS.to_owned(),
+            String::from("--probe"),
+            format!("{GUEST_BIN}\\badwire-probe.exe"),
+        ]);
+        let launch = Launch {
+            program: format!("{GUEST_BIN}\\badwire-vmtests.exe"),
+            arguments,
+            stdout: format!("{GUEST_RESULTS}\\vmtests.stdout.txt"),
+            stderr: format!("{GUEST_RESULTS}\\vmtests.stderr.txt"),
+            exit: format!("{GUEST_RESULTS}\\vmtests.exit.txt"),
+            folder: GUEST_RESULTS.to_owned(),
+        };
+        self.tests_started = true;
+        self.say("running badwire-vmtests in the VM");
+        let code = self.launch_and_wait("run", since, &launch, suite_timeout(plan.suite))?;
+        self.vmtests_exit = Some(code);
+        match code {
+            Some(code @ (0 | 1)) => {
+                let detail = format!("badwire-vmtests exited with {code}");
+                self.step("run", since, StepResult::Ok, detail);
+            }
+            Some(code) => {
+                let detail = format!(
+                    "badwire-vmtests exited with {code}: it crashed or was misused \
+                     (vm/vmtests.stderr.txt)"
+                );
+                self.step("run", since, StepResult::Failed, detail);
+            }
+            None => {
+                let detail = String::from(
+                    "badwire-vmtests ended without an exit code: it, or the cmd.exe that started \
+                     it, was killed",
+                );
+                self.step("run", since, StepResult::Failed, detail);
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 10: the host's part of T-SMOKE-1, across the internal switch.
+    fn switch_part(&mut self) -> Result<(), Halt> {
+        let since = self.host.now();
+        let part = self.switch_part_inner(since)?;
+        let result =
+            if part.result == TestResult::Passed { StepResult::Ok } else { StepResult::Failed };
+        self.step("switch", since, result, part.message.clone());
+        self.switch =
+            Some(Part { duration_s: self.host.now().saturating_sub(since).as_secs_f64(), ..part });
+        Ok(())
+    }
+
+    fn switch_part_inner(&mut self, since: Duration) -> Result<Part, Halt> {
+        let id = smoke::ID;
+        let vm_address = self.config.network.vm_address.address;
+        let guest_dir = format!("{GUEST_RESULTS}\\{id}");
+        let echo = Launch {
+            program: format!("{GUEST_BIN}\\badwire-probe.exe"),
+            arguments: [
+                "--tag",
+                "smoke-switch-echo",
+                "echo",
+                "--bind",
+                &format!("{vm_address}:0"),
+                "--duration",
+                &SWITCH_ECHO_SECONDS.to_string(),
+            ]
+            .map(String::from)
+            .to_vec(),
+            stdout: format!("{guest_dir}\\switch-echo.json"),
+            stderr: format!("{guest_dir}\\switch-echo.stderr.txt"),
+            exit: format!("{guest_dir}\\switch-echo.exit.txt"),
+            folder: guest_dir.clone(),
+        };
+        let mut artefacts =
+            vec![format!("vm/{id}/switch-echo.json"), format!("vm/{id}/switch-echo.stderr.txt")];
+        let error = |message: String, artefacts: &[String]| Part {
+            result: TestResult::Error,
+            message: format!("switch: {message}"),
+            artefacts: artefacts.to_vec(),
+            duration_s: 0.0,
+        };
+        let script = match vm_actions::launch(&self.vm_id, &self.config.vm.credential, &echo) {
+            Ok(script) => script,
+            Err(message) => return Ok(error(message, &artefacts)),
+        };
+        let launched: Launched = match self.guest("starting the echo server in the VM", &script) {
+            Ok(launched) => launched,
+            Err(GuestError::NoAnswer(reason)) => {
+                return Err(self.fail("switch", since, reason, Halt::Unresponsive));
+            }
+            Err(GuestError::Failed(message)) => return Ok(error(message, &artefacts)),
+        };
+
+        // The server announces the address it listens on, with the port the system chose.
+        let deadline = self.host.now() + ANNOUNCE_DEADLINE;
+        let read =
+            vm_actions::read(&self.vm_id, &self.config.vm.credential, &echo.stderr, READ_LIMIT);
+        let address = loop {
+            match self.guest::<vm_actions::FileText>("reading the echo server's output", &read) {
+                Ok(file) => {
+                    let text = file.text.unwrap_or_default();
+                    if let Some(address) = checks::listening_address(&text) {
+                        break address;
+                    }
+                    if self.host.now() >= deadline {
+                        let last =
+                            text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("nothing");
+                        let message = format!(
+                            "the echo server in the VM did not announce its address within {} s \
+                             (its stderr: {last})",
+                            ANNOUNCE_DEADLINE.as_secs()
+                        );
+                        return Ok(error(message, &artefacts));
+                    }
+                }
+                Err(GuestError::NoAnswer(reason)) => {
+                    return Err(self.fail("switch", since, reason, Halt::Unresponsive));
+                }
+                Err(GuestError::Failed(message)) => return Ok(error(message, &artefacts)),
+            }
+            self.host.sleep(Duration::from_secs(1));
+        };
+        if address.ip() != std::net::IpAddr::V4(vm_address) {
+            return Ok(error(
+                format!("the echo server listens on {address}, not on {vm_address}"),
+                &artefacts,
+            ));
+        }
+
+        // The host only connects out: no listener, so no host firewall rule and no prompt.
+        let Some(program) = self.host_probe.clone() else {
+            return Ok(error(String::from("no host build of badwire-probe"), &artefacts));
+        };
+        let host_dir = self.dir.join("host").join(id);
+        if let Err(problem) = fs::create_dir_all(&host_dir) {
+            return Ok(error(
+                format!("could not create {}: {problem}", host_dir.display()),
+                &artefacts,
+            ));
+        }
+        let target = address.to_string();
+        let attempts = smoke::CONNECT_ATTEMPTS.to_string();
+        let runs: [(&str, Vec<&str>); 2] = [
+            (
+                "switch-connect",
+                vec![
+                    "connect",
+                    "--target",
+                    &target,
+                    "--count",
+                    &attempts,
+                    "--rate",
+                    "10",
+                    "--timeout",
+                    "2",
+                ],
+            ),
+            ("switch-tcp", vec!["tcp", "--target", &target, "--duration", "3"]),
+        ];
+        let mut summaries = Vec::new();
+        let mut failure: Option<(TestResult, String)> = None;
+        for (name, args) in runs {
+            let mut full = vec![String::from("--tag"), format!("smoke-{name}")];
+            full.extend(args.iter().map(|arg| (*arg).to_owned()));
+            let stdout = host_dir.join(format!("{name}.json"));
+            let stderr = host_dir.join(format!("{name}.stderr.txt"));
+            artefacts.push(format!("host/{id}/{name}.json"));
+            artefacts.push(format!("host/{id}/{name}.stderr.txt"));
+            self.say(&format!("host: badwire-probe {}", full.join(" ")));
+            let ran = self.host.probe(&program, &full, &stdout, &stderr);
+            let checked = match (&ran.error, ran.code) {
+                (Some(problem), _) => Err(CheckError::Malformed(format!("{name}: {problem}"))),
+                (None, Some(0)) if name == "switch-connect" => {
+                    checks::connect(&ran.stdout, smoke::CONNECT_ATTEMPTS)
+                }
+                (None, Some(0)) => checks::tcp(&ran.stdout),
+                (None, code) => Err(CheckError::Malformed(format!("{name} exited with {code:?}"))),
+            };
+            match checked {
+                Ok(summary) => summaries.push(summary),
+                Err(CheckError::Failed(message)) => {
+                    failure = Some((TestResult::Failed, message));
+                    break;
+                }
+                Err(CheckError::Malformed(message)) => {
+                    failure = Some((TestResult::Error, message));
+                    break;
+                }
+            }
+        }
+        if let Some((result, message)) = failure {
+            self.stop_guest_processes();
+            return Ok(Part {
+                result,
+                message: format!("switch: {message}"),
+                artefacts,
+                duration_s: 0.0,
+            });
+        }
+
+        // The echo server reports when its time is up.
+        let limit = Duration::from_secs(SWITCH_ECHO_SECONDS) + WATCHDOG;
+        let code = self.wait_for_exit("switch", since, &launched, &echo.exit, limit)?;
+        if code != Some(0) {
+            return Ok(error(
+                format!("the echo server in the VM exited with {code:?}"),
+                &artefacts,
+            ));
+        }
+        let read =
+            vm_actions::read(&self.vm_id, &self.config.vm.credential, &echo.stdout, READ_LIMIT);
+        let served =
+            match self.guest::<vm_actions::FileText>("reading the echo server's report", &read) {
+                Ok(file) => file.text.unwrap_or_default(),
+                Err(GuestError::NoAnswer(reason)) => {
+                    return Err(self.fail("switch", since, reason, Halt::Unresponsive));
+                }
+                Err(GuestError::Failed(message)) => return Ok(error(message, &artefacts)),
+            };
+        match checks::echo(&served, smoke::CONNECT_ATTEMPTS + 1) {
+            Ok(summary) => summaries.push(summary),
+            Err(CheckError::Failed(message)) => {
+                return Ok(Part {
+                    result: TestResult::Failed,
+                    message: format!("switch: {message}"),
+                    artefacts,
+                    duration_s: 0.0,
+                });
+            }
+            Err(CheckError::Malformed(message)) => return Ok(error(message, &artefacts)),
+        }
+        Ok(Part {
+            result: TestResult::Passed,
+            message: format!("switch: {}", summaries.join("; ")),
+            artefacts,
+            duration_s: 0.0,
+        })
+    }
+
+    /// Step 11: Event Log excerpts and the guest's results, into `vm/`.
+    fn collect(&mut self) -> Result<(), Halt> {
+        let since = self.host.now();
+        let destination = self.dir.join("vm");
+        let script = vm_actions::collect(
+            &self.vm_id,
+            &self.config.vm.credential,
+            &destination,
+            self.restored_at_ms,
+        );
+        match self.guest::<Collected>("collecting the results", &script) {
+            Ok(collected) => {
+                let detail = format!(
+                    "{} files copied to vm/, {} Event Log entries since the restore",
+                    collected.files.len(),
+                    collected.events
+                );
+                self.step("collect", since, StepResult::Ok, detail);
+                Ok(())
+            }
+            Err(GuestError::NoAnswer(reason)) => {
+                Err(self.fail("collect", since, reason, Halt::Unresponsive))
+            }
+            Err(GuestError::Failed(reason)) => {
+                // The tests' results are judged from what arrived; missing ones become errors.
+                self.step("collect", since, StepResult::Failed, reason);
+                Ok(())
+            }
+        }
+    }
+
+    /// The results of every selected test.
+    fn tests(&self, plan: &Plan, reason: Option<&str>) -> Vec<TestReport> {
+        let guest = if self.tests_started { Some(self.guest_results()) } else { None };
+        let mut tests = Vec::new();
+        for entry in &plan.selection.run {
+            tests.push(self.test(entry, guest.as_ref(), reason));
+        }
+        for entry in &plan.selection.not_implemented {
+            tests.push(TestReport {
+                id: entry.id.to_owned(),
+                result: TestResult::Skipped,
+                duration_s: 0.0,
+                message: Some(String::from("not implemented yet")),
+                artefacts: Vec::new(),
+            });
+        }
+        tests.sort_by_key(|test| catalog::CATALOG.iter().position(|entry| entry.id == test.id));
+        tests
+    }
+
+    fn test(
+        &self,
+        entry: &Entry,
+        guest: Option<&Result<GuestReport, String>>,
+        reason: Option<&str>,
+    ) -> TestReport {
+        let error = |message: String| TestReport {
+            id: entry.id.to_owned(),
+            result: TestResult::Error,
+            duration_s: 0.0,
+            message: Some(message),
+            artefacts: Vec::new(),
+        };
+        let mut report = match guest {
+            None => return error(format!("not run: {}", reason.unwrap_or("the run stopped"))),
+            Some(Err(why)) => error(why.clone()),
+            Some(Ok(results)) => match results.tests.iter().find(|test| test.id == entry.id) {
+                Some(found) => TestReport {
+                    artefacts: found.artefacts.iter().map(|path| format!("vm/{path}")).collect(),
+                    ..found.clone()
+                },
+                None => error(String::from("vm/results.json has no result for it")),
+            },
+        };
+        if entry.parts == Parts::GuestAndHost {
+            let part = self.switch.clone().unwrap_or_else(|| Part {
+                result: TestResult::Error,
+                message: format!(
+                    "switch: not run ({})",
+                    reason.unwrap_or("the part inside the VM did not complete")
+                ),
+                artefacts: Vec::new(),
+                duration_s: 0.0,
+            });
+            report.result = report.result.worst(part.result);
+            report.duration_s += part.duration_s;
+            report.message = Some(match report.message.take() {
+                Some(message) => format!("{message}; {}", part.message),
+                None => part.message,
+            });
+            report.artefacts.extend(part.artefacts);
+        }
+        report
+    }
+
+    /// Reads `vm/results.json`, or says why it cannot be used.
+    fn guest_results(&self) -> Result<GuestReport, String> {
+        let exit = match self.vmtests_exit {
+            Some(Some(code)) => format!("badwire-vmtests exited with {code}"),
+            Some(None) => String::from("badwire-vmtests left no exit code"),
+            None => String::from("badwire-vmtests did not finish"),
+        };
+        let path = self.dir.join("vm").join(RESULTS_FILE);
+        let text =
+            fs::read_to_string(&path).map_err(|_| format!("no vm/{RESULTS_FILE} ({exit})"))?;
+        let results: GuestReport = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|problem| format!("vm/{RESULTS_FILE} is malformed: {problem} ({exit})"))?;
+        if results.schema_version != report::RESULTS_SCHEMA_VERSION {
+            return Err(format!(
+                "vm/{RESULTS_FILE} has schema_version {}, expected {}",
+                results.schema_version,
+                report::RESULTS_SCHEMA_VERSION
+            ));
+        }
+        Ok(results)
+    }
+}
+
+/// How far `guest` lies outside the host's readings `before` and `after`, in milliseconds:
+/// negative when the guest is behind, positive when ahead, 0 when between them.
+pub(crate) fn clock_offset(before: i64, after: i64, guest: i64) -> i64 {
+    if guest < before {
+        guest.saturating_sub(before)
+    } else if guest > after {
+        guest.saturating_sub(after)
+    } else {
+        0
+    }
+}
+
+/// Days since 1970-01-01 to a civil date (proleptic Gregorian).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, u32::try_from(month).unwrap_or(1), u32::try_from(day).unwrap_or(1))
+}
+
+/// The date and time of `utc_ms` as (year, month, day, hour, minute, second, millisecond).
+fn civil(utc_ms: i64) -> (i64, u32, u32, i64, i64, i64, i64) {
+    let seconds = utc_ms.div_euclid(1000);
+    let millis = utc_ms.rem_euclid(1000);
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    let time = seconds.rem_euclid(86_400);
+    (year, month, day, time / 3600, time % 3600 / 60, time % 60, millis)
+}
+
+/// `utc_ms` as RFC 3339 UTC with milliseconds.
+pub(crate) fn rfc3339(utc_ms: i64) -> String {
+    let (y, mo, d, h, mi, s, ms) = civil(utc_ms);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
+}
+
+/// The run folder's name for `utc_ms`: RFC 3339 without characters Windows forbids.
+pub(crate) fn folder_name(utc_ms: i64) -> String {
+    let (y, mo, d, h, mi, s, _) = civil(utc_ms);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}-{mi:02}-{s:02}Z")
+}
+
+/// Creates a new run folder under `root`, named for `utc_ms`, with a suffix if taken.
+pub(crate) fn create_run_dir(root: &Path, utc_ms: i64) -> Result<PathBuf, String> {
+    fs::create_dir_all(root)
+        .map_err(|error| format!("could not create {}: {error}", root.display()))?;
+    let name = folder_name(utc_ms);
+    for attempt in 1..=100 {
+        let candidate =
+            if attempt == 1 { root.join(&name) } else { root.join(format!("{name}-{attempt}")) };
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("could not create {}: {error}", candidate.display())),
+        }
+    }
+    Err(format!("could not find a free run folder name under {}", root.display()))
+}
+
+/// Writes `summary.json` and the merged `junit.xml`, lists the run's own files, and points
+/// `latest` at the run. Returns how `latest` was made, or why it could not be.
+pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Summary) -> String {
+    let suite = summary.suite.clone().unwrap_or_else(|| String::from("filter"));
+    let _ = fs::write(dir.join("junit.xml"), report::junit(&suite, &summary.tests));
+    let candidates = [
+        "summary.json",
+        "junit.xml",
+        "harness.log",
+        "powershell.log",
+        "setup-check.txt",
+        "build.log",
+        "vm/eventlog.json",
+        "vm/vmtests.stdout.txt",
+        "vm/vmtests.stderr.txt",
+        "vm/junit.xml",
+        "vm/results.json",
+    ];
+    summary.artefacts = candidates
+        .iter()
+        .filter(|name| **name == "summary.json" || dir.join(name).is_file())
+        .map(|name| (*name).to_owned())
+        .collect();
+    let text = serde_json::to_string_pretty(summary).unwrap_or_else(|_| String::from("{}"));
+    let _ = fs::write(dir.join("summary.json"), text);
+    match host.link_latest(root, dir) {
+        Ok(how) => format!("latest: {} ({how})", root.join("latest").display()),
+        Err(error) => format!("latest was not updated: {error}"),
+    }
+}
+
+/// The one-screen summary.
+pub(crate) fn render(summary: &Summary, dir: &Path, latest: &str) -> String {
+    let mut text = format!(
+        "vm-test: suite {}, filter {}, VM {}, checkpoint {}, Windows build {}\n",
+        summary.suite.as_deref().unwrap_or("none"),
+        summary.filter.as_deref().unwrap_or("none"),
+        quote(&summary.vm.name),
+        quote(&summary.vm.checkpoint),
+        summary.windows_build.as_deref().unwrap_or("unknown"),
+    );
+    let short = |text: &str| -> String {
+        let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if clean.chars().count() > 160 {
+            format!("{}...", clean.chars().take(157).collect::<String>())
+        } else {
+            clean
+        }
+    };
+    for step in &summary.steps {
+        let label = match step.result {
+            StepResult::Ok => "ok",
+            StepResult::Failed => "FAILED",
+            StepResult::Skipped => "skipped",
+        };
+        let _ = writeln!(text, "  {label:<8} {:<9} {}", step.name, short(&step.detail));
+    }
+    let count = |result: TestResult| summary.tests.iter().filter(|t| t.result == result).count();
+    for test in summary.tests.iter().filter(|test| test.result != TestResult::Skipped) {
+        let label = match test.result {
+            TestResult::Passed => "passed",
+            TestResult::Failed => "FAILED",
+            TestResult::Error => "ERROR",
+            TestResult::Skipped => "skipped",
+        };
+        let _ = writeln!(
+            text,
+            "  {label:<8} {:<9} {:>6.1} s  {}",
+            test.id,
+            test.duration_s,
+            short(test.message.as_deref().unwrap_or(""))
+        );
+    }
+    let skipped = count(TestResult::Skipped);
+    if skipped > 0 {
+        let _ =
+            writeln!(text, "  ({skipped} selected tests are not implemented yet and were skipped)");
+    }
+    for warning in &summary.warnings {
+        let _ = writeln!(text, "  warning: {}", short(warning));
+    }
+    let verdict = if summary.passed() { "PASSED" } else { "FAILED" };
+    let _ = write!(
+        text,
+        "{verdict}{}: {} passed, {} failed, {} errors, {skipped} skipped in {:.0} s.\nResults: {}\n{latest}",
+        summary.reason.as_deref().map(|reason| format!(" ({})", short(reason))).unwrap_or_default(),
+        count(TestResult::Passed),
+        count(TestResult::Failed),
+        count(TestResult::Error),
+        summary.duration_s,
+        dir.display(),
+    );
+    text
+}
+
+/// The real host.
+struct RealHost {
+    started: Instant,
+}
+
+impl Host for RealHost {
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn utc_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn build(&self, log: &Path) -> Result<Built, String> {
+        vm_build::build(log)
+    }
+
+    fn probe(&self, program: &Path, args: &[String], stdout: &Path, stderr: &Path) -> ProbeRun {
+        let mut command = Command::new(program);
+        command.args(args);
+        match process::run_bounded(&mut command, HOST_PROBE_TIMEOUT, 16 * 1024 * 1024) {
+            Ok(ran) => {
+                let out = ran.stdout.text();
+                let err = ran.stderr.text();
+                let _ = fs::write(stdout, &out);
+                let _ = fs::write(stderr, &err);
+                let last =
+                    err.lines().rev().find(|line| !line.trim().is_empty()).map(str::to_owned);
+                match ran.ended {
+                    Ended::Exited { code } => ProbeRun {
+                        code,
+                        stdout: out,
+                        error: if code == Some(0) { None } else { last },
+                    },
+                    Ended::TimedOut => ProbeRun {
+                        code: None,
+                        stdout: out,
+                        error: Some(format!(
+                            "no result within {} s; it was ended",
+                            HOST_PROBE_TIMEOUT.as_secs()
+                        )),
+                    },
+                }
+            }
+            Err(error) => ProbeRun { code: None, stdout: String::new(), error: Some(error) },
+        }
+    }
+
+    fn link_latest(&self, root: &Path, run: &Path) -> Result<&'static str, String> {
+        link_latest(&WindowsPowerShell::new(), root, run)
+    }
+}
+
+/// Points `root/latest` at `run`: a directory junction on Windows, which needs no administrator
+/// rights or developer mode; a copy where that fails.
+pub(crate) fn link_latest(
+    runner: &dyn Runner,
+    root: &Path,
+    run: &Path,
+) -> Result<&'static str, String> {
+    let latest = root.join("latest");
+    remove_latest(&latest)?;
+    if cfg!(windows) && call::<Linked>(runner, &vm_actions::junction(&latest, run)).is_ok() {
+        return Ok("junction");
+    }
+    copy_dir(run, &latest).map(|()| "copy")
+}
+
+/// Removes `latest`: only the link if it is a junction or symbolic link, never what it points to.
+pub(crate) fn remove_latest(latest: &Path) -> Result<(), String> {
+    let removed = match fs::symlink_metadata(latest) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::remove_dir(latest).or_else(|_| fs::remove_file(latest))
+        }
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(latest),
+        Ok(_) => fs::remove_file(latest),
+    };
+    removed.map_err(|error| format!("could not remove {}: {error}", latest.display()))
+}
+
+/// Copies the folder `from` to `to`, which must not exist.
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    let fail =
+        |path: &Path, error: std::io::Error| format!("could not copy {}: {error}", path.display());
+    fs::create_dir(to).map_err(|error| fail(to, error))?;
+    for entry in fs::read_dir(from).map_err(|error| fail(from, error))? {
+        let entry = entry.map_err(|error| fail(from, error))?;
+        let kind = entry.file_type().map_err(|error| fail(&entry.path(), error))?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target).map_err(|error| fail(&entry.path(), error))?;
+        }
+    }
+    Ok(())
+}
+
+/// `cargo xtask vm-test`.
+pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Path) -> ExitCode {
+    let selection = match catalog::select(suite, filter) {
+        Ok(selection) => selection,
+        Err(error) => {
+            eprintln!("vm-test: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if selection.run.is_empty() {
+        let ids: Vec<&str> = selection.not_implemented.iter().map(|entry| entry.id).collect();
+        eprintln!(
+            "vm-test: nothing to run: {} not implemented yet. Nothing was changed.",
+            ids.join(", ")
+        );
+        return ExitCode::FAILURE;
+    }
+    let config = match config::load(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("vm-test: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let host = RealHost { started: Instant::now() };
+    let root = vm_build::workspace_root().join("target").join("vm-results");
+    let dir = match create_run_dir(&root, host.utc_ms()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("vm-test: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
+    let powershell = WindowsPowerShell::new();
+    let recorder = Recorder::new(&powershell, dir.join("powershell.log"));
+    let mut summary = run(&recorder, &host, &config, &plan, &dir, true);
+    let latest = finish(&host, &root, &dir, &mut summary);
+    println!("{}", render(&summary, &dir, &latest));
+    if summary.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+#[cfg(test)]
+mod tests;

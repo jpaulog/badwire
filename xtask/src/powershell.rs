@@ -15,23 +15,20 @@
 //! every OS.
 
 use std::fmt;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::process::{self, Drained, Ended};
+
 /// The most bytes kept from one output stream of a call.
 pub(crate) const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
-
-/// `CREATE_NO_WINDOW`: the child gets a console of its own, without a window, so a script that
-/// sets its console's code page cannot change the caller's.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A PowerShell script with a name for reports and a time limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +91,23 @@ exit 0
 pub(crate) trait Runner {
     /// Runs `script` and returns its standard output.
     fn run(&self, script: &Script) -> Result<String, RunError>;
+
+    /// Runs `script` and returns its result with its error output, which is kept whatever the
+    /// result, including after a timeout. A fake runner has none.
+    fn run_keeping_stderr(&self, script: &Script) -> Ran {
+        Ran { result: self.run(script), stderr: String::new(), elapsed: Duration::ZERO }
+    }
+}
+
+/// One call's result with its error output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ran {
+    /// The standard output, or why there is none.
+    pub(crate) result: Result<String, RunError>,
+    /// The error output, decoded from CLIXML where needed; empty if there was none.
+    pub(crate) stderr: String,
+    /// How long the call took.
+    pub(crate) elapsed: Duration,
 }
 
 /// Why a script could not be run to completion.
@@ -348,133 +362,101 @@ impl WindowsPowerShell {
     /// Uses `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, by absolute path so
     /// that no other `powershell.exe` on `PATH` is run.
     pub(crate) fn new() -> Self {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let program = PathBuf::from(root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        Self { program }
+        Self { program: process::windows_powershell() }
     }
 }
 
 impl Runner for WindowsPowerShell {
     fn run(&self, script: &Script) -> Result<String, RunError> {
+        self.run_keeping_stderr(script).result
+    }
+
+    fn run_keeping_stderr(&self, script: &Script) -> Ran {
+        let started = Instant::now();
+        let fail =
+            |error| Ran { result: Err(error), stderr: String::new(), elapsed: started.elapsed() };
         if !cfg!(windows) {
-            return Err(RunError::NotWindows);
+            return fail(RunError::NotWindows);
         }
         let mut command = Command::new(&self.program);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-OutputFormat",
-                "Text",
-                "-EncodedCommand",
-            ])
-            .arg(encode_command(&script.full_text()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| RunError::Start {
-                program: self.program.display().to_string(),
-                message: error.to_string(),
-            })?;
-
-        let stdout = drain(child.stdout.take(), OUTPUT_LIMIT);
-        let stderr = drain(child.stderr.take(), OUTPUT_LIMIT);
-
-        let deadline = Instant::now() + script.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    // Ending the call is all the clean-up there is: the scripts only read.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RunError::TimedOut { after: script.timeout });
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    let _ = child.kill();
-                    return Err(RunError::Io {
-                        message: format!("waiting for PowerShell: {error}"),
-                    });
-                }
+        command.args(process::powershell_args()).arg(encode_command(&script.full_text()));
+        // On a timeout this ends PowerShell and every process it started (process::kill_tree).
+        let bounded = match process::run_bounded(&mut command, script.timeout, OUTPUT_LIMIT) {
+            Ok(bounded) => bounded,
+            Err(message) if message.starts_with("could not start") => {
+                return fail(RunError::Start {
+                    program: self.program.display().to_string(),
+                    message,
+                });
+            }
+            Err(message) => return fail(RunError::Io { message }),
+        };
+        let stderr = decode_stderr(&bounded.stderr.text());
+        let result = match (&bounded.ended, &bounded.stdout, &bounded.stderr) {
+            (Ended::TimedOut, _, _) => Err(RunError::TimedOut { after: script.timeout }),
+            (_, Drained::Held, _) => Err(RunError::Io {
+                message: String::from(
+                    "PowerShell ended, but a process it started still holds its output open",
+                ),
+            }),
+            (_, Drained::TooLarge, _) => Err(RunError::OutputTooLarge { stream: "stdout" }),
+            (_, _, Drained::TooLarge) => Err(RunError::OutputTooLarge { stream: "stderr" }),
+            (Ended::Exited { code: Some(0) }, Drained::Complete(_), _) => Ok(bounded.stdout.text()),
+            (Ended::Exited { code }, _, _) => {
+                Err(RunError::Failed { code: *code, stderr: stderr.clone() })
             }
         };
-
-        // A process the script started could keep the pipes open after PowerShell ends, so
-        // reading is bounded too.
-        let grace = Duration::from_secs(5);
-        let held = |_| RunError::Io {
-            message: String::from(
-                "PowerShell ended, but a process it started still holds its output open",
-            ),
-        };
-        let stdout = stdout.recv_timeout(grace).map_err(held)?;
-        let stderr = stderr.recv_timeout(grace).unwrap_or(Drained::Complete(Vec::new()));
-        let stdout = match stdout {
-            Drained::Complete(bytes) => bytes,
-            Drained::TooLarge => return Err(RunError::OutputTooLarge { stream: "stdout" }),
-        };
-        let stderr = match stderr {
-            Drained::Complete(bytes) => bytes,
-            Drained::TooLarge => return Err(RunError::OutputTooLarge { stream: "stderr" }),
-        };
-        let stdout = String::from_utf8_lossy(&stdout).into_owned();
-        let stderr = decode_stderr(&String::from_utf8_lossy(&stderr));
-
-        if status.success() {
-            Ok(stdout)
-        } else {
-            Err(RunError::Failed { code: status.code(), stderr })
-        }
+        Ran { result, stderr, elapsed: bounded.elapsed }
     }
 }
 
-/// What [`drain`] read from one stream.
-#[derive(Debug, PartialEq, Eq)]
-enum Drained {
-    /// Everything, within the limit.
-    Complete(Vec<u8>),
-    /// More than the limit; the rest was read and dropped so the child never blocks on it.
-    TooLarge,
+/// A runner that writes every call, with its error output and how it ended, to a log file, and
+/// otherwise passes it to the runner it wraps. `vm-test` keeps this log in its results folder.
+pub(crate) struct Recorder<'a> {
+    inner: &'a dyn Runner,
+    log: PathBuf,
+    count: Mutex<u32>,
 }
 
-/// Reads `pipe` to its end on a thread, keeping at most `limit` bytes, and sends the result.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>, limit: usize) -> mpsc::Receiver<Drained> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut too_large = false;
-        if let Some(mut pipe) = pipe {
-            let mut chunk = [0_u8; 64 * 1024];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        let read = &chunk[..read.min(chunk.len())];
-                        if too_large || bytes.len() + read.len() > limit {
-                            too_large = true;
-                            bytes = Vec::new();
-                        } else {
-                            bytes.extend_from_slice(read);
-                        }
-                    }
-                }
+impl<'a> Recorder<'a> {
+    /// Records the calls of `inner` in the file `log`, appending to it.
+    pub(crate) fn new(inner: &'a dyn Runner, log: PathBuf) -> Self {
+        Self { inner, log, count: Mutex::new(0) }
+    }
+}
+
+impl Runner for Recorder<'_> {
+    fn run(&self, script: &Script) -> Result<String, RunError> {
+        self.run_keeping_stderr(script).result
+    }
+
+    fn run_keeping_stderr(&self, script: &Script) -> Ran {
+        let ran = self.inner.run_keeping_stderr(script);
+        let number = match self.count.lock() {
+            Ok(mut count) => {
+                *count = count.saturating_add(1);
+                *count
             }
+            Err(_) => 0,
+        };
+        let outcome = match &ran.result {
+            Ok(_) => String::from("ok"),
+            Err(error) => format!("error: {error}"),
+        };
+        let entry = format!(
+            "=== call {number}: {} (limit {} s, took {:.1} s): {outcome}\n{}{}",
+            script.name,
+            script.timeout.as_secs(),
+            ran.elapsed.as_secs_f64(),
+            if ran.stderr.is_empty() { "(no error output)" } else { ran.stderr.as_str() },
+            "\n\n"
+        );
+        // The log is a diagnostic: failing to write it must not fail the call.
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.log) {
+            let _ = file.write_all(entry.as_bytes());
         }
-        let _ = sender.send(if too_large { Drained::TooLarge } else { Drained::Complete(bytes) });
-    });
-    receiver
+        ran
+    }
 }
 
 #[cfg(test)]
@@ -593,17 +575,48 @@ mod tests {
     }
 
     #[test]
-    fn drain_keeps_output_within_the_limit_and_refuses_more() {
-        let small = drain(Some(std::io::Cursor::new(vec![7_u8; 10])), 10);
-        assert_eq!(small.recv().unwrap(), Drained::Complete(vec![7; 10]));
-        let large = drain(Some(std::io::Cursor::new(vec![7_u8; 11])), 10);
-        assert_eq!(large.recv().unwrap(), Drained::TooLarge);
-        let none = drain(None::<std::io::Cursor<Vec<u8>>>, 10);
-        assert_eq!(none.recv().unwrap(), Drained::Complete(Vec::new()));
+    fn output_too_large_names_the_stream_and_the_limit() {
         assert_eq!(
             RunError::OutputTooLarge { stream: "stdout" }.to_string(),
             "PowerShell printed more than 16 MiB on stdout"
         );
+    }
+
+    #[test]
+    fn the_recorder_logs_every_call_with_its_error_output_and_outcome() {
+        struct Noisy;
+        impl Runner for Noisy {
+            fn run(&self, _script: &Script) -> Result<String, RunError> {
+                unreachable!("the recorder asks for the error output")
+            }
+            fn run_keeping_stderr(&self, script: &Script) -> Ran {
+                let result = if script.name == "slow" {
+                    Err(RunError::TimedOut { after: script.timeout })
+                } else {
+                    Ok(String::from("{}"))
+                };
+                Ran {
+                    result,
+                    stderr: format!("warning from {}", script.name),
+                    elapsed: Duration::from_millis(1500),
+                }
+            }
+        }
+        let log =
+            std::env::temp_dir().join(format!("badwire-xtask-recorder-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let recorder = Recorder::new(&Noisy, log.clone());
+        assert!(recorder.run(&script("x")).is_ok());
+        let mut slow = script("x");
+        slow.name = "slow";
+        assert!(recorder.run(&slow).is_err());
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert!(
+            text.contains("=== call 1: test (limit 30 s, took 1.5 s): ok\nwarning from test"),
+            "{text}"
+        );
+        assert!(text.contains("=== call 2: slow (limit 30 s, took 1.5 s): error: no answer within 30 s\nwarning from slow"), "{text}");
     }
 
     #[test]

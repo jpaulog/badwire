@@ -1,0 +1,1008 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tier 1 tests of `vm-test`, through a fake PowerShell runner and a fake host on a virtual
+//! clock. Nothing here touches Hyper-V, the network or a real VM.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::config;
+
+const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+const BASE_MS: i64 = 1_797_260_645_678;
+
+/// One canned answer.
+#[derive(Clone)]
+enum Answer {
+    /// `{"ok": true, "result": ...}`.
+    Json(Value),
+    /// A caught exception in the envelope.
+    Throw(&'static str),
+    /// The call could not complete.
+    Error(RunError),
+    /// A ping whose guest clock is the host's virtual clock plus `offset_ms`.
+    Ping { offset_ms: i64, elevated: bool },
+}
+
+/// Answers each script by name from a queue; the last answer of a queue repeats. Each call
+/// advances the shared virtual clock by 1 s, or by the script's time limit when it times out.
+struct FakeRunner {
+    clock: Rc<Cell<Duration>>,
+    answers: RefCell<HashMap<&'static str, VecDeque<Answer>>>,
+    files: RefCell<HashMap<&'static str, Vec<(PathBuf, String)>>>,
+    calls: RefCell<Vec<Script>>,
+}
+
+impl FakeRunner {
+    fn set(&self, name: &'static str, answers: Vec<Answer>) {
+        self.answers.borrow_mut().insert(name, answers.into());
+    }
+
+    fn json(&self, name: &'static str, value: Value) {
+        self.set(name, vec![Answer::Json(value)]);
+    }
+
+    /// Writes `text` to `path` when the script `name` runs, as the copy of `collect` would.
+    fn writes(&self, name: &'static str, path: PathBuf, text: String) {
+        self.files.borrow_mut().entry(name).or_default().push((path, text));
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.calls.borrow().iter().filter(|script| script.name == name).count()
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        self.calls.borrow().iter().map(|script| script.name).collect()
+    }
+}
+
+impl Runner for FakeRunner {
+    fn run(&self, script: &Script) -> Result<String, RunError> {
+        self.calls.borrow_mut().push(script.clone());
+        if let Some(files) = self.files.borrow().get(script.name) {
+            for (path, text) in files {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(path, text).unwrap();
+            }
+        }
+        let answer = {
+            let mut answers = self.answers.borrow_mut();
+            let queue = answers.get_mut(script.name);
+            match queue {
+                Some(queue) if queue.len() > 1 => queue.pop_front(),
+                Some(queue) => queue.front().cloned(),
+                None => None,
+            }
+        };
+        let advance = |by: Duration| self.clock.set(self.clock.get() + by);
+        match answer {
+            Some(Answer::Json(value)) => {
+                advance(Duration::from_secs(1));
+                Ok(json!({ "ok": true, "result": value, "error": null }).to_string())
+            }
+            Some(Answer::Ping { offset_ms, elevated }) => {
+                advance(Duration::from_secs(1));
+                let host_ms = BASE_MS + i64::try_from(self.clock.get().as_millis()).unwrap();
+                let value = ping(host_ms + offset_ms, elevated);
+                Ok(json!({ "ok": true, "result": value, "error": null }).to_string())
+            }
+            Some(Answer::Throw(message)) => {
+                advance(Duration::from_secs(1));
+                Ok(json!({ "ok": false, "result": null, "error": {
+                    "message": message, "type": "T", "id": "I", "access_denied": false } })
+                .to_string())
+            }
+            Some(Answer::Error(error)) => {
+                advance(match error {
+                    RunError::TimedOut { after } => after,
+                    _ => Duration::from_secs(1),
+                });
+                Err(error)
+            }
+            None => Err(RunError::Io { message: format!("no canned answer for {}", script.name) }),
+        }
+    }
+}
+
+/// A host on the shared virtual clock.
+struct FakeHost {
+    clock: Rc<Cell<Duration>>,
+    build: RefCell<Result<Built, String>>,
+    probes: RefCell<VecDeque<ProbeRun>>,
+    probe_calls: RefCell<Vec<Vec<String>>>,
+    built: Cell<bool>,
+}
+
+impl Host for FakeHost {
+    fn now(&self) -> Duration {
+        self.clock.get()
+    }
+
+    fn utc_ms(&self) -> i64 {
+        BASE_MS + i64::try_from(self.clock.get().as_millis()).unwrap()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.clock.set(self.clock.get() + duration);
+    }
+
+    fn build(&self, log: &Path) -> Result<Built, String> {
+        self.built.set(true);
+        fs::write(log, "fake build\n").unwrap();
+        self.build.borrow().clone()
+    }
+
+    fn probe(&self, _program: &Path, args: &[String], stdout: &Path, stderr: &Path) -> ProbeRun {
+        self.probe_calls.borrow_mut().push(args.to_vec());
+        let run = self.probes.borrow_mut().pop_front().unwrap_or(ProbeRun {
+            code: None,
+            stdout: String::new(),
+            error: Some(String::from("no canned probe run")),
+        });
+        fs::write(stdout, &run.stdout).unwrap();
+        fs::write(stderr, "").unwrap();
+        run
+    }
+
+    fn link_latest(&self, root: &Path, run: &Path) -> Result<&'static str, String> {
+        remove_latest(&root.join("latest"))?;
+        copy_dir(run, &root.join("latest")).map(|()| "copy")
+    }
+}
+
+/// A fresh, empty folder under the system's temporary folder.
+fn temp_dir(name: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "badwire-xtask-vmtest-{}-{name}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn config() -> Config {
+    config::parse(
+        r#"
+        [vm]
+        name = "win11"
+        checkpoint = "clean"
+        credential = "badwire-vm"
+        [network]
+        switch = "badwire-test"
+        host_address = "192.168.77.1/24"
+        vm_address = "192.168.77.2/24"
+        "#,
+    )
+    .unwrap()
+}
+
+fn vm(state: &str) -> Value {
+    json!({ "vms": [{
+        "id": VM_ID, "name": "win11", "state": state, "generation": 2, "processor_count": 4,
+        "memory_startup": 8_589_934_592_u64, "dynamic_memory": false, "checkpoint_type": "Standard",
+        "automatic_checkpoints": false, "secure_boot": "On", "secure_boot_template": "MicrosoftWindows",
+        "checkpoints": [{ "name": "clean", "id": "11111111-2222-3333-4444-555555555555",
+            "snapshot_type": "Standard", "state": "Saved" }],
+        "saved_states": [{ "instance_id": "Microsoft:11111111-2222-3333-4444-555555555555",
+            "name": "clean", "is_saved": true }],
+        "saved_state_error": null,
+        "adapters": [
+            { "name": "Network Adapter", "switch_name": "Default Switch",
+              "switch_id": "c08cb7b8-9b3c-408e-8e30-5e16a3aeb444", "mac": "00155D0000AA" },
+            { "name": "Test", "switch_name": "badwire-test", "switch_id": "x", "mac": "00155D010203" },
+        ],
+    }]})
+}
+
+fn probe_document(mode: &str, result: Value) -> String {
+    json!({
+        "schema_version": 1, "tool": "badwire-probe", "tool_version": "0.0.0", "mode": mode,
+        "role": null, "tag": null, "status": "completed", "started_unix_ns": 1, "duration_s": 1.0,
+        "clock_drift_ms": 0.0, "result": result,
+    })
+    .to_string()
+}
+
+fn summary_of(p50: f64) -> Value {
+    json!({ "count": 10, "min": p50, "mean": p50, "p50": p50, "p99": p50, "max": p50 })
+}
+
+fn connect_ok() -> ProbeRun {
+    let result = json!({
+        "counts": { "success": 10, "refused": 0, "timed_out": 0, "reset": 0, "error": 0 },
+        "success_duration_ms": summary_of(0.4),
+    });
+    ProbeRun { code: Some(0), stdout: probe_document("connect", result), error: None }
+}
+
+fn tcp_ok() -> ProbeRun {
+    let result = json!({ "end": "completed", "reset": null, "error": null, "frames_sent": 50,
+        "frames_received": 50, "rtt_ms": summary_of(0.6) });
+    ProbeRun { code: Some(0), stdout: probe_document("tcp", result), error: None }
+}
+
+fn guest_results(result: &str) -> String {
+    json!({
+        "schema_version": 1, "suite": "smoke", "filter": null,
+        "tests": [{ "id": "T-SMOKE-1", "result": result, "duration_s": 15.5,
+            "message": "loopback: all good", "artefacts": ["T-SMOKE-1/loopback-tcp.json"] }],
+    })
+    .to_string()
+}
+
+fn ping(utc_ms: i64, elevated: bool) -> Value {
+    json!({ "computer": "WIN11", "build": "26100", "user": "WIN11\\tester",
+        "elevated": elevated, "utc_ms": utc_ms })
+}
+
+fn hashes() -> Value {
+    json!({
+        "host": [{ "name": "badwire-probe.exe", "sha256": "AA" }, { "name": "badwire-vmtests.exe", "sha256": "BB" }],
+        "guest": [{ "name": "badwire-probe.exe", "sha256": "aa" }, { "name": "badwire-vmtests.exe", "sha256": "BB" }],
+    })
+}
+
+/// A harness test bench: a VM that does everything right, and a run folder.
+struct Bench {
+    runner: FakeRunner,
+    host: FakeHost,
+    root: PathBuf,
+    dir: PathBuf,
+}
+
+impl Bench {
+    fn healthy() -> Self {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let root = temp_dir("root");
+        let dir = root.join("run");
+        fs::create_dir_all(&dir).unwrap();
+        let runner = FakeRunner {
+            clock: Rc::clone(&clock),
+            answers: RefCell::new(HashMap::new()),
+            files: RefCell::new(HashMap::new()),
+            calls: RefCell::new(Vec::new()),
+        };
+        runner.json(
+            "access",
+            json!({ "module_present": true, "token_has_group": true,
+            "elevated": false, "listed_member": true, "user": "HOST\\dev", "vmms": "Running",
+            "probe": "ok", "probe_error": null }),
+        );
+        runner.json("vm", vm("Running"));
+        runner.json("network", json!({
+            "switches": [{ "name": "badwire-test", "switch_type": "Internal" }],
+            "host_adapters": [{ "name": "badwire-test", "interfaces": ["vEthernet (badwire-test)"],
+                "addresses": [{ "address": "192.168.77.1", "prefix_length": 24, "origin": "Manual",
+                    "interface": "vEthernet (badwire-test)", "mac": "00155D0A0B0C" }] }],
+        }));
+        runner.json(
+            "credential",
+            json!({ "error_code": 0, "user_name": "tester", "has_password": true }),
+        );
+        runner.json(
+            "direct",
+            json!({
+                "computer": "WIN11", "build": "26100", "user": "WIN11\\tester", "elevated": true,
+                "sshd": { "status": "Running", "start_type": "Automatic" },
+                "addresses": [{ "address": "192.168.77.2", "prefix_length": 24, "origin": "Manual",
+                    "interface": "Ethernet 2", "mac": "00-15-5D-01-02-03" }],
+            }),
+        );
+        runner.json(
+            "restore",
+            json!({ "state_before": "Running", "turned_off": true,
+            "state": "Saved", "automatic_checkpoints": false }),
+        );
+        runner.json("start", json!({ "state": "Running" }));
+        // The guest clock follows the host's virtual clock: in sync.
+        runner.set("ping", vec![Answer::Ping { offset_ms: 0, elevated: true }]);
+        runner.json("prepare", hashes());
+        runner.json(
+            "firewall",
+            json!({ "name": "badwire-test-probe-from-host", "enabled": "True",
+            "profiles": [{ "alias": "Ethernet 2", "category": "Public" }] }),
+        );
+        runner.set(
+            "launch",
+            vec![
+                Answer::Json(json!({ "pid": 100, "created": "2026-12-14T15:05:00.0000000Z" })),
+                Answer::Json(json!({ "pid": 200, "created": "2026-12-14T15:06:00.0000000Z" })),
+            ],
+        );
+        runner.set(
+            "poll",
+            vec![
+                Answer::Json(json!({ "alive": true, "exit_code": null })),
+                Answer::Json(json!({ "alive": false, "exit_code": "0 \r\n" })),
+                Answer::Json(json!({ "alive": true, "exit_code": null })),
+                Answer::Json(json!({ "alive": false, "exit_code": "0 \r\n" })),
+            ],
+        );
+        let echo = probe_document(
+            "echo",
+            json!({ "bind": "192.168.77.2:50001",
+            "tcp_connections": 11, "tcp_bytes_echoed": 51200, "udp_datagrams_echoed": 0,
+            "udp_bytes_echoed": 0 }),
+        );
+        runner.set(
+            "read",
+            vec![
+                Answer::Json(
+                    json!({ "exists": true, "text": "listening on 192.168.77.2:50001\n" }),
+                ),
+                Answer::Json(json!({ "exists": true, "text": echo })),
+            ],
+        );
+        runner.json("stop", json!({ "stopped": [100] }));
+        runner.json("collect", json!({ "events": 12, "files": ["results.json"] }));
+        runner.writes("collect", dir.join("vm").join("results.json"), guest_results("passed"));
+        let host = FakeHost {
+            clock,
+            build: RefCell::new(Ok(Built {
+                files: vec![
+                    PathBuf::from("C:\\b\\badwire-probe.exe"),
+                    PathBuf::from("C:\\b\\badwire-vmtests.exe"),
+                ],
+                imports: Vec::new(),
+            })),
+            probes: RefCell::new(vec![connect_ok(), tcp_ok()].into()),
+            probe_calls: RefCell::new(Vec::new()),
+            built: Cell::new(false),
+        };
+        Self { runner, host, root, dir }
+    }
+
+    fn run(&self, suite: Option<Suite>, filter: Option<&str>) -> Summary {
+        let selection = catalog::select(suite, filter).unwrap();
+        let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
+        run(&self.runner, &self.host, &config(), &plan, &self.dir, false)
+    }
+
+    fn smoke(&self) -> Summary {
+        self.run(Some(Suite::Smoke), None)
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn step<'a>(summary: &'a Summary, name: &str) -> &'a Step {
+    summary
+        .steps
+        .iter()
+        .find(|step| step.name == name)
+        .unwrap_or_else(|| panic!("no step {name}: {:?}", summary.steps))
+}
+
+fn smoke_test(summary: &Summary) -> &TestReport {
+    summary.tests.iter().find(|test| test.id == "T-SMOKE-1").unwrap()
+}
+
+#[test]
+fn a_healthy_run_passes_every_step_in_order() {
+    let bench = Bench::healthy();
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{summary:#?}");
+    assert_eq!(summary.reason, None);
+    let names: Vec<&str> = summary.steps.iter().map(|step| step.name).collect();
+    assert_eq!(
+        names,
+        [
+            "check", "build", "restore", "start", "wait", "clock", "copy", "firewall", "service",
+            "run", "switch", "collect",
+        ]
+    );
+    assert_eq!(step(&summary, "service").result, StepResult::Skipped);
+    assert_eq!(summary.windows_build.as_deref(), Some("26100"));
+    assert_eq!(summary.started_at, "2026-12-14T15:04:05.678Z");
+    let test = smoke_test(&summary);
+    assert_eq!(test.result, TestResult::Passed);
+    let message = test.message.as_deref().unwrap();
+    assert!(message.starts_with("loopback: all good; switch: connect: 10 of 10"), "{message}");
+    assert!(message.contains("echo: 11 TCP connections"), "{message}");
+    assert!(test.artefacts.contains(&String::from("vm/T-SMOKE-1/loopback-tcp.json")));
+    assert!(test.artefacts.contains(&String::from("host/T-SMOKE-1/switch-tcp.json")));
+    assert!(test.artefacts.contains(&String::from("vm/T-SMOKE-1/switch-echo.json")));
+    // The restore turned the VM off first and started it from Saved.
+    assert!(
+        step(&summary, "restore")
+            .detail
+            .contains("the VM was Running, turned off first and is Saved")
+    );
+    assert_eq!(bench.runner.count("restore"), 1);
+    assert_eq!(bench.runner.count("start"), 1);
+}
+
+#[test]
+fn the_host_only_connects_out_and_targets_the_announced_port() {
+    let bench = Bench::healthy();
+    let _ = bench.smoke();
+    let calls = bench.host.probe_calls.borrow();
+    assert_eq!(calls.len(), 2);
+    for args in calls.iter() {
+        let mode = &args[2];
+        assert!(mode == "connect" || mode == "tcp", "{args:?}");
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--target" && pair[1] == "192.168.77.2:50001")
+        );
+        assert!(!args.iter().any(|arg| arg == "echo" || arg == "--bind"), "{args:?}");
+    }
+    // The listener is in the guest, bound to the VM's address with a port the system picks,
+    // and the rule admits only the host's address to it.
+    let calls = bench.runner.calls.borrow();
+    let launches: Vec<&Script> = calls.iter().filter(|script| script.name == "launch").collect();
+    assert!(launches[1].body.contains("echo --bind 192.168.77.2:0 --duration 30"));
+    let rule = calls.iter().find(|script| script.name == "firewall").unwrap();
+    assert!(rule.body.contains("'192.168.77.2', '192.168.77.1'"));
+}
+
+#[test]
+fn the_summary_has_the_documented_keys_and_latest_points_at_the_run() {
+    let bench = Bench::healthy();
+    let mut summary = bench.smoke();
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(latest.ends_with("(copy)"), "{latest}");
+    let text = fs::read_to_string(bench.dir.join("summary.json")).unwrap();
+    let value: Value = serde_json::from_str(&text).unwrap();
+    let sorted = |value: &Value| {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let mut expected = [
+        "schema_version",
+        "suite",
+        "filter",
+        "started_at",
+        "ended_at",
+        "duration_s",
+        "result",
+        "reason",
+        "windows_build",
+        "vm",
+        "warnings",
+        "steps",
+        "tests",
+        "artefacts",
+    ];
+    expected.sort_unstable();
+    assert_eq!(sorted(&value), expected);
+    let mut expected = ["id", "result", "duration_s", "message", "artefacts"];
+    expected.sort_unstable();
+    assert_eq!(sorted(&value["tests"][0]), expected);
+    let mut expected = ["name", "result", "duration_s", "detail"];
+    expected.sort_unstable();
+    assert_eq!(sorted(&value["steps"][0]), expected);
+    let mut expected = ["name", "checkpoint"];
+    expected.sort_unstable();
+    assert_eq!(sorted(&value["vm"]), expected);
+    // The file itself lists the keys in the documented order.
+    assert!(text.starts_with("{\n  \"schema_version\": 1,\n  \"suite\": \"smoke\""), "{text}");
+    assert_eq!(value["result"], "passed");
+    assert_eq!(value["suite"], "smoke");
+    let copied = fs::read_to_string(bench.root.join("latest").join("summary.json")).unwrap();
+    assert_eq!(copied, text);
+    assert!(bench.dir.join("junit.xml").is_file());
+    let artefacts = value["artefacts"].as_array().unwrap();
+    assert!(artefacts.contains(&json!("harness.log")));
+    assert!(artefacts.contains(&json!("setup-check.txt")));
+    assert!(artefacts.contains(&json!("vm/results.json")));
+    let screen = render(&summary, &bench.dir, &latest);
+    assert!(screen.contains("PASSED: 1 passed, 0 failed, 0 errors, 0 skipped"), "{screen}");
+    assert!(screen.lines().count() < 25, "{screen}");
+}
+
+/// The scripts `--check` runs; nothing else may run before it passes.
+const CHECK_SCRIPTS: [&str; 5] = ["access", "vm", "network", "credential", "direct"];
+
+fn assert_nothing_changed(bench: &Bench, summary: &Summary) {
+    assert!(!summary.passed());
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.ends_with("nothing was changed"), "{reason}");
+    for name in bench.runner.names() {
+        assert!(CHECK_SCRIPTS.contains(&name), "{name} ran before the check passed");
+    }
+    assert!(smoke_test(summary).message.as_deref().unwrap().starts_with("not run: "));
+    assert_eq!(smoke_test(summary).result, TestResult::Error);
+}
+
+#[test]
+fn a_vm_that_is_off_is_refused_without_a_restore() {
+    let bench = Bench::healthy();
+    bench.runner.json("vm", vm("Off"));
+    let summary = bench.smoke();
+    assert_nothing_changed(&bench, &summary);
+    assert!(summary.reason.as_deref().unwrap().contains("PowerShell Direct: the VM is Off"));
+    assert!(!bench.host.built.get(), "nothing is built for a VM that is not ready");
+    assert!(fs::read_to_string(bench.dir.join("setup-check.txt")).unwrap().contains("Start-VM"));
+}
+
+#[test]
+fn a_missing_vm_or_checkpoint_is_refused() {
+    let bench = Bench::healthy();
+    bench.runner.json("vm", json!({ "vms": [] }));
+    let summary = bench.smoke();
+    assert_nothing_changed(&bench, &summary);
+    assert!(summary.reason.as_deref().unwrap().contains("VM: no VM is named 'win11'"));
+
+    let bench = Bench::healthy();
+    let mut no_checkpoint = vm("Running");
+    no_checkpoint["vms"][0]["checkpoints"] = json!([]);
+    bench.runner.json("vm", no_checkpoint);
+    let summary = bench.smoke();
+    assert_nothing_changed(&bench, &summary);
+    assert!(summary.reason.as_deref().unwrap().contains("Checkpoint: 'win11' has no checkpoint"));
+}
+
+#[test]
+fn warnings_do_not_stop_the_run_and_are_listed() {
+    let bench = Bench::healthy();
+    let mut big = vm("Running");
+    big["vms"][0]["processor_count"] = json!(16);
+    bench.runner.json("vm", big);
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert_eq!(summary.warnings, ["Processors: 16 virtual processors; the reference VM has 4"]);
+}
+
+#[test]
+fn a_failed_build_is_refused_before_the_restore() {
+    let bench = Bench::healthy();
+    *bench.host.build.borrow_mut() = Err(String::from("the build failed: error[E0308]"));
+    let summary = bench.smoke();
+    assert_nothing_changed(&bench, &summary);
+    assert_eq!(step(&summary, "build").result, StepResult::Failed);
+}
+
+#[test]
+fn a_failed_restore_stops_the_run_and_starts_nothing() {
+    let bench = Bench::healthy();
+    bench.runner.set("restore", vec![Answer::Throw("The operation failed.")]);
+    let summary = bench.smoke();
+    assert!(!summary.passed());
+    assert_eq!(summary.reason.as_deref(), Some("restoring 'clean' failed: The operation failed."));
+    assert_eq!(bench.runner.count("start"), 0);
+    assert_eq!(bench.runner.count("ping"), 0);
+}
+
+#[test]
+fn automatic_checkpoints_after_the_restore_keep_the_vm_from_being_started() {
+    let bench = Bench::healthy();
+    bench.runner.json(
+        "restore",
+        json!({ "state_before": "Off", "turned_off": false,
+        "state": "Saved", "automatic_checkpoints": true }),
+    );
+    let summary = bench.smoke();
+    assert!(summary.reason.as_deref().unwrap().contains("automatic checkpoints are on"));
+    assert!(summary.reason.as_deref().unwrap().contains("-AutomaticCheckpointsEnabled $false"));
+    assert_eq!(bench.runner.count("start"), 0);
+}
+
+#[test]
+fn a_vm_running_after_the_restore_is_not_started_again() {
+    let bench = Bench::healthy();
+    bench.runner.json(
+        "restore",
+        json!({ "state_before": "Running", "turned_off": true,
+        "state": "Running", "automatic_checkpoints": false }),
+    );
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert_eq!(step(&summary, "start").result, StepResult::Skipped);
+    assert_eq!(bench.runner.count("start"), 0);
+}
+
+#[test]
+fn a_vm_off_after_the_restore_is_started() {
+    let bench = Bench::healthy();
+    bench.runner.json(
+        "restore",
+        json!({ "state_before": "Off", "turned_off": false,
+        "state": "Off", "automatic_checkpoints": false }),
+    );
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert!(step(&summary, "start").detail.starts_with("started from Off"));
+}
+
+#[test]
+fn powershell_direct_that_never_answers_fails_after_the_boot_deadline() {
+    let bench = Bench::healthy();
+    bench
+        .runner
+        .set("ping", vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })]);
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with("PowerShell Direct did not answer within 300 s after the restore"),
+        "{reason}"
+    );
+    // It never answered, so there is nothing for the watchdog to restore.
+    assert_eq!(bench.runner.count("restore"), 1);
+    assert!(bench.host.now() >= BOOT_DEADLINE);
+    assert!(bench.host.now() < BOOT_DEADLINE + Duration::from_secs(120));
+}
+
+#[test]
+fn powershell_direct_answering_late_is_waited_for() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "ping",
+        vec![
+            Answer::Throw("The virtual machine is not in a valid state to perform the operation."),
+            Answer::Throw("The credential is invalid."),
+            Answer::Ping { offset_ms: -300, elevated: true },
+        ],
+    );
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+}
+
+#[test]
+fn a_session_that_is_not_elevated_fails() {
+    let bench = Bench::healthy();
+    bench.runner.set("ping", vec![Answer::Ping { offset_ms: 0, elevated: false }]);
+    let summary = bench.smoke();
+    assert!(summary.reason.as_deref().unwrap().contains("is not elevated"));
+    assert_eq!(bench.runner.count("prepare"), 0);
+}
+
+#[test]
+fn a_guest_clock_that_stays_behind_fails_after_the_clock_deadline() {
+    let bench = Bench::healthy();
+    // The restored guest wakes an hour behind and never catches up.
+    bench.runner.set("ping", vec![Answer::Ping { offset_ms: -3_600_000, elevated: true }]);
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.starts_with("the guest's clock is 3599.0 s behind"), "{reason}");
+    assert!(reason.contains("s behind the host's after 120 s"), "{reason}");
+    assert!(reason.contains("The harness never sets a clock"), "{reason}");
+    assert_eq!(bench.runner.count("prepare"), 0);
+    for script in bench.runner.calls.borrow().iter() {
+        for word in ["Set-Date", "w32tm", "SetSystemTime"] {
+            assert!(!script.body.contains(word), "{} contains {word}", script.name);
+        }
+    }
+}
+
+#[test]
+fn a_guest_clock_that_catches_up_passes() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "ping",
+        vec![
+            Answer::Ping { offset_ms: -3_600_000, elevated: true },
+            Answer::Ping { offset_ms: -3_600_000, elevated: true },
+            Answer::Ping { offset_ms: 1_500, elevated: true },
+        ],
+    );
+    let summary = bench.smoke();
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert!(step(&summary, "clock").detail.starts_with("the guest's clock is within"));
+}
+
+#[test]
+fn clock_offsets_are_measured_outside_the_host_readings() {
+    assert_eq!(clock_offset(1000, 3000, 2000), 0);
+    assert_eq!(clock_offset(1000, 3000, 1000), 0);
+    assert_eq!(clock_offset(1000, 3000, 400), -600);
+    assert_eq!(clock_offset(1000, 3000, 3500), 500);
+    assert_eq!(clock_offset(i64::MIN + 1, 0, i64::MIN), -1);
+}
+
+#[test]
+fn a_copy_that_differs_or_fails_stops_the_run() {
+    let bench = Bench::healthy();
+    let mut bad = hashes();
+    bad["guest"][1]["sha256"] = json!("CC");
+    bench.runner.json("prepare", bad);
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("badwire-vmtests.exe differs in the VM after the copy (SHA-256)")
+    );
+    assert_eq!(bench.runner.count("launch"), 0);
+
+    let bench = Bench::healthy();
+    bench.runner.set("prepare", vec![Answer::Throw("There is not enough space on the disk.")]);
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("copying the binaries failed: There is not enough space on the disk.")
+    );
+}
+
+#[test]
+fn a_vm_that_stops_answering_during_the_tests_is_restored_by_the_watchdog() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": true, "exit_code": null })),
+            Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) }),
+        ],
+    );
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(
+            "the VM gave no answer for 60 s (polling the VM gave no answer within 60 s)"
+        ),
+        "{reason}"
+    );
+    assert!(reason.ends_with("the checkpoint 'clean' was restored"), "{reason}");
+    assert_eq!(bench.runner.count("restore"), 2);
+    assert_eq!(bench.runner.count("collect"), 0);
+    assert_eq!(step(&summary, "watchdog").result, StepResult::Ok);
+    assert_eq!(smoke_test(&summary).result, TestResult::Error);
+}
+
+#[test]
+fn poll_errors_for_longer_than_the_watchdog_also_restore() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": true, "exit_code": null })),
+            Answer::Throw("The pipe has been ended."),
+        ],
+    );
+    let summary = bench.smoke();
+    assert!(summary.reason.as_deref().unwrap().starts_with("the VM gave no answer for 60 s"));
+    assert_eq!(bench.runner.count("restore"), 2);
+    // Errors were retried every 10 s until 60 s had passed since the last answer.
+    assert!(bench.runner.count("poll") >= 5, "{}", bench.runner.count("poll"));
+}
+
+#[test]
+fn a_test_binary_that_crashes_leaves_its_tests_in_error() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "-1073741819\r\n" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    bench.runner.files.borrow_mut().clear();
+    let summary = bench.smoke();
+    assert_eq!(step(&summary, "run").result, StepResult::Failed);
+    assert!(step(&summary, "run").detail.contains("exited with -1073741819"));
+    let test = smoke_test(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(
+        test.message
+            .as_deref()
+            .unwrap()
+            .starts_with("no vm/results.json (badwire-vmtests exited with -1073741819)")
+    );
+    assert!(!summary.passed());
+    assert_eq!(bench.runner.count("collect"), 1, "results are still collected");
+}
+
+#[test]
+fn a_test_binary_killed_without_an_exit_code_is_reported() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": null })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    let summary = bench.smoke();
+    assert!(step(&summary, "run").detail.starts_with("badwire-vmtests ended without an exit code"));
+}
+
+#[test]
+fn a_test_binary_that_hangs_is_stopped_at_the_suite_limit() {
+    let bench = Bench::healthy();
+    bench.runner.set("poll", vec![Answer::Json(json!({ "alive": true, "exit_code": null }))]);
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "the process did not finish within 900 s; 1 of its processes in the VM were stopped"
+    );
+    assert_eq!(bench.runner.count("stop"), 1);
+    assert_eq!(bench.runner.count("collect"), 1);
+    assert_eq!(bench.runner.count("restore"), 1, "a VM that answers is not restored");
+}
+
+#[test]
+fn missing_or_malformed_results_are_errors() {
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        String::from("{ not json"),
+    );
+    let summary = bench.smoke();
+    let test = smoke_test(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().starts_with("vm/results.json is malformed"));
+
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        json!({ "schema_version": 1, "suite": "smoke", "filter": null, "tests": [] }).to_string(),
+    );
+    let summary = bench.smoke();
+    assert_eq!(
+        smoke_test(&summary).message.as_deref().unwrap().split(';').next(),
+        Some("vm/results.json has no result for it")
+    );
+}
+
+#[test]
+fn a_failed_collection_is_recorded_and_the_results_become_errors() {
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.set("collect", vec![Answer::Throw("Access is denied.")]);
+    let summary = bench.smoke();
+    assert_eq!(step(&summary, "collect").result, StepResult::Failed);
+    assert_eq!(smoke_test(&summary).result, TestResult::Error);
+}
+
+#[test]
+fn a_failing_loopback_part_fails_the_test() {
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        guest_results("failed"),
+    );
+    let summary = bench.smoke();
+    assert_eq!(smoke_test(&summary).result, TestResult::Failed);
+    assert_eq!(summary.reason, None);
+    assert!(!summary.passed());
+}
+
+#[test]
+fn a_failing_switch_part_fails_the_test() {
+    let bench = Bench::healthy();
+    let refused = json!({
+        "counts": { "success": 0, "refused": 0, "timed_out": 10, "reset": 0, "error": 0 },
+        "success_duration_ms": null,
+    });
+    *bench.host.probes.borrow_mut() =
+        vec![ProbeRun { code: Some(0), stdout: probe_document("connect", refused), error: None }]
+            .into();
+    let summary = bench.smoke();
+    let test = smoke_test(&summary);
+    assert_eq!(test.result, TestResult::Failed);
+    assert!(
+        test.message
+            .as_deref()
+            .unwrap()
+            .contains("switch: connect: 0 of 10 attempts succeeded (10 timed_out)")
+    );
+    assert_eq!(bench.runner.count("stop"), 1, "the echo server is stopped");
+    assert_eq!(step(&summary, "switch").result, StepResult::Failed);
+}
+
+#[test]
+fn an_echo_server_that_never_announces_is_an_error() {
+    let bench = Bench::healthy();
+    bench.runner.set("read", vec![Answer::Json(json!({ "exists": true, "text": "" }))]);
+    let summary = bench.smoke();
+    let test = smoke_test(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().contains("did not announce its address within 30 s"));
+    assert!(bench.host.probe_calls.borrow().is_empty());
+}
+
+#[test]
+fn a_filter_runs_only_the_selected_tests_and_reports_the_rest_skipped() {
+    let bench = Bench::healthy();
+    let summary = bench.run(Some(Suite::Full), None);
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert_eq!(summary.tests.len(), catalog::CATALOG.len() - 1);
+    assert_eq!(summary.tests[0].id, "T-SMOKE-1");
+    assert!(summary.tests[1..].iter().all(|test| test.result == TestResult::Skipped));
+    let launch =
+        bench.runner.calls.borrow().iter().find(|s| s.name == "launch").unwrap().body.clone();
+    assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
+
+    let bench = Bench::healthy();
+    let summary = bench.run(None, Some("T-SMOKE-1"));
+    assert_eq!(summary.suite, None);
+    assert_eq!(summary.filter.as_deref(), Some("T-SMOKE-1"));
+    let launch =
+        bench.runner.calls.borrow().iter().find(|s| s.name == "launch").unwrap().body.clone();
+    assert!(launch.contains("--filter T-SMOKE-1 --out"), "{launch}");
+}
+
+#[test]
+fn every_call_has_a_time_limit_and_only_guest_scripts_read_the_password() {
+    let bench = Bench::healthy();
+    let _ = bench.smoke();
+    let guest =
+        ["direct", "ping", "prepare", "firewall", "launch", "poll", "read", "stop", "collect"];
+    for script in bench.runner.calls.borrow().iter() {
+        assert!(script.timeout > Duration::ZERO, "{}", script.name);
+        let reads = script.body.contains("[BadwireCredential]::Password(");
+        assert_eq!(reads, guest.contains(&script.name), "{}", script.name);
+    }
+}
+
+#[test]
+fn dates_are_formatted_in_utc() {
+    assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(rfc3339(BASE_MS), "2026-12-14T15:04:05.678Z");
+    assert_eq!(rfc3339(951_868_799_000), "2000-02-29T23:59:59.000Z");
+    assert_eq!(folder_name(BASE_MS), "2026-12-14T15-04-05Z");
+}
+
+#[test]
+fn run_folders_never_collide() {
+    let root = temp_dir("folders");
+    let first = create_run_dir(&root, BASE_MS).unwrap();
+    let second = create_run_dir(&root, BASE_MS).unwrap();
+    assert!(first.ends_with("2026-12-14T15-04-05Z"));
+    assert!(second.ends_with("2026-12-14T15-04-05Z-2"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copied_latest_is_replaced_and_its_source_kept() {
+    let root = temp_dir("latest-copy");
+    let first = root.join("one");
+    fs::create_dir_all(first.join("vm")).unwrap();
+    fs::write(first.join("vm").join("a.txt"), "1").unwrap();
+    copy_dir(&first, &root.join("latest")).unwrap();
+    let second = root.join("two");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("summary.json"), "2").unwrap();
+    remove_latest(&root.join("latest")).unwrap();
+    copy_dir(&second, &root.join("latest")).unwrap();
+    assert_eq!(fs::read_to_string(root.join("latest").join("summary.json")).unwrap(), "2");
+    assert!(!root.join("latest").join("vm").exists());
+    assert_eq!(fs::read_to_string(first.join("vm").join("a.txt")).unwrap(), "1");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Creates real junctions with the real `powershell.exe`, under the temporary folder. No
+/// administrator rights or developer mode are needed.
+#[cfg(windows)]
+#[test]
+fn latest_is_a_junction_that_is_replaced_without_touching_its_target() {
+    let root = temp_dir("latest-junction");
+    let first = root.join("run-1");
+    fs::create_dir_all(&first).unwrap();
+    fs::write(first.join("summary.json"), "first").unwrap();
+    let second = root.join("run-2");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("summary.json"), "second").unwrap();
+    let powershell = WindowsPowerShell::new();
+    assert_eq!(link_latest(&powershell, &root, &first), Ok("junction"));
+    let latest = root.join("latest");
+    assert!(fs::symlink_metadata(&latest).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(latest.join("summary.json")).unwrap(), "first");
+    assert_eq!(link_latest(&powershell, &root, &second), Ok("junction"));
+    assert_eq!(fs::read_to_string(latest.join("summary.json")).unwrap(), "second");
+    assert_eq!(
+        fs::read_to_string(first.join("summary.json")).unwrap(),
+        "first",
+        "the old run is intact"
+    );
+    let _ = fs::remove_dir(&latest);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1045,6 +1045,7 @@ The gate on every commit is `cargo fmt --check`, `cargo clippy -D warnings`, `ca
 - A local administrator account for PowerShell Direct, which is the harness's control channel. OpenSSH Server is also enabled, as a target for the protected-port tests.
 - No build tools. Binaries are built on the host with a static C runtime and copied in.
 - A checkpoint named `clean` taken after setup, as a standard checkpoint of the running VM, so a restore returns a running machine in seconds.
+- Automatic checkpoints off, so no start of the VM by the harness creates a checkpoint.
 
 Windows 10 22H2 and a current Windows Server VM are secondary targets, run before each release. Windows 10 stays a target until its [Extended Security Updates program](https://www.microsoft.com/en-gb/windows/extended-security-updates) ends in October 2027. It is best-effort: a failure that appears only on Windows 10 is recorded and triaged, and does not block a milestone or a release.
 
@@ -1060,6 +1061,20 @@ Windows 10 22H2 and a current Windows Server VM are secondary targets, run befor
 6. Prints a one-screen summary and exits non-zero on any failure.
 
 The harness controls the VM through PowerShell Direct, which runs over the Hyper-V VMBus and not over the network, so no fault under test can cut the harness off. If the VM stops answering for 60 seconds, the harness restores the checkpoint. Running the harness needs membership of the Hyper-V Administrators group on the host. The test account's password is read from Windows Credential Manager, never from a file in the repository.
+
+How the harness carries out these steps (task M0-08; the reasons are in `docs/findings/vm-harness.md`):
+
+- **Order.** It first runs the checks of `cargo xtask vm-setup --check` and then the release build. Anything missing, or a failed build, ends the run before the VM is touched, with the same instructions as `--check`. Warnings do not block; they are listed in the summary. Only then does it restore the checkpoint (step 1) and copy the binaries (step 2).
+- **Restore and start.** A running or paused VM is turned off, the one checkpoint named `clean` is restored, and the VM is started if the restore leaves it saved or off. The harness refuses to start a VM with automatic checkpoints on. It waits up to 5 minutes for PowerShell Direct to answer as an elevated account.
+- **Guest clock.** A restored VM wakes with the clock of its checkpoint. Before any test the guest clock must be within 2 seconds of the host's; the harness waits up to 2 minutes for Hyper-V time synchronization and then fails the run, naming the offset. It never sets a clock, on the host or in the VM.
+- **Binaries.** Built with `--target x86_64-pc-windows-msvc` and `+crt-static` into `target/vm-build/`, without changing the developer or CI build; the build fails if a binary imports a C runtime DLL. They are copied to `C:\badwire-test\bin` and checked by SHA-256 on both sides.
+- **Running the tests.** `badwire-vmtests` is started detached in the VM, so it does not depend on one PowerShell Direct call lasting the whole suite, and polled every 10 seconds. Each poll is also the watchdog's heartbeat: a call that times out after 60 seconds, or 60 seconds of failed calls, restores the checkpoint and fails the run. A suite that runs past its limit (smoke 15 minutes, full 4 hours, soak 3 hours) is stopped and fails.
+- **Step 3** is skipped, and recorded as skipped, until the service and `badwire doctor` exist.
+- **Firewall.** The host only connects out to the VM; the harness never changes a host network or firewall setting. After each restore it adds one inbound rule in the VM, limited to TCP, the `badwire-probe` program, the VM's test address and the host's.
+- **Timeouts.** Every PowerShell call has a time limit. On timeout the harness ends the whole process tree it started. The error output of every call is kept in `powershell.log` in the results folder.
+- **Results.** `target/vm-results/<UTC time as YYYY-MM-DDTHH-MM-SSZ>/` holds `summary.json`, `junit.xml`, `harness.log`, `powershell.log`, `build.log`, the setup check, each test's artefacts and, under `vm/`, everything copied back from the VM, including `eventlog.json` (System and Application events since the restore). `target/vm-results/latest` is a directory junction to the last run (a copy where a junction cannot be made), so it needs neither administrator rights nor developer mode.
+- **`summary.json`** (`schema_version` 1): `suite` (`smoke`, `full`, `soak`, or null with only `--filter`), `filter`, `started_at` and `ended_at` (RFC 3339, UTC), `duration_s`, `result` (`passed` or `failed`), `reason` (null when passed), `windows_build` of the VM (null if it never answered), `vm` (`name`, `checkpoint`), `warnings`, `steps` (each `name`, `result` of `ok`, `failed` or `skipped`, `duration_s`, `detail`), `tests` (each `id`, `result` of `passed`, `failed`, `error` or `skipped`, `duration_s`, `message`, `artefacts`) and `artefacts`. Paths are relative to the run folder. The run passes when no step failed and every implemented test that was selected passed; a test that is not implemented yet is skipped and does not fail it. The exit code is 0 when it passes, 1 otherwise, 2 for a usage error.
+- **Selection.** `smoke` is T-SMOKE-1 until the tests that need the driver exist; `full` is every catalog ID except T-SOAK-1; `soak` is T-SOAK-1. `--filter` takes a catalog ID, or a prefix of one ending at a hyphen (`T-APP` selects every `T-APP-*`); without `--suite` it selects from the whole catalog. Tests that are not implemented yet are reported as skipped; a selection with none implemented exits 1 before anything is built.
 
 #### `badwire-probe`
 
@@ -1085,6 +1100,7 @@ How the tool behaves (task M0-07):
 
 | ID | Test | Passes when |
 | --- | --- | --- |
+| T-SMOKE-1 | The harness itself, with no driver: `badwire-probe` over loopback in the VM, and from the host to an `echo` listener in the VM across the internal switch | Loopback: `udp` has no loss or duplicates, `tcp` completes without a reset, every `connect` succeeds. Switch: every `connect` succeeds, `tcp` completes without a reset, and `echo` saw those connections |
 | T-DRV-1 | Driver loads, reports its version, unloads on uninstall | `doctor` is clean before and after |
 | T-DRV-2 | Driver load on Windows 11 with the Windows Driver Policy in enforcement mode, for each official WinDivert variant | A variant loads; or the block is recorded and the fallback decision is taken before M1 |
 | T-FILT-1 | `badwire-core` filter evaluator against `WinDivertHelperEvalFilter` on one million random packet and filter pairs | Zero disagreements |

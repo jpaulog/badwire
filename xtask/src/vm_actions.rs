@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The PowerShell scripts of `cargo xtask vm-test` that act: restore and start the VM, copy the
+//! binaries in, add the firewall rule in the guest, start and watch processes in the guest,
+//! collect the results, and link `latest` on the host. The read-only scripts of `--check` are in
+//! `vm_scripts`, and only they run before the setup checks pass.
+//!
+//! On the host the scripts change only the VM (restore, turn off, start) and files under
+//! `target/`; none changes a host network setting. Values enter a script only through [`quote`].
+//! Every script that talks to the guest builds its credential with
+//! [`vm_scripts::guest_credential`]; none prints, logs or stores the password.
+
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::powershell::{Script, quote};
+use crate::vm_scripts::{DIRECT_TIMEOUT, guest_credential};
+
+/// The folder in the guest that holds everything a run puts there.
+pub(crate) const GUEST_ROOT: &str = "C:\\badwire-test";
+
+/// The guest folder of the binaries.
+pub(crate) const GUEST_BIN: &str = "C:\\badwire-test\\bin";
+
+/// The guest folder of the results, copied back at the end of a run.
+pub(crate) const GUEST_RESULTS: &str = "C:\\badwire-test\\results";
+
+/// The name of the firewall rule the harness adds in the guest after each restore.
+pub(crate) const FIREWALL_RULE: &str = "badwire-test-probe-from-host";
+
+/// Time limit of a restore, which turns the VM off first if it runs.
+pub(crate) const RESTORE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Time limit of a start.
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Time limit of copying the binaries in, or the results out.
+pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What the restore did.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct RestoreReport {
+    /// The VM's state before.
+    pub(crate) state_before: String,
+    /// The VM was running or paused and was turned off first.
+    pub(crate) turned_off: bool,
+    /// The VM's state after the restore.
+    pub(crate) state: String,
+    /// Automatic checkpoints are on after the restore.
+    pub(crate) automatic_checkpoints: bool,
+}
+
+/// The VM's state after `Start-VM`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct StartReport {
+    /// Such as `Running`.
+    pub(crate) state: String,
+}
+
+/// The guest's answer to a ping over PowerShell Direct.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PingReport {
+    /// The guest's computer name.
+    pub(crate) computer: String,
+    /// Its Windows build.
+    pub(crate) build: String,
+    /// The account the session runs as.
+    pub(crate) user: String,
+    /// The session runs elevated.
+    pub(crate) elevated: bool,
+    /// The guest's clock, in milliseconds since the Unix epoch, UTC.
+    pub(crate) utc_ms: i64,
+}
+
+/// A file's name and SHA-256 hash.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct FileHash {
+    /// The file name.
+    pub(crate) name: String,
+    /// Upper-case hex.
+    pub(crate) sha256: String,
+}
+
+/// The binaries on the host and as copied into the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PrepareReport {
+    /// The host's files.
+    pub(crate) host: Vec<FileHash>,
+    /// The files in the guest's bin folder.
+    pub(crate) guest: Vec<FileHash>,
+}
+
+/// One network connection profile in the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ProfileInfo {
+    /// The interface.
+    pub(crate) alias: String,
+    /// `Public`, `Private` or `DomainAuthenticated`.
+    pub(crate) category: String,
+}
+
+/// The firewall rule as the guest reports it after adding it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct FirewallReport {
+    /// The rule's name.
+    pub(crate) name: String,
+    /// `True` when enabled.
+    pub(crate) enabled: String,
+    /// The guest's network profiles, which decide which rules apply.
+    pub(crate) profiles: Vec<ProfileInfo>,
+}
+
+/// A process started in the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Launched {
+    /// Its process ID.
+    pub(crate) pid: u32,
+    /// Its creation time, ISO 8601 UTC; empty if it had already ended when asked.
+    pub(crate) created: String,
+}
+
+/// Whether a started process still runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PollReport {
+    /// The process with that ID and creation time runs.
+    pub(crate) alive: bool,
+    /// The text of its exit-code file, once it has ended and written one.
+    pub(crate) exit_code: Option<String>,
+}
+
+/// The start of a file in the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct FileText {
+    /// The file exists.
+    pub(crate) exists: bool,
+    /// Its first bytes as UTF-8, if it exists.
+    pub(crate) text: Option<String>,
+}
+
+/// The guest processes the harness stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Stopped {
+    /// Their process IDs.
+    pub(crate) stopped: Vec<u32>,
+}
+
+/// What the collection copied.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Collected {
+    /// Event Log entries written to `eventlog.json`.
+    pub(crate) events: u32,
+    /// The files copied, relative to the host folder.
+    pub(crate) files: Vec<String>,
+}
+
+/// The `latest` link.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Linked {
+    /// The link's path.
+    pub(crate) link: String,
+}
+
+/// Restores the checkpoint named `checkpoint` of the VM with ID `vm_id`, turning the VM off
+/// first if it runs or is paused (its state is discarded by the restore anyway). The checkpoint
+/// is found by listing and comparing names, never by a wildcard pattern.
+pub(crate) fn restore(vm_id: &str, checkpoint: &str) -> Script {
+    let body = format!(
+        r#"Import-Module -Name 'Hyper-V'
+$vm = Get-VM -Id ([guid]{id})
+$before = [string]$vm.State
+if (@('Running', 'Paused', 'Off', 'Saved') -notcontains $before) {{
+    throw ('The VM is ' + $before + '; run vm-test again when it is Running, Off or Saved.')
+}}
+$turnedOff = $false
+if ($before -eq 'Running' -or $before -eq 'Paused') {{
+    Stop-VM -VM $vm -TurnOff -Force -Confirm:$false
+    $turnedOff = $true
+}}
+$name = {checkpoint}
+$matching = @(foreach ($snapshot in @(Get-VMSnapshot -VM $vm)) {{ if ($snapshot.Name -eq $name) {{ $snapshot }} }})
+if ($matching.Count -ne 1) {{ throw ('Expected one checkpoint named ' + $name + ', found ' + $matching.Count + '.') }}
+Restore-VMCheckpoint -VMSnapshot $matching[0] -Confirm:$false
+$vm = Get-VM -Id ([guid]{id})
+[pscustomobject]@{{
+    state_before = $before
+    turned_off = $turnedOff
+    state = [string]$vm.State
+    automatic_checkpoints = [bool]$vm.AutomaticCheckpointsEnabled
+}}"#,
+        id = quote(vm_id),
+        checkpoint = quote(checkpoint)
+    );
+    Script { name: "restore", body, timeout: RESTORE_TIMEOUT }
+}
+
+/// Starts or resumes the VM with ID `vm_id`. Refuses when automatic checkpoints are on, because
+/// the start would take a checkpoint.
+pub(crate) fn start(vm_id: &str) -> Script {
+    let body = format!(
+        r#"Import-Module -Name 'Hyper-V'
+$vm = Get-VM -Id ([guid]{id})
+if ($vm.AutomaticCheckpointsEnabled) {{
+    throw 'Automatic checkpoints are on: starting the VM would take a checkpoint, so the harness does not start it.'
+}}
+Start-VM -VM $vm
+$vm = Get-VM -Id ([guid]{id})
+[pscustomobject]@{{ state = [string]$vm.State }}"#,
+        id = quote(vm_id)
+    );
+    Script { name: "start", body, timeout: START_TIMEOUT }
+}
+
+/// A script that runs `inner` in the guest over PowerShell Direct, with `arguments` bound to the
+/// `param(...)` block `inner` starts with, and returns its one output object.
+fn guest(
+    name: &'static str,
+    vm_id: &str,
+    target: &str,
+    arguments: &[String],
+    inner: &str,
+    timeout: Duration,
+) -> Script {
+    let argument_list = if arguments.is_empty() {
+        String::new()
+    } else {
+        format!(" -ArgumentList {}", arguments.join(", "))
+    };
+    // A param block must come first in the script block, so the preference follows it.
+    let (params, inner) = match inner.split_once('\n') {
+        Some((first, rest)) if first.starts_with("param(") => (format!("{first}\n"), rest),
+        _ => (String::new(), inner),
+    };
+    let body = format!(
+        r#"{credential}$answer = Invoke-Command -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop{argument_list} -ScriptBlock {{
+{params}$ErrorActionPreference = 'Stop'
+{inner}
+}}
+$credential = $null
+$answer"#,
+        credential = guest_credential(target),
+        id = quote(vm_id),
+    );
+    Script { name, body, timeout }
+}
+
+/// Asks the guest for its name, build, account, elevation and clock.
+pub(crate) fn ping(vm_id: &str, target: &str) -> Script {
+    let inner = r#"$os = Get-CimInstance -ClassName Win32_OperatingSystem
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object System.Security.Principal.WindowsPrincipal $identity
+[pscustomobject]@{
+    computer = [string]$env:COMPUTERNAME
+    build = [string]$os.BuildNumber
+    user = [string]$identity.Name
+    elevated = [bool]$principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    utc_ms = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+}"#;
+    guest("ping", vm_id, target, &[], inner, DIRECT_TIMEOUT)
+}
+
+/// Empties the guest's harness folder, copies `files` from the host into its bin folder, and
+/// returns the SHA-256 hashes on both sides.
+pub(crate) fn prepare(vm_id: &str, target: &str, files: &[&Path]) -> Script {
+    let list: Vec<String> = files.iter().map(|file| quote(&file.display().to_string())).collect();
+    let body = format!(
+        r#"{credential}$files = @({list})
+$root = {root}
+$session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
+$credential = $null
+try {{
+    Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $root -ScriptBlock {{
+        param($root)
+        $ErrorActionPreference = 'Stop'
+        if (Test-Path -LiteralPath $root) {{ Remove-Item -LiteralPath $root -Recurse -Force }}
+        $null = New-Item -ItemType Directory -Path (Join-Path $root 'bin')
+        $null = New-Item -ItemType Directory -Path (Join-Path $root 'results')
+    }}
+    foreach ($file in $files) {{
+        Copy-Item -LiteralPath $file -Destination (Join-Path $root 'bin') -ToSession $session -ErrorAction Stop
+    }}
+    $hostFiles = @(foreach ($file in $files) {{
+        [pscustomobject]@{{ name = [System.IO.Path]::GetFileName($file); sha256 = [string](Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }}
+    }})
+    $guestFiles = @(Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $root -ScriptBlock {{
+        param($root)
+        $ErrorActionPreference = 'Stop'
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $root 'bin') -File)) {{
+            [pscustomobject]@{{ name = [string]$file.Name; sha256 = [string](Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }}
+        }}
+    }})
+    [pscustomobject]@{{
+        host = $hostFiles
+        guest = @(foreach ($file in $guestFiles) {{ [pscustomobject]@{{ name = [string]$file.name; sha256 = [string]$file.sha256 }} }})
+    }}
+}} finally {{
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+}}"#,
+        credential = guest_credential(target),
+        list = list.join(", "),
+        root = quote(GUEST_ROOT),
+        id = quote(vm_id),
+    );
+    Script { name: "prepare", body, timeout: COPY_TIMEOUT }
+}
+
+/// Adds, in the guest, the inbound rule that lets the host reach `program` on `local`: TCP only,
+/// from `remote` only, for every profile, because a test adapter without a gateway is put in
+/// the Public profile. The guest's network profiles are returned as evidence.
+pub(crate) fn firewall(
+    vm_id: &str,
+    target: &str,
+    program: &str,
+    local: Ipv4Addr,
+    remote: Ipv4Addr,
+) -> Script {
+    let inner = r#"param($name, $program, $local, $remote)
+foreach ($old in @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) { Remove-NetFirewallRule -Name $old.Name }
+$null = New-NetFirewallRule -Name $name -DisplayName 'badwire test harness: badwire-probe from the host' -Direction Inbound -Action Allow -Protocol TCP -Program $program -LocalAddress $local -RemoteAddress $remote -Profile Any
+$rule = Get-NetFirewallRule -Name $name
+$profiles = @(foreach ($profile in @(Get-NetConnectionProfile)) {
+    [pscustomobject]@{ alias = [string]$profile.InterfaceAlias; category = [string]$profile.NetworkCategory }
+})
+[pscustomobject]@{ name = [string]$rule.Name; enabled = [string]$rule.Enabled; profiles = $profiles }"#;
+    let arguments = [
+        quote(FIREWALL_RULE),
+        quote(program),
+        quote(&local.to_string()),
+        quote(&remote.to_string()),
+    ];
+    guest("firewall", vm_id, target, &arguments, inner, DIRECT_TIMEOUT)
+}
+
+/// A program to start in the guest, detached from the PowerShell Direct session, through
+/// `cmd.exe`, which sends its output to files and writes its exit code to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Launch {
+    /// The program, a guest path.
+    pub(crate) program: String,
+    /// Its arguments.
+    pub(crate) arguments: Vec<String>,
+    /// The guest file for its stdout.
+    pub(crate) stdout: String,
+    /// The guest file for its stderr.
+    pub(crate) stderr: String,
+    /// The guest file `cmd.exe` writes the exit code to.
+    pub(crate) exit: String,
+    /// The guest folder the output files are in; created if missing.
+    pub(crate) folder: String,
+}
+
+impl Launch {
+    /// The arguments of `cmd.exe`. Every value must be free of the characters `cmd.exe` treats
+    /// specially, so nothing in it can be read as a command; the harness builds every value
+    /// from constants, the catalog and validated addresses.
+    pub(crate) fn cmd_arguments(&self) -> Result<String, String> {
+        let values = [&self.program, &self.stdout, &self.stderr, &self.exit]
+            .into_iter()
+            .chain(self.arguments.iter());
+        for value in values {
+            if value.is_empty()
+                || value.chars().any(|c| c.is_control() || "\"%!^&|<>()".contains(c))
+            {
+                return Err(format!("{value:?} cannot be passed safely to cmd.exe"));
+            }
+        }
+        // /s: strip only the outer quotes. /v:on: !errorlevel! is read when echo runs.
+        Ok(format!(
+            "/d /s /v:on /c \"\"{}\" {} 1> \"{}\" 2> \"{}\" & echo !errorlevel! > \"{}\"\"",
+            self.program,
+            self.arguments.join(" "),
+            self.stdout,
+            self.stderr,
+            self.exit
+        ))
+    }
+}
+
+/// Starts `launch` in the guest through `Win32_Process.Create`, so that it outlives the
+/// PowerShell Direct session that started it.
+pub(crate) fn launch(vm_id: &str, target: &str, launch: &Launch) -> Result<Script, String> {
+    let inner = r#"param($arguments, $directory, $folder)
+$null = New-Item -ItemType Directory -Force -Path $folder
+$commandLine = (Join-Path $env:SystemRoot 'System32\cmd.exe') + ' ' + $arguments
+$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = $directory }
+if ([int]$created.ReturnValue -ne 0) { throw ('Win32_Process.Create returned ' + [string]$created.ReturnValue + '.') }
+$id = [int]$created.ProcessId
+$process = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $id)
+$when = ''
+if ($null -ne $process) { $when = [string]$process.CreationDate.ToUniversalTime().ToString('o') }
+[pscustomobject]@{ pid = $id; created = $when }"#;
+    let arguments = [quote(&launch.cmd_arguments()?), quote(GUEST_RESULTS), quote(&launch.folder)];
+    Ok(guest("launch", vm_id, target, &arguments, inner, DIRECT_TIMEOUT))
+}
+
+/// Whether the process `launched` still runs, and its exit code from `exit_file` once it ended.
+pub(crate) fn poll(vm_id: &str, target: &str, launched: &Launched, exit_file: &str) -> Script {
+    let inner = r#"param($id, $created, $exitFile)
+$alive = $false
+$process = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + [int]$id)
+if ($null -ne $process -and $created -ne '' -and [string]$process.CreationDate.ToUniversalTime().ToString('o') -eq $created) { $alive = $true }
+$exitCode = $null
+if (-not $alive -and (Test-Path -LiteralPath $exitFile)) { $exitCode = [string](Get-Content -LiteralPath $exitFile -Raw) }
+[pscustomobject]@{ alive = $alive; exit_code = $exitCode }"#;
+    let arguments = [launched.pid.to_string(), quote(&launched.created), quote(exit_file)];
+    guest("poll", vm_id, target, &arguments, inner, DIRECT_TIMEOUT)
+}
+
+/// The first `limit` bytes of the guest file `path`, which another process may still write.
+pub(crate) fn read(vm_id: &str, target: &str, path: &str, limit: u32) -> Script {
+    let inner = r#"param($path, $limit)
+if (-not (Test-Path -LiteralPath $path)) {
+    [pscustomobject]@{ exists = $false; text = $null }
+} else {
+    $stream = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+    try {
+        $buffer = New-Object byte[] ([Math]::Min([long]$limit, $stream.Length))
+        $count = $stream.Read($buffer, 0, $buffer.Length)
+        $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $count)
+    } finally { $stream.Dispose() }
+    [pscustomobject]@{ exists = $true; text = $text }
+}"#;
+    guest("read", vm_id, target, &[quote(path), limit.to_string()], inner, DIRECT_TIMEOUT)
+}
+
+/// Stops every guest process that runs a program from the harness's bin folder.
+pub(crate) fn stop(vm_id: &str, target: &str) -> Script {
+    let inner = r#"param($bin)
+$stopped = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
+    $path = [string]$process.ExecutablePath
+    if ($path.StartsWith($bin, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
+        [int]$process.ProcessId
+    }
+})
+[pscustomobject]@{ stopped = $stopped }"#;
+    let bin = format!("{GUEST_BIN}\\");
+    guest("stop", vm_id, target, &[quote(&bin)], inner, DIRECT_TIMEOUT)
+}
+
+/// Writes the guest's System and Application Event Log entries since `since_ms` to
+/// `eventlog.json` in the results folder, then copies that folder to `destination` on the host,
+/// which must not exist yet.
+pub(crate) fn collect(vm_id: &str, target: &str, destination: &Path, since_ms: i64) -> Script {
+    let body = format!(
+        r#"{credential}$results = {results}
+$destination = {destination}
+$since = [long]{since_ms}
+$session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
+$credential = $null
+try {{
+    $events = Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $results, $since -ScriptBlock {{
+        param($results, $since)
+        $ErrorActionPreference = 'Stop'
+        $start = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$since).LocalDateTime
+        $found = @(Get-WinEvent -FilterHashtable @{{ LogName = @('System', 'Application'); StartTime = $start }} -MaxEvents 5000 -ErrorAction SilentlyContinue)
+        $entries = @(foreach ($entry in $found) {{
+            [pscustomobject]@{{
+                time = [string]$entry.TimeCreated.ToUniversalTime().ToString('o')
+                log = [string]$entry.LogName
+                provider = [string]$entry.ProviderName
+                id = [int]$entry.Id
+                level = [string]$entry.LevelDisplayName
+                message = [string]$entry.Message
+            }}
+        }})
+        $null = New-Item -ItemType Directory -Force -Path $results
+        ConvertTo-Json -InputObject $entries -Depth 3 | Set-Content -LiteralPath (Join-Path $results 'eventlog.json') -Encoding UTF8
+        $entries.Count
+    }}
+    Copy-Item -FromSession $session -LiteralPath $results -Destination $destination -Recurse -ErrorAction Stop
+    $files = @(foreach ($file in @(Get-ChildItem -LiteralPath $destination -Recurse -File)) {{
+        [string]$file.FullName.Substring($destination.Length).TrimStart('\')
+    }})
+    [pscustomobject]@{{ events = [int]$events; files = $files }}
+}} finally {{
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+}}"#,
+        credential = guest_credential(target),
+        results = quote(GUEST_RESULTS),
+        destination = quote(&destination.display().to_string()),
+        id = quote(vm_id),
+    );
+    Script { name: "collect", body, timeout: COPY_TIMEOUT }
+}
+
+/// Makes `link` a directory junction to `target`, on the host. A junction needs neither
+/// administrator rights nor developer mode, unlike a symbolic link.
+pub(crate) fn junction(link: &Path, target: &Path) -> Script {
+    let body = format!(
+        r#"$link = {link}
+$null = New-Item -ItemType Junction -Path $link -Target {target}
+[pscustomobject]@{{ link = $link }}"#,
+        link = quote(&link.display().to_string()),
+        target = quote(&target.display().to_string())
+    );
+    Script { name: "junction", body, timeout: DIRECT_TIMEOUT }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+
+    fn sample_launch() -> Launch {
+        Launch {
+            program: format!("{GUEST_BIN}\\badwire-vmtests.exe"),
+            arguments: vec!["--suite".into(), "smoke".into(), "--out".into(), GUEST_RESULTS.into()],
+            stdout: format!("{GUEST_RESULTS}\\vmtests.stdout.txt"),
+            stderr: format!("{GUEST_RESULTS}\\vmtests.stderr.txt"),
+            exit: format!("{GUEST_RESULTS}\\vmtests.exit.txt"),
+            folder: GUEST_RESULTS.into(),
+        }
+    }
+
+    #[test]
+    fn the_command_line_redirects_output_and_records_the_exit_code() {
+        assert_eq!(
+            sample_launch().cmd_arguments().unwrap(),
+            "/d /s /v:on /c \"\"C:\\badwire-test\\bin\\badwire-vmtests.exe\" --suite smoke --out \
+             C:\\badwire-test\\results 1> \"C:\\badwire-test\\results\\vmtests.stdout.txt\" 2> \
+             \"C:\\badwire-test\\results\\vmtests.stderr.txt\" & echo !errorlevel! > \
+             \"C:\\badwire-test\\results\\vmtests.exit.txt\"\""
+        );
+    }
+
+    #[test]
+    fn a_value_cmd_would_interpret_is_refused() {
+        for bad in ["a&calc", "a|b", "%PATH%", "!x!", "a\"b", "a^b", "a>b", "(x)", "", "a\nb"] {
+            let mut launch = sample_launch();
+            launch.arguments.push(bad.into());
+            assert!(launch.cmd_arguments().is_err(), "{bad:?}");
+        }
+        let mut launch = sample_launch();
+        launch.program = "C:\\x&y.exe".into();
+        assert!(launch.cmd_arguments().is_err());
+    }
+
+    #[test]
+    fn every_guest_script_builds_the_credential_and_drops_it() {
+        let launched = Launched { pid: 7, created: "2026-12-14T10:00:00.0000000Z".into() };
+        let scripts = [
+            ping(VM_ID, "badwire-vm"),
+            prepare(VM_ID, "badwire-vm", &[Path::new("C:\\x\\a.exe")]),
+            firewall(
+                VM_ID,
+                "badwire-vm",
+                "C:\\p.exe",
+                Ipv4Addr::new(192, 168, 77, 2),
+                Ipv4Addr::new(192, 168, 77, 1),
+            ),
+            launch(VM_ID, "badwire-vm", &sample_launch()).unwrap(),
+            poll(VM_ID, "badwire-vm", &launched, "C:\\e.txt"),
+            read(VM_ID, "badwire-vm", "C:\\f.txt", 4096),
+            stop(VM_ID, "badwire-vm"),
+            collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
+        ];
+        for script in scripts {
+            assert!(script.body.starts_with(&guest_credential("badwire-vm")), "{}", script.name);
+            assert!(script.body.contains("$credential = $null"), "{}", script.name);
+            assert_eq!(script.body.matches("[BadwireCredential]::Password(").count(), 1);
+            assert!(script.body.contains(&format!("([guid]'{VM_ID}')")), "{}", script.name);
+            assert!(script.timeout > Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn host_scripts_find_the_vm_by_id_and_the_checkpoint_by_comparing_names() {
+        let script = restore(VM_ID, "it's");
+        assert!(script.body.contains(&format!("Get-VM -Id ([guid]'{VM_ID}')")));
+        assert!(script.body.contains("$name = 'it''s'"));
+        assert!(script.body.contains("if ($snapshot.Name -eq $name)"));
+        assert!(!script.body.contains("-Name $name"));
+        let start = start(VM_ID);
+        assert!(start.body.contains("if ($vm.AutomaticCheckpointsEnabled)"));
+        for script in [restore(VM_ID, "clean"), start] {
+            assert!(!script.body.contains("Credential"), "{}", script.name);
+            for word in [
+                "Set-Net",
+                "New-Net",
+                "Remove-Net",
+                "Set-VM ",
+                "Checkpoint-VM",
+                "Remove-VMSnapshot",
+            ] {
+                assert!(!script.body.contains(word), "{} contains {word}", script.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_firewall_rule_is_scoped_to_the_program_and_both_addresses() {
+        let script = firewall(
+            VM_ID,
+            "c",
+            "C:\\badwire-test\\bin\\badwire-probe.exe",
+            Ipv4Addr::new(192, 168, 77, 2),
+            Ipv4Addr::new(192, 168, 77, 1),
+        );
+        assert!(script.body.contains(
+            "-ArgumentList 'badwire-test-probe-from-host', 'C:\\badwire-test\\bin\\badwire-probe.exe', '192.168.77.2', '192.168.77.1'"
+        ));
+        assert!(script.body.contains("-Direction Inbound -Action Allow -Protocol TCP -Program $program -LocalAddress $local -RemoteAddress $remote"));
+    }
+
+    /// These parse each script with the real Windows PowerShell parser, without running it,
+    /// and check every command against the list of what this module may run.
+    #[cfg(windows)]
+    mod windows {
+        use serde::Deserialize;
+
+        use super::*;
+        use crate::powershell::{WindowsPowerShell, call};
+
+        #[derive(Deserialize)]
+        struct Parsed {
+            errors: Vec<String>,
+            commands: Vec<String>,
+        }
+
+        fn allowed(command: &str) -> bool {
+            command.starts_with("Get-")
+                || [
+                    "Import-Module",
+                    "New-Object",
+                    "Where-Object",
+                    "ForEach-Object",
+                    "Add-Type",
+                    "Invoke-Command",
+                    "ConvertTo-Json",
+                    "Test-BadwireAccessDenied",
+                    "<ScriptBlockExpressionAst>",
+                    "Stop-VM",
+                    "Restore-VMCheckpoint",
+                    "Start-VM",
+                    "New-PSSession",
+                    "Remove-PSSession",
+                    "Copy-Item",
+                    "Test-Path",
+                    "Remove-Item",
+                    "New-Item",
+                    "Join-Path",
+                    "Remove-NetFirewallRule",
+                    "New-NetFirewallRule",
+                    "Invoke-CimMethod",
+                    "Stop-Process",
+                    "Set-Content",
+                ]
+                .contains(&command)
+        }
+
+        #[test]
+        fn every_action_script_parses_and_runs_only_allowed_commands() {
+            let launched = Launched { pid: 7, created: String::new() };
+            let local = Ipv4Addr::new(192, 168, 77, 2);
+            let remote = Ipv4Addr::new(192, 168, 77, 1);
+            let scripts = [
+                restore(VM_ID, "clean"),
+                start(VM_ID),
+                ping(VM_ID, "badwire-vm"),
+                prepare(
+                    VM_ID,
+                    "badwire-vm",
+                    &[Path::new("C:\\x\\a.exe"), Path::new("C:\\x\\b.exe")],
+                ),
+                firewall(VM_ID, "badwire-vm", "C:\\p.exe", local, remote),
+                launch(VM_ID, "badwire-vm", &sample_launch()).unwrap(),
+                poll(VM_ID, "badwire-vm", &launched, "C:\\e.txt"),
+                read(VM_ID, "badwire-vm", "C:\\f.txt", 4096),
+                stop(VM_ID, "badwire-vm"),
+                collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
+                junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
+            ];
+            for script in scripts {
+                let body = format!(
+                    r#"$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput({}, [ref]$null, [ref]$errors)
+$found = $ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true)
+$commands = @(foreach ($command in @($found)) {{
+    $name = $command.GetCommandName()
+    if ($null -eq $name) {{ $name = '<' + $command.CommandElements[0].GetType().Name + '>' }}
+    [string]$name
+}})
+[pscustomobject]@{{ errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }}); commands = $commands }}"#,
+                    quote(&script.full_text())
+                );
+                let parser = Script { name: "parse", body, timeout: Duration::from_secs(60) };
+                let result: Parsed = call(&WindowsPowerShell::new(), &parser).unwrap();
+                assert!(result.errors.is_empty(), "{}: {:?}", script.name, result.errors);
+                for command in &result.commands {
+                    assert!(allowed(command), "{} runs {command}", script.name);
+                }
+            }
+        }
+    }
+}
