@@ -22,8 +22,12 @@
 //!     runs from the host.
 //! 11. `collect`: Event Log excerpts and the guest's results folder, copied to `vm/`.
 //!
-//! The watchdog: from the restore on, if the VM gives no answer for 60 s, the harness restores
-//! the checkpoint and fails the run with that reason.
+//! The watchdog: once PowerShell Direct has answered after the restore, a guest call that gets
+//! no answer within its time limit, or calls that keep failing for 60 s, make the harness
+//! restore the checkpoint and fail the run with that reason. Before that first answer, the boot
+//! deadline of step 4 applies instead and nothing is restored again.
+//!
+//! The run passes when no step failed and every implemented test that was selected passed.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -80,6 +84,12 @@ const ANNOUNCE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Time limit of one host probe run.
 const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How far before the restore, or the guest's first clock reading, the Event Log excerpt starts.
+const EVENT_MARGIN_MS: i64 = 5 * 60 * 1000;
+
+/// The largest `results.json` read from the guest.
+const RESULTS_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// The most bytes read from a guest file in one call.
 const READ_LIMIT: u32 = 1024 * 1024;
@@ -264,7 +274,7 @@ struct Run<'a> {
     windows_build: Option<String>,
     vm_id: String,
     last_answer: Duration,
-    restored_at_ms: i64,
+    events_since_ms: i64,
     tests_started: bool,
     vmtests_exit: Option<Option<i32>>,
     switch: Option<Part>,
@@ -293,7 +303,7 @@ pub(crate) fn run(
         windows_build: None,
         vm_id: String::new(),
         last_answer: started,
-        restored_at_ms: started_ms,
+        events_since_ms: started_ms,
         tests_started: false,
         vmtests_exit: None,
         switch: None,
@@ -307,7 +317,9 @@ pub(crate) fn run(
         Some(Halt::Unresponsive(reason)) => Some(run.watchdog(&reason)),
     };
     let tests = run.tests(plan, reason.as_deref());
-    let failed = reason.is_some() || tests.iter().any(|test| test.result.is_failure());
+    let failed = reason.is_some()
+        || run.steps.iter().any(|step| step.result == StepResult::Failed)
+        || tests.iter().any(|test| test.result.is_failure());
     Summary {
         schema_version: SUMMARY_SCHEMA_VERSION,
         suite: plan.suite.map(|suite| suite.name().to_owned()),
@@ -329,6 +341,8 @@ pub(crate) fn run(
 impl Run<'_> {
     /// Writes a line to `harness.log`, and to stderr when the run is interactive.
     fn say(&self, line: &str) {
+        // Text from the guest may hold control characters; never pass them to a terminal.
+        let line: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let elapsed = self.host.now().as_secs_f64();
         if let Ok(mut file) =
             fs::OpenOptions::new().create(true).append(true).open(self.dir.join("harness.log"))
@@ -395,15 +409,21 @@ impl Run<'_> {
         match call::<RestoreReport>(self.runner, &script) {
             Ok(report) => {
                 let detail = format!(
-                    "restored {checkpoint} after the VM gave no answer for {} s; the VM is {}",
-                    WATCHDOG.as_secs(),
+                    "restored {checkpoint} after the VM stopped answering; the VM is {}",
                     report.state
                 );
                 self.step("watchdog", since, StepResult::Ok, detail);
+                let next = if report.state == "Running" {
+                    String::new()
+                } else {
+                    format!(
+                        " and the VM left {}: start it (Start-VM) before the next run",
+                        report.state
+                    )
+                };
                 format!(
-                    "the VM gave no answer for {} s ({reason}); the checkpoint {checkpoint} was \
-                     restored",
-                    WATCHDOG.as_secs()
+                    "the VM stopped answering ({reason}); the checkpoint {checkpoint} was \
+                     restored{next}"
                 )
             }
             Err(error) => {
@@ -414,9 +434,8 @@ impl Run<'_> {
                     format!("restore failed: {error}"),
                 );
                 format!(
-                    "the VM gave no answer for {} s ({reason}), and restoring the checkpoint \
-                     {checkpoint} failed too: {error}",
-                    WATCHDOG.as_secs()
+                    "the VM stopped answering ({reason}), and restoring the checkpoint \
+                     {checkpoint} failed too: {error}"
                 )
             }
         }
@@ -427,8 +446,8 @@ impl Run<'_> {
         self.vm_id = vm_id;
         let built = self.build()?;
         self.restore_and_start()?;
-        let (ping, before, after) = self.wait_for_guest()?;
-        self.wait_for_clock(&ping, before, after)?;
+        let ping = self.wait_for_guest()?;
+        self.wait_for_clock(&ping)?;
         self.copy_in(&built)?;
         if plan.has_host_part() {
             self.add_firewall_rule()?;
@@ -463,9 +482,15 @@ impl Run<'_> {
             return Err(Halt::Unresponsive(reason));
         }
         let collected = self.collect();
-        ran?;
-        switched?;
-        collected
+        // A VM that stopped answering outranks an earlier failure: the watchdog must restore it.
+        let mut first = None;
+        for halt in [ran.err(), switched.err(), collected.err()].into_iter().flatten() {
+            if matches!(halt, Halt::Unresponsive(_)) {
+                return Err(halt);
+            }
+            first.get_or_insert(halt);
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Step 1: the setup checks. Returns the VM's ID.
@@ -538,7 +563,7 @@ impl Run<'_> {
     /// Step 3: restore, then start the VM if the restore left it saved or off.
     fn restore_and_start(&mut self) -> Result<(), Halt> {
         let since = self.host.now();
-        self.restored_at_ms = self.host.utc_ms();
+        self.events_since_ms = self.host.utc_ms();
         self.last_answer = since;
         let checkpoint = quote(&self.config.vm.checkpoint);
         self.say(&format!("restoring {checkpoint}"));
@@ -596,16 +621,13 @@ impl Run<'_> {
         }
     }
 
-    /// Step 4: PowerShell Direct answers, from an elevated session. Returns the answer and the
-    /// host's clock just before and after it.
-    fn wait_for_guest(&mut self) -> Result<(PingReport, i64, i64), Halt> {
+    /// Step 4: PowerShell Direct answers, from an elevated session. Returns the answer.
+    fn wait_for_guest(&mut self) -> Result<PingReport, Halt> {
         let since = self.host.now();
         let deadline = since + BOOT_DEADLINE;
         let script = vm_actions::ping(&self.vm_id, &self.config.vm.credential);
         loop {
-            let before = self.host.utc_ms();
             let answer = self.guest::<PingReport>("PowerShell Direct", &script);
-            let after = self.host.utc_ms();
             let error = match answer {
                 Ok(ping) if !ping.elevated => {
                     let reason = format!(
@@ -617,12 +639,15 @@ impl Run<'_> {
                 }
                 Ok(ping) => {
                     self.windows_build = Some(ping.build.clone());
+                    // A restored guest logs on its checkpoint's clock until it is synchronised.
+                    self.events_since_ms =
+                        self.events_since_ms.min(ping.utc_ms).saturating_sub(EVENT_MARGIN_MS);
                     let detail = format!(
                         "PowerShell Direct answered as {}, Windows build {}, elevated",
                         ping.computer, ping.build
                     );
                     self.step("wait", since, StepResult::Ok, detail);
-                    return Ok((ping, before, after));
+                    return Ok(ping);
                 }
                 Err(GuestError::NoAnswer(message) | GuestError::Failed(message)) => message,
             };
@@ -638,38 +663,41 @@ impl Run<'_> {
     }
 
     /// Step 5: the guest's clock is within [`CLOCK_TOLERANCE_MS`] of the host's.
-    fn wait_for_clock(&mut self, first: &PingReport, before: i64, after: i64) -> Result<(), Halt> {
+    fn wait_for_clock(&mut self, first: &PingReport) -> Result<(), Halt> {
         let since = self.host.now();
         let deadline = since + CLOCK_DEADLINE;
         let script = vm_actions::ping(&self.vm_id, &self.config.vm.credential);
-        let mut offset = clock_offset(before, after, first.utc_ms);
+        let tolerance = CLOCK_TOLERANCE_MS.unsigned_abs();
+        let mut reading = ClockReading::of(first);
         loop {
-            if offset.abs() <= CLOCK_TOLERANCE_MS {
+            if reading.worst_ms <= tolerance {
                 let detail = format!(
-                    "the guest's clock is within {} ms of the host's (tolerance {CLOCK_TOLERANCE_MS} ms)",
-                    offset.abs()
+                    "the guest's clock is {} ms from the host's, at most {} ms counting the \
+                     call's round trip (tolerance {tolerance} ms)",
+                    reading.estimate_ms, reading.worst_ms
                 );
                 self.step("clock", since, StepResult::Ok, detail);
                 return Ok(());
             }
             if self.host.now() >= deadline {
-                let side = if offset < 0 { "behind" } else { "ahead of" };
+                let side = if reading.estimate_ms < 0 { "behind" } else { "ahead of" };
                 let reason = format!(
-                    "the guest's clock is {:.1} s {side} the host's after {} s of waiting for time \
-                     synchronisation (tolerance {} s). The harness never sets a clock; check that \
-                     the VM's Time Synchronization integration service is on \
-                     (Get-VMIntegrationService -VMName {})",
-                    offset.unsigned_abs() as f64 / 1000.0,
+                    "the guest's clock is {:.1} s {side} the host's (at most {:.1} s off counting \
+                     the call's round trip) after {} s of waiting for time synchronisation \
+                     (tolerance {} s). The harness never sets a clock; check that the VM's Time \
+                     Synchronization integration service is on (Get-VMIntegrationService \
+                     -VMName {})",
+                    reading.estimate_ms.unsigned_abs() as f64 / 1000.0,
+                    reading.worst_ms as f64 / 1000.0,
                     CLOCK_DEADLINE.as_secs(),
-                    CLOCK_TOLERANCE_MS / 1000,
+                    tolerance / 1000,
                     quote(&self.config.vm.name)
                 );
                 return Err(self.fail("clock", since, reason, Halt::Failed));
             }
             self.host.sleep(RETRY_PAUSE);
-            let before = self.host.utc_ms();
             match self.guest::<PingReport>("PowerShell Direct", &script) {
-                Ok(ping) => offset = clock_offset(before, self.host.utc_ms(), ping.utc_ms),
+                Ok(ping) => reading = ClockReading::of(&ping),
                 Err(GuestError::NoAnswer(reason)) => {
                     return Err(self.fail("clock", since, reason, Halt::Unresponsive));
                 }
@@ -804,22 +832,32 @@ impl Run<'_> {
                 }
             }
             if self.host.now() >= deadline {
-                let stopped = self.stop_guest_processes();
-                let reason =
-                    format!("the process did not finish within {} s; {stopped}", limit.as_secs());
-                return Err(self.fail(name, since, reason, Halt::Failed));
+                let late = format!("the process did not finish within {} s", limit.as_secs());
+                return Err(match self.stop_guest_processes() {
+                    Ok(stopped) => {
+                        self.fail(name, since, format!("{late}; {stopped}"), Halt::Failed)
+                    }
+                    Err(reason) => self.fail(
+                        name,
+                        since,
+                        format!("{late}, and stopping it got no answer: {reason}"),
+                        Halt::Unresponsive,
+                    ),
+                });
             }
         }
     }
 
-    /// Stops the harness's processes in the guest. Returns what happened, for a message.
-    fn stop_guest_processes(&mut self) -> String {
+    /// Stops the harness's processes in the guest. Returns what happened, for a message, or
+    /// why the guest gave no answer.
+    fn stop_guest_processes(&mut self) -> Result<String, String> {
         let script = vm_actions::stop(&self.vm_id, &self.config.vm.credential);
         match self.guest::<Stopped>("stopping the processes in the VM", &script) {
             Ok(stopped) => {
-                format!("{} of its processes in the VM were stopped", stopped.stopped.len())
+                Ok(format!("{} of its processes in the VM were stopped", stopped.stopped.len()))
             }
-            Err(GuestError::NoAnswer(reason) | GuestError::Failed(reason)) => reason,
+            Err(GuestError::Failed(reason)) => Ok(reason),
+            Err(GuestError::NoAnswer(reason)) => Err(reason),
         }
     }
 
@@ -878,6 +916,12 @@ impl Run<'_> {
     fn switch_part(&mut self) -> Result<(), Halt> {
         let since = self.host.now();
         let part = self.switch_part_inner(since)?;
+        if part.result != TestResult::Passed {
+            // The echo server may still run and hold its files open; collect needs them closed.
+            if let Err(reason) = self.stop_guest_processes() {
+                return Err(self.fail("switch", since, reason, Halt::Unresponsive));
+            }
+        }
         let result =
             if part.result == TestResult::Passed { StepResult::Ok } else { StepResult::Failed };
         self.step("switch", since, result, part.message.clone());
@@ -1026,7 +1070,6 @@ impl Run<'_> {
             }
         }
         if let Some((result, message)) = failure {
-            self.stop_guest_processes();
             return Ok(Part {
                 result,
                 message: format!("switch: {message}"),
@@ -1082,7 +1125,7 @@ impl Run<'_> {
             &self.vm_id,
             &self.config.vm.credential,
             &destination,
-            self.restored_at_ms,
+            self.events_since_ms,
         );
         match self.guest::<Collected>("collecting the results", &script) {
             Ok(collected) => {
@@ -1142,9 +1185,13 @@ impl Run<'_> {
             None => return error(format!("not run: {}", reason.unwrap_or("the run stopped"))),
             Some(Err(why)) => error(why.clone()),
             Some(Ok(results)) => match results.tests.iter().find(|test| test.id == entry.id) {
-                Some(found) => TestReport {
-                    artefacts: found.artefacts.iter().map(|path| format!("vm/{path}")).collect(),
-                    ..found.clone()
+                Some(found) if found.result == TestResult::Skipped => error(format!(
+                    "badwire-vmtests skipped it although it is implemented: {}",
+                    found.message.as_deref().unwrap_or("no reason given")
+                )),
+                Some(found) => match guest_artefacts(&found.artefacts) {
+                    Ok(artefacts) => TestReport { artefacts, ..found.clone() },
+                    Err(problem) => error(problem),
                 },
                 None => error(String::from("vm/results.json has no result for it")),
             },
@@ -1178,6 +1225,10 @@ impl Run<'_> {
             None => String::from("badwire-vmtests did not finish"),
         };
         let path = self.dir.join("vm").join(RESULTS_FILE);
+        let size = fs::metadata(&path).map_err(|_| format!("no vm/{RESULTS_FILE} ({exit})"))?.len();
+        if size > RESULTS_LIMIT {
+            return Err(format!("vm/{RESULTS_FILE} is {size} bytes, more than {RESULTS_LIMIT}"));
+        }
         let text =
             fs::read_to_string(&path).map_err(|_| format!("no vm/{RESULTS_FILE} ({exit})"))?;
         let results: GuestReport = serde_json::from_str(text.trim_start_matches('\u{feff}'))
@@ -1193,15 +1244,56 @@ impl Run<'_> {
     }
 }
 
-/// How far `guest` lies outside the host's readings `before` and `after`, in milliseconds:
-/// negative when the guest is behind, positive when ahead, 0 when between them.
-pub(crate) fn clock_offset(before: i64, after: i64, guest: i64) -> i64 {
-    if guest < before {
-        guest.saturating_sub(before)
-    } else if guest > after {
-        guest.saturating_sub(after)
-    } else {
-        0
+/// The guest's artefact paths, under `vm/`. Each must be relative and stay inside the results
+/// folder, since an agent opens them.
+pub(crate) fn guest_artefacts(paths: &[String]) -> Result<Vec<String>, String> {
+    paths
+        .iter()
+        .map(|path| {
+            let parts: Vec<&str> = path.split(['/', '\\']).collect();
+            let unsafe_part =
+                parts.iter().any(|part| part.is_empty() || *part == ".." || *part == ".")
+                    || path.contains(':');
+            if unsafe_part {
+                Err(format!("vm/results.json names the artefact {path:?}, outside its folder"))
+            } else {
+                Ok(format!("vm/{}", parts.join("/")))
+            }
+        })
+        .collect()
+}
+
+/// The guest's clock against the host's, from one ping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClockReading {
+    /// The guest's reading minus the midpoint of the host's two readings: negative when the
+    /// guest is behind.
+    pub(crate) estimate_ms: i64,
+    /// The largest the true offset can be, since the guest read its clock at some moment
+    /// between the host's two readings.
+    pub(crate) worst_ms: u64,
+}
+
+impl ClockReading {
+    /// The reading of `ping`.
+    pub(crate) fn of(ping: &PingReport) -> Self {
+        clock_reading(ping.host_before_ms, ping.host_after_ms, ping.utc_ms)
+    }
+}
+
+/// The guest's reading `guest` against the host's readings `before` and `after`.
+pub(crate) fn clock_reading(before: i64, after: i64, guest: i64) -> ClockReading {
+    let (before, after, guest) = (i128::from(before), i128::from(after), i128::from(guest));
+    let (low, high) = if before <= after { (before, after) } else { (after, before) };
+    let estimate = guest - (low + (high - low) / 2);
+    let worst = (guest - low).abs().max((guest - high).abs());
+    ClockReading {
+        estimate_ms: i64::try_from(estimate).unwrap_or(if estimate < 0 {
+            i64::MIN
+        } else {
+            i64::MAX
+        }),
+        worst_ms: u64::try_from(worst).unwrap_or(u64::MAX),
     }
 }
 
@@ -1258,10 +1350,12 @@ pub(crate) fn create_run_dir(root: &Path, utc_ms: i64) -> Result<PathBuf, String
 }
 
 /// Writes `summary.json` and the merged `junit.xml`, lists the run's own files, and points
-/// `latest` at the run. Returns how `latest` was made, or why it could not be.
+/// `latest` at the run. Returns how `latest` was made, or why it could not be. If either file
+/// cannot be written, the run fails, saying so, and `latest` is not pointed at it.
 pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Summary) -> String {
     let suite = summary.suite.clone().unwrap_or_else(|| String::from("filter"));
-    let _ = fs::write(dir.join("junit.xml"), report::junit(&suite, &summary.tests));
+    let junit = fs::write(dir.join("junit.xml"), report::junit(&suite, &summary.tests))
+        .map_err(|error| format!("junit.xml could not be written: {error}"));
     let candidates = [
         "summary.json",
         "junit.xml",
@@ -1280,8 +1374,21 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
         .filter(|name| **name == "summary.json" || dir.join(name).is_file())
         .map(|name| (*name).to_owned())
         .collect();
-    let text = serde_json::to_string_pretty(summary).unwrap_or_else(|_| String::from("{}"));
-    let _ = fs::write(dir.join("summary.json"), text);
+    let written = junit.and_then(|()| {
+        let text = serde_json::to_string_pretty(summary)
+            .map_err(|error| format!("summary.json could not be built: {error}"))?;
+        fs::write(dir.join("summary.json"), text)
+            .map_err(|error| format!("summary.json could not be written: {error}"))
+    });
+    if let Err(problem) = written {
+        summary.result = RunResult::Failed;
+        summary.reason = Some(match summary.reason.take() {
+            Some(reason) => format!("{reason}; {problem}"),
+            None => problem,
+        });
+        let _ = remove_latest(&root.join("latest"));
+        return String::from("latest was removed: this run's files are incomplete");
+    }
     match host.link_latest(root, dir) {
         Ok(how) => format!("latest: {} ({how})", root.join("latest").display()),
         Err(error) => format!("latest was not updated: {error}"),
@@ -1355,6 +1462,8 @@ pub(crate) fn render(summary: &Summary, dir: &Path, latest: &str) -> String {
 /// The real host.
 struct RealHost {
     started: Instant,
+    /// `powershell.log` of the run, for the junction call.
+    log: PathBuf,
 }
 
 impl Host for RealHost {
@@ -1408,7 +1517,8 @@ impl Host for RealHost {
     }
 
     fn link_latest(&self, root: &Path, run: &Path) -> Result<&'static str, String> {
-        link_latest(&WindowsPowerShell::new(), root, run)
+        let powershell = WindowsPowerShell::new();
+        link_latest(&Recorder::new(&powershell, self.log.clone()), root, run)
     }
 }
 
@@ -1468,30 +1578,35 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
             return ExitCode::from(2);
         }
     };
+    let root = vm_build::workspace_root().join("target").join("vm-results");
+    // A run that ends before it has a folder of its own removes `latest`, so an older run is
+    // never read as this one's result.
+    let stop = |message: String| {
+        let removed = match remove_latest(&root.join("latest")) {
+            Ok(()) => String::from("latest was removed"),
+            Err(error) => error,
+        };
+        eprintln!("vm-test: {message} ({removed})");
+        ExitCode::FAILURE
+    };
     if selection.run.is_empty() {
         let ids: Vec<&str> = selection.not_implemented.iter().map(|entry| entry.id).collect();
-        eprintln!(
-            "vm-test: nothing to run: {} not implemented yet. Nothing was changed.",
+        return stop(format!(
+            "nothing to run: {} not implemented yet. Nothing was changed.",
             ids.join(", ")
-        );
-        return ExitCode::FAILURE;
+        ));
     }
     let config = match config::load(config_path) {
         Ok(config) => config,
-        Err(error) => {
-            eprintln!("vm-test: {error}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return stop(error.to_string()),
     };
-    let host = RealHost { started: Instant::now() };
-    let root = vm_build::workspace_root().join("target").join("vm-results");
-    let dir = match create_run_dir(&root, host.utc_ms()) {
+    let started = Instant::now();
+    let now_ms = RealHost { started, log: PathBuf::new() }.utc_ms();
+    let dir = match create_run_dir(&root, now_ms) {
         Ok(dir) => dir,
-        Err(error) => {
-            eprintln!("vm-test: {error}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return stop(error),
     };
+    let host = RealHost { started, log: dir.join("powershell.log") };
     let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
     let powershell = WindowsPowerShell::new();
     let recorder = Recorder::new(&powershell, dir.join("powershell.log"));

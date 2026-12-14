@@ -72,10 +72,10 @@ cargo xtask vm-test --filter <test-id>
   restores nothing unless it passes. The VM name, addresses and credential name come from
   `xtask.toml`. The suite needs Hyper-V Administrators on the host.
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last. Failures exit non-zero.
-- Read `target/vm-results/latest/summary.json`: `suite`, `filter`, `started_at`, `ended_at`,
-  `windows_build`, `result`, `reason`, `steps`, and `tests[]` with `id`, `result`, `duration_s`,
-  `message` and `artefacts`, paths relative to the run folder. Open them to diagnose a failure.
-  Retries follow §12's flake policy.
+- `latest/summary.json` (§12) holds `schema_version`, `suite`, `filter`, `started_at`, `ended_at`,
+  `duration_s`, `result`, `reason`, `windows_build`, `vm`, `warnings`, `steps[]`, `artefacts` and
+  `tests[]` (`id`, `result`, `duration_s`, `message`, `artefacts`: paths relative to the run
+  folder; open them to diagnose a failure). The harness does not retry; retry once by hand (§12).
 
 ## Safety rules
 

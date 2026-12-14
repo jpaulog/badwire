@@ -290,7 +290,7 @@ mod tests {
             let mut command = Command::new(windows_powershell());
             command.args(powershell_args()).arg(crate::powershell::encode_command(&script));
             let started = Instant::now();
-            let ran = run_bounded(&mut command, Duration::from_secs(6), 1024).unwrap();
+            let ran = run_bounded(&mut command, Duration::from_secs(15), 1024).unwrap();
             assert_eq!(ran.ended, Ended::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(60));
             let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();

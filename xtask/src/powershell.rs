@@ -440,7 +440,10 @@ impl Runner for Recorder<'_> {
             Err(_) => 0,
         };
         let outcome = match &ran.result {
-            Ok(_) => String::from("ok"),
+            Ok(stdout) => match script_error(stdout) {
+                Some(message) => format!("script error: {message}"),
+                None => String::from("ok"),
+            },
             Err(error) => format!("error: {error}"),
         };
         let entry = format!(
@@ -457,6 +460,17 @@ impl Runner for Recorder<'_> {
         }
         ran
     }
+}
+
+/// The message of an envelope that reports a caught error, for the log.
+fn script_error(stdout: &str) -> Option<String> {
+    let text = stdout.trim_start_matches('\u{feff}').trim();
+    let envelope: serde_json::Value = serde_json::from_str(text).ok()?;
+    if envelope.get("ok").and_then(serde_json::Value::as_bool) != Some(false) {
+        return None;
+    }
+    let message = envelope.pointer("/error/message").and_then(serde_json::Value::as_str);
+    Some(message.unwrap_or("(no message)").to_owned())
 }
 
 #[cfg(test)]
@@ -592,6 +606,10 @@ mod tests {
             fn run_keeping_stderr(&self, script: &Script) -> Ran {
                 let result = if script.name == "slow" {
                     Err(RunError::TimedOut { after: script.timeout })
+                } else if script.name == "thrown" {
+                    Ok(String::from(
+                        r#"{"ok": false, "result": null, "error": {"message": "no such checkpoint"}}"#,
+                    ))
                 } else {
                     Ok(String::from("{}"))
                 };
@@ -610,6 +628,9 @@ mod tests {
         let mut slow = script("x");
         slow.name = "slow";
         assert!(recorder.run(&slow).is_err());
+        let mut thrown = script("x");
+        thrown.name = "thrown";
+        assert!(recorder.run(&thrown).is_ok());
         let text = std::fs::read_to_string(&log).unwrap();
         let _ = std::fs::remove_file(&log);
         assert!(
@@ -617,6 +638,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("=== call 2: slow (limit 30 s, took 1.5 s): error: no answer within 30 s\nwarning from slow"), "{text}");
+        assert!(
+            text.contains("thrown (limit 30 s, took 1.5 s): script error: no such checkpoint\n")
+        );
     }
 
     #[test]

@@ -89,7 +89,9 @@ impl Runner for FakeRunner {
             Some(Answer::Ping { offset_ms, elevated }) => {
                 advance(Duration::from_secs(1));
                 let host_ms = BASE_MS + i64::try_from(self.clock.get().as_millis()).unwrap();
-                let value = ping(host_ms + offset_ms, elevated);
+                let mut value = ping(host_ms + offset_ms, elevated);
+                value["host_before_ms"] = json!(host_ms - 20);
+                value["host_after_ms"] = json!(host_ms + 20);
                 Ok(json!({ "ok": true, "result": value, "error": null }).to_string())
             }
             Some(Answer::Throw(message)) => {
@@ -241,7 +243,7 @@ fn guest_results(result: &str) -> String {
 
 fn ping(utc_ms: i64, elevated: bool) -> Value {
     json!({ "computer": "WIN11", "build": "26100", "user": "WIN11\\tester",
-        "elevated": elevated, "utc_ms": utc_ms })
+        "elevated": elevated, "utc_ms": utc_ms, "host_before_ms": utc_ms, "host_after_ms": utc_ms })
 }
 
 fn hashes() -> Value {
@@ -667,8 +669,9 @@ fn a_guest_clock_that_stays_behind_fails_after_the_clock_deadline() {
     bench.runner.set("ping", vec![Answer::Ping { offset_ms: -3_600_000, elevated: true }]);
     let summary = bench.smoke();
     let reason = summary.reason.as_deref().unwrap();
-    assert!(reason.starts_with("the guest's clock is 3599.0 s behind"), "{reason}");
-    assert!(reason.contains("s behind the host's after 120 s"), "{reason}");
+    assert!(reason.starts_with("the guest's clock is 3600.0 s behind the host's"), "{reason}");
+    assert!(reason.contains("(at most 3600.0 s off counting the call's round trip)"), "{reason}");
+    assert!(reason.contains("after 120 s of waiting"), "{reason}");
     assert!(reason.contains("The harness never sets a clock"), "{reason}");
     assert_eq!(bench.runner.count("prepare"), 0);
     for script in bench.runner.calls.borrow().iter() {
@@ -691,16 +694,40 @@ fn a_guest_clock_that_catches_up_passes() {
     );
     let summary = bench.smoke();
     assert!(summary.passed(), "{:?}", summary.reason);
-    assert!(step(&summary, "clock").detail.starts_with("the guest's clock is within"));
+    let detail = &step(&summary, "clock").detail;
+    assert!(detail.starts_with("the guest's clock is 1500 ms from the host's, at most 1520 ms"));
 }
 
 #[test]
-fn clock_offsets_are_measured_outside_the_host_readings() {
-    assert_eq!(clock_offset(1000, 3000, 2000), 0);
-    assert_eq!(clock_offset(1000, 3000, 1000), 0);
-    assert_eq!(clock_offset(1000, 3000, 400), -600);
-    assert_eq!(clock_offset(1000, 3000, 3500), 500);
-    assert_eq!(clock_offset(i64::MIN + 1, 0, i64::MIN), -1);
+fn a_slow_round_trip_cannot_pass_the_clock_check() {
+    let bench = Bench::healthy();
+    // The guest's reading falls between the host's, but the call took 5 s, so the guest's
+    // clock may be up to 2.5 s off: more than the tolerance.
+    bench.runner.json(
+        "ping",
+        json!({ "computer": "WIN11", "build": "26100", "user": "WIN11\\tester",
+            "elevated": true, "utc_ms": BASE_MS + 2_500, "host_before_ms": BASE_MS,
+            "host_after_ms": BASE_MS + 5_000 }),
+    );
+    let summary = bench.smoke();
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.starts_with("the guest's clock is 0.0 s ahead of the host's (at most 2.5 s"));
+}
+
+#[test]
+fn clock_readings_bound_the_offset_by_the_round_trip() {
+    let reading = |before, after, guest| {
+        let r = clock_reading(before, after, guest);
+        (r.estimate_ms, r.worst_ms)
+    };
+    assert_eq!(reading(1000, 3000, 2000), (0, 1000));
+    assert_eq!(reading(1000, 1000, 1000), (0, 0));
+    assert_eq!(reading(1000, 3000, 400), (-1600, 2600));
+    assert_eq!(reading(1000, 3000, 3500), (1500, 2500));
+    assert_eq!(reading(3000, 1000, 3500), (1500, 2500), "readings out of order");
+    // Extreme values from a broken guest saturate instead of overflowing or panicking.
+    assert_eq!(reading(0, 0, i64::MIN), (i64::MIN, 9_223_372_036_854_775_808));
+    assert_eq!(reading(i64::MIN, i64::MAX, 0).1, 9_223_372_036_854_775_808);
 }
 
 #[test]
@@ -738,12 +765,16 @@ fn a_vm_that_stops_answering_during_the_tests_is_restored_by_the_watchdog() {
     let summary = bench.smoke();
     let reason = summary.reason.as_deref().unwrap();
     assert!(
-        reason.starts_with(
-            "the VM gave no answer for 60 s (polling the VM gave no answer within 60 s)"
+        reason.starts_with("the VM stopped answering (polling the VM gave no answer within 60 s)"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with(
+            "the checkpoint 'clean' was restored and the VM left Saved: start it (Start-VM) \
+             before the next run"
         ),
         "{reason}"
     );
-    assert!(reason.ends_with("the checkpoint 'clean' was restored"), "{reason}");
     assert_eq!(bench.runner.count("restore"), 2);
     assert_eq!(bench.runner.count("collect"), 0);
     assert_eq!(step(&summary, "watchdog").result, StepResult::Ok);
@@ -761,7 +792,7 @@ fn poll_errors_for_longer_than_the_watchdog_also_restore() {
         ],
     );
     let summary = bench.smoke();
-    assert!(summary.reason.as_deref().unwrap().starts_with("the VM gave no answer for 60 s"));
+    assert!(summary.reason.as_deref().unwrap().starts_with("the VM stopped answering"));
     assert_eq!(bench.runner.count("restore"), 2);
     // Errors were retried every 10 s until 60 s had passed since the last answer.
     assert!(bench.runner.count("poll") >= 5, "{}", bench.runner.count("poll"));
@@ -907,6 +938,7 @@ fn an_echo_server_that_never_announces_is_an_error() {
     assert_eq!(test.result, TestResult::Error);
     assert!(test.message.as_deref().unwrap().contains("did not announce its address within 30 s"));
     assert!(bench.host.probe_calls.borrow().is_empty());
+    assert_eq!(bench.runner.count("stop"), 1, "the echo server is stopped before collect");
 }
 
 #[test]
@@ -1005,4 +1037,209 @@ fn latest_is_a_junction_that_is_replaced_without_touching_its_target() {
     );
     let _ = fs::remove_dir(&latest);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_failed_step_fails_the_run_even_when_the_results_say_passed() {
+    // The binary crashed on its way out, after writing results that say passed.
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "-1073741819" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    let summary = bench.smoke();
+    assert_eq!(smoke_test(&summary).result, TestResult::Passed);
+    assert_eq!(step(&summary, "run").result, StepResult::Failed);
+    assert!(!summary.passed());
+
+    // The collection copied passing results, then failed.
+    let bench = Bench::healthy();
+    bench.runner.set("collect", vec![Answer::Throw("Access is denied.")]);
+    let summary = bench.smoke();
+    assert_eq!(smoke_test(&summary).result, TestResult::Passed);
+    assert_eq!(step(&summary, "collect").result, StepResult::Failed);
+    assert!(!summary.passed());
+}
+
+#[test]
+fn an_implemented_test_the_guest_skipped_is_an_error() {
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        guest_results("skipped"),
+    );
+    let summary = bench.smoke();
+    let test = smoke_test(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().starts_with("badwire-vmtests skipped it"));
+    assert!(!summary.passed());
+}
+
+#[test]
+fn guest_artefacts_must_stay_in_the_results_folder() {
+    assert_eq!(
+        guest_artefacts(&[String::from("T-SMOKE-1/a.json"), String::from("T-SMOKE-1\\b.txt")]),
+        Ok(vec![String::from("vm/T-SMOKE-1/a.json"), String::from("vm/T-SMOKE-1/b.txt")])
+    );
+    for bad in ["../x", "a/../../x", "/etc/x", "C:\\x", "\\\\server\\share", "a//b", "./a", ""] {
+        assert!(guest_artefacts(&[String::from(bad)]).is_err(), "{bad:?}");
+    }
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        guest_results("passed").replace("T-SMOKE-1/loopback-tcp.json", "../../secret"),
+    );
+    let summary = bench.smoke();
+    assert_eq!(smoke_test(&summary).result, TestResult::Error);
+}
+
+#[test]
+fn results_of_another_schema_are_errors() {
+    let bench = Bench::healthy();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes(
+        "collect",
+        bench.dir.join("vm").join("results.json"),
+        guest_results("passed").replace("\"schema_version\":1", "\"schema_version\":2"),
+    );
+    let summary = bench.smoke();
+    let message = smoke_test(&summary).message.clone().unwrap();
+    assert!(message.starts_with("vm/results.json has schema_version 2, expected 1"), "{message}");
+}
+
+#[test]
+fn a_vm_that_stops_answering_after_another_failure_is_still_restored() {
+    // The tests hang past the suite limit, then the VM stops answering during the collection.
+    let bench = Bench::healthy();
+    bench.runner.set("poll", vec![Answer::Json(json!({ "alive": true, "exit_code": null }))]);
+    bench.runner.set(
+        "collect",
+        vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(300) })],
+    );
+    let summary = bench.smoke();
+    assert_eq!(bench.runner.count("restore"), 2, "the watchdog restored the VM");
+    assert!(summary.reason.as_deref().unwrap().starts_with("the VM stopped answering"));
+
+    // The VM stops answering when the harness stops the hung tests.
+    let bench = Bench::healthy();
+    bench.runner.set("poll", vec![Answer::Json(json!({ "alive": true, "exit_code": null }))]);
+    bench
+        .runner
+        .set("stop", vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })]);
+    let summary = bench.smoke();
+    assert_eq!(bench.runner.count("restore"), 2, "the watchdog restored the VM");
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.contains("stopping it got no answer"), "{reason}");
+}
+
+#[test]
+fn a_copy_that_gets_no_answer_starts_the_watchdog() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "prepare",
+        vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(300) })],
+    );
+    let summary = bench.smoke();
+    assert_eq!(bench.runner.count("restore"), 2);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(
+            "the VM stopped answering (copying the binaries gave no answer within 300 s)"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_watchdog_restore_that_fails_is_reported() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "restore",
+        vec![
+            Answer::Json(json!({ "state_before": "Running", "turned_off": true,
+                "state": "Saved", "automatic_checkpoints": false })),
+            Answer::Throw("The operation failed."),
+        ],
+    );
+    bench
+        .runner
+        .set("poll", vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })]);
+    let summary = bench.smoke();
+    assert_eq!(step(&summary, "watchdog").result, StepResult::Failed);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.ends_with("and restoring the checkpoint 'clean' failed too: The operation failed."),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_restore_that_times_out_or_a_start_that_fails_stops_the_run() {
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "restore",
+        vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(300) })],
+    );
+    let summary = bench.smoke();
+    assert_eq!(summary.reason.as_deref(), Some("restoring 'clean' failed: no answer within 300 s"));
+    assert_eq!(bench.runner.count("restore"), 1);
+    assert_eq!(bench.runner.count("start"), 0);
+
+    let bench = Bench::healthy();
+    bench.runner.set("start", vec![Answer::Throw("The virtual machine could not be started.")]);
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("starting the VM failed: The virtual machine could not be started.")
+    );
+    assert_eq!(bench.runner.count("ping"), 0);
+
+    let bench = Bench::healthy();
+    bench.runner.json("start", json!({ "state": "Paused" }));
+    let summary = bench.smoke();
+    assert_eq!(summary.reason.as_deref(), Some("Start-VM left the VM Paused"));
+}
+
+#[test]
+fn a_firewall_rule_that_cannot_be_added_stops_the_run() {
+    let bench = Bench::healthy();
+    bench.runner.set("firewall", vec![Answer::Throw("Access is denied.")]);
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("adding the firewall rule failed: Access is denied.")
+    );
+    assert_eq!(bench.runner.count("launch"), 0);
+
+    let bench = Bench::healthy();
+    bench.runner.json(
+        "firewall",
+        json!({ "name": "badwire-test-probe-from-host", "enabled": "False", "profiles": [] }),
+    );
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref(),
+        Some("the rule badwire-test-probe-from-host reads Enabled False")
+    );
+}
+
+#[test]
+fn a_run_whose_files_cannot_be_written_fails_and_clears_latest() {
+    let bench = Bench::healthy();
+    let mut summary = bench.smoke();
+    assert!(summary.passed());
+    fs::create_dir_all(bench.root.join("latest")).unwrap();
+    let missing = bench.root.join("no-such-run");
+    let latest = finish(&bench.host, &bench.root, &missing, &mut summary);
+    assert!(!summary.passed());
+    assert!(summary.reason.as_deref().unwrap().starts_with("junit.xml could not be written"));
+    assert!(latest.starts_with("latest was removed"), "{latest}");
+    assert!(!bench.root.join("latest").exists());
 }

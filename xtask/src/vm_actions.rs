@@ -72,6 +72,10 @@ pub(crate) struct PingReport {
     pub(crate) elevated: bool,
     /// The guest's clock, in milliseconds since the Unix epoch, UTC.
     pub(crate) utc_ms: i64,
+    /// The host's clock just before the call into the open session, likewise.
+    pub(crate) host_before_ms: i64,
+    /// The host's clock just after it.
+    pub(crate) host_after_ms: i64,
 }
 
 /// A file's name and SHA-256 hash.
@@ -162,9 +166,10 @@ pub(crate) struct Linked {
     pub(crate) link: String,
 }
 
-/// Restores the checkpoint named `checkpoint` of the VM with ID `vm_id`, turning the VM off
-/// first if it runs or is paused (its state is discarded by the restore anyway). The checkpoint
-/// is found by listing and comparing names, never by a wildcard pattern.
+/// Restores the checkpoint named `checkpoint` of the VM with ID `vm_id`. The one checkpoint of
+/// that name is found first, by listing and comparing names, never by a wildcard pattern; only
+/// then is the VM turned off if it runs or is paused (the restore discards its state anyway), so
+/// a missing checkpoint leaves the VM as it was.
 pub(crate) fn restore(vm_id: &str, checkpoint: &str) -> Script {
     let body = format!(
         r#"Import-Module -Name 'Hyper-V'
@@ -173,14 +178,14 @@ $before = [string]$vm.State
 if (@('Running', 'Paused', 'Off', 'Saved') -notcontains $before) {{
     throw ('The VM is ' + $before + '; run vm-test again when it is Running, Off or Saved.')
 }}
+$name = {checkpoint}
+$matching = @(foreach ($snapshot in @(Get-VMSnapshot -VM $vm)) {{ if ($snapshot.Name -eq $name) {{ $snapshot }} }})
+if ($matching.Count -ne 1) {{ throw ('Expected one checkpoint named ' + $name + ', found ' + $matching.Count + '; the VM was left as it was.') }}
 $turnedOff = $false
 if ($before -eq 'Running' -or $before -eq 'Paused') {{
     Stop-VM -VM $vm -TurnOff -Force -Confirm:$false
     $turnedOff = $true
 }}
-$name = {checkpoint}
-$matching = @(foreach ($snapshot in @(Get-VMSnapshot -VM $vm)) {{ if ($snapshot.Name -eq $name) {{ $snapshot }} }})
-if ($matching.Count -ne 1) {{ throw ('Expected one checkpoint named ' + $name + ', found ' + $matching.Count + '.') }}
 Restore-VMCheckpoint -VMSnapshot $matching[0] -Confirm:$false
 $vm = Get-VM -Id ([guid]{id})
 [pscustomobject]@{{
@@ -245,19 +250,45 @@ $answer"#,
     Script { name, body, timeout }
 }
 
-/// Asks the guest for its name, build, account, elevation and clock.
+/// Asks the guest for its name, build, account, elevation and clock. The host reads its own
+/// clock just before and after one call into an already open session, so the session's setup
+/// does not widen the interval the guest's reading falls in.
 pub(crate) fn ping(vm_id: &str, target: &str) -> Script {
-    let inner = r#"$os = Get-CimInstance -ClassName Win32_OperatingSystem
-$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object System.Security.Principal.WindowsPrincipal $identity
-[pscustomobject]@{
-    computer = [string]$env:COMPUTERNAME
-    build = [string]$os.BuildNumber
-    user = [string]$identity.Name
-    elevated = [bool]$principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
-    utc_ms = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
-}"#;
-    guest("ping", vm_id, target, &[], inner, DIRECT_TIMEOUT)
+    let body = format!(
+        r#"{credential}$session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
+$credential = $null
+try {{
+    $before = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $answer = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {{
+        $ErrorActionPreference = 'Stop'
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal $identity
+        [pscustomobject]@{{
+            computer = [string]$env:COMPUTERNAME
+            build = [string]$os.BuildNumber
+            user = [string]$identity.Name
+            elevated = [bool]$principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+            utc_ms = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        }}
+    }}
+    $after = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+}} finally {{
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+}}
+[pscustomobject]@{{
+    computer = [string]$answer.computer
+    build = [string]$answer.build
+    user = [string]$answer.user
+    elevated = [bool]$answer.elevated
+    utc_ms = [long]$answer.utc_ms
+    host_before_ms = [long]$before
+    host_after_ms = [long]$after
+}}"#,
+        credential = guest_credential(target),
+        id = quote(vm_id),
+    );
+    Script { name: "ping", body, timeout: DIRECT_TIMEOUT }
 }
 
 /// Empties the guest's harness folder, copies `files` from the host into its bin folder, and
@@ -364,6 +395,11 @@ impl Launch {
             {
                 return Err(format!("{value:?} cannot be passed safely to cmd.exe"));
             }
+        }
+        // Arguments are joined unquoted, so a space would split one into two.
+        if let Some(value) = self.arguments.iter().find(|value| value.contains(char::is_whitespace))
+        {
+            return Err(format!("the argument {value:?} contains white space"));
         }
         // /s: strip only the outer quotes. /v:on: !errorlevel! is read when echo runs.
         Ok(format!(
@@ -528,7 +564,10 @@ mod tests {
 
     #[test]
     fn a_value_cmd_would_interpret_is_refused() {
-        for bad in ["a&calc", "a|b", "%PATH%", "!x!", "a\"b", "a^b", "a>b", "(x)", "", "a\nb"] {
+        for bad in [
+            "a&calc", "a|b", "%PATH%", "!x!", "a\"b", "a^b", "a>b", "(x)", "", "a\nb", "a b",
+            "a\tb",
+        ] {
             let mut launch = sample_launch();
             launch.arguments.push(bad.into());
             assert!(launch.cmd_arguments().is_err(), "{bad:?}");
@@ -573,6 +612,10 @@ mod tests {
         assert!(script.body.contains("$name = 'it''s'"));
         assert!(script.body.contains("if ($snapshot.Name -eq $name)"));
         assert!(!script.body.contains("-Name $name"));
+        // The checkpoint is confirmed before the VM is turned off.
+        let found = script.body.find("$matching.Count -ne 1").unwrap();
+        let turned_off = script.body.find("Stop-VM").unwrap();
+        assert!(found < turned_off);
         let start = start(VM_ID);
         assert!(start.body.contains("if ($vm.AutomaticCheckpointsEnabled)"));
         for script in [restore(VM_ID, "clean"), start] {
