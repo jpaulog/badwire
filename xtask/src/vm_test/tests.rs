@@ -1842,3 +1842,187 @@ fn a_latest_that_cannot_be_removed_when_the_run_opens_is_logged_and_listed() {
     let log = fs::read_to_string(bench.dir.join("harness.log")).unwrap();
     assert!(log.contains(&stale), "{log}");
 }
+
+/// The warnings in a `summary.json` on disk.
+fn warnings_in(path: &Path) -> Vec<String> {
+    let value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    value["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn a_stale_latest_replaced_at_the_end_drops_its_warning() {
+    // `latest` cannot be removed as the run opens, but can be when the run finishes: the
+    // `latest` that now shows this run must not call itself stale.
+    let bench = Bench::healthy();
+    older_latest(&bench.root);
+    bench.host.remove_fails.set(true);
+    let (_, stale) = open_run(&bench.host, &bench.root, BASE_MS).unwrap();
+    let stale = stale.unwrap();
+    let mut summary = bench.run_with(Some(Suite::Smoke), None, Some(&stale));
+    bench.host.remove_fails.set(false);
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(latest.ends_with("(copy)"), "{latest}");
+    for path in [bench.root.join("latest").join("summary.json"), bench.dir.join("summary.json")] {
+        let warnings = warnings_in(&path);
+        assert!(!warnings.iter().any(|w| w.contains("STALE")), "{}: {warnings:?}", path.display());
+        assert!(
+            warnings.iter().any(|w| w.starts_with(
+                "latest could not be removed when the run opened (see harness.log); it was \
+                 replaced when the run finished and shows this run"
+            )),
+            "{}: {warnings:?}",
+            path.display()
+        );
+    }
+    assert!(!summary.warnings.iter().any(|w| w.contains("STALE")), "{:?}", summary.warnings);
+
+    // When the end cannot replace it either, the warning stays, in the run's own summary.json.
+    let bench = Bench::healthy();
+    older_latest(&bench.root);
+    bench.host.remove_fails.set(true);
+    let (_, stale) = open_run(&bench.host, &bench.root, BASE_MS).unwrap();
+    let stale = stale.unwrap();
+    let mut summary = bench.run_with(Some(Suite::Smoke), None, Some(&stale));
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(latest.starts_with("latest is STALE: "), "{latest}");
+    assert!(warnings_in(&bench.dir.join("summary.json")).contains(&stale));
+    assert!(summary.warnings.contains(&stale));
+
+    // A `latest` that is made at the end but removed again because it could not be finished:
+    // there is no `latest`, and the run's own summary.json keeps the warning as it was.
+    let bench = Bench::healthy();
+    older_latest(&bench.root);
+    bench.host.remove_fails.set(true);
+    let (_, stale) = open_run(&bench.host, &bench.root, BASE_MS).unwrap();
+    let stale = stale.unwrap();
+    let mut summary = bench.run_with(Some(Suite::Smoke), None, Some(&stale));
+    bench.host.remove_fails.set(false);
+    bench.host.link_fails.set(true);
+    let latest = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(latest.starts_with("there is no latest"), "{latest}");
+    assert!(warnings_in(&bench.dir.join("summary.json")).contains(&stale));
+}
+
+/// The test cases of a `junit.xml`, as (name, the element inside it if any, its message).
+fn junit_cases(dir: &Path) -> (String, Vec<String>) {
+    let xml = fs::read_to_string(dir.join("junit.xml")).unwrap();
+    let names = xml
+        .split("<testcase ")
+        .skip(1)
+        .map(|case| case.split(" name=\"").nth(1).unwrap().split('"').next().unwrap().to_owned())
+        .collect();
+    (xml, names)
+}
+
+#[test]
+fn a_run_that_fails_outside_its_verdicts_fails_in_junit_too() {
+    // Only `result_problems` fail it: the one test passed.
+    let bench = Bench::healthy();
+    collects(&bench, guest_document(json!(false), &[("T-SMOKE-1", "passed")]));
+    let mut summary = bench.smoke();
+    assert_eq!(smoke_test(&summary).result, TestResult::Passed);
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let (xml, names) = junit_cases(&bench.dir);
+    assert_eq!(names, ["T-SMOKE-1", "harness"], "{xml}");
+    assert!(xml.contains("tests=\"2\" failures=\"0\" errors=\"1\""), "{xml}");
+    assert!(
+        xml.contains("<error message=\"badwire-vmtests ran without elevation (vm/results.json"),
+        "{xml}"
+    );
+    // summary.json lists the tests alone; the extra case is junit.xml's.
+    assert_eq!(summary.tests.len(), 1);
+
+    // A step failed with no reason (badwire-vmtests crashed after writing results in which the
+    // test passed): junit.xml names the step.
+    let bench = Bench::healthy();
+    bench.runner.set(
+        "poll",
+        vec![
+            Answer::Json(json!({ "alive": false, "exit_code": "-1073741819" })),
+            Answer::Json(json!({ "alive": false, "exit_code": "0" })),
+        ],
+    );
+    let mut summary = bench.smoke();
+    assert!(!summary.passed());
+    assert_eq!(summary.reason, None);
+    assert_eq!(smoke_test(&summary).result, TestResult::Passed);
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let (xml, names) = junit_cases(&bench.dir);
+    assert_eq!(names, ["T-SMOKE-1", "harness"], "{xml}");
+    assert!(
+        xml.contains(
+            "<error message=\"the step run failed: badwire-vmtests exited with -1073741819"
+        ),
+        "{xml}"
+    );
+
+    // A failed test already fails junit.xml: no extra case, even with a reason.
+    let bench = Bench::healthy();
+    collects(&bench, guest_document(json!(false), &[("T-SMOKE-1", "failed")]));
+    let mut summary = bench.smoke();
+    assert!(summary.reason.is_some());
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert_eq!(junit_cases(&bench.dir).1, ["T-SMOKE-1"]);
+
+    // A run that passed has none either.
+    let bench = Bench::healthy();
+    let mut summary = bench.smoke();
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let (xml, names) = junit_cases(&bench.dir);
+    assert_eq!(names, ["T-SMOKE-1"]);
+    assert!(xml.contains("failures=\"0\" errors=\"0\""), "{xml}");
+}
+
+#[test]
+fn files_from_before_the_tests_are_copied_but_not_listed_as_artefacts() {
+    // The session is not elevated: the run stops before the copy, which empties the guest's
+    // folders, so what the collection finds there comes from the checkpoint.
+    let bench = Bench::healthy();
+    bench.runner.set("ping", vec![Answer::Ping { offset_ms: 0, elevated: false }]);
+    let vm = bench.dir.join("vm");
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.writes("collect", vm.join("results.json"), guest_results("passed"));
+    bench.runner.writes("collect", vm.join("vmtests.stdout.txt"), String::from("old"));
+    bench.runner.writes("collect", vm.join("junit.xml"), String::from("<old/>"));
+    bench.runner.writes("collect", vm.join("eventlog.json"), String::from("[]"));
+    bench
+        .runner
+        .json("collect", json!({ "events": 0, "files": ["results.json", "eventlog.json"] }));
+    let mut summary = bench.smoke();
+    assert!(!summary.passed());
+    let collect = step(&summary, "collect");
+    assert_eq!(collect.result, StepResult::Ok);
+    assert!(
+        collect.detail.contains(
+            "the tests did not start, so any file in vm/ other than eventlog.json predates them"
+        ),
+        "{}",
+        collect.detail
+    );
+    // The old results are no verdict.
+    assert_eq!(smoke_test(&summary).result, TestResult::Error);
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(
+        summary.artefacts.contains(&String::from("vm/eventlog.json")),
+        "{:?}",
+        summary.artefacts
+    );
+    for name in ["vm/results.json", "vm/vmtests.stdout.txt", "vm/junit.xml"] {
+        assert!(vm.join(name.trim_start_matches("vm/")).is_file(), "{name} is kept as evidence");
+        assert!(
+            !summary.artefacts.contains(&String::from(name)),
+            "{name}: {:?}",
+            summary.artefacts
+        );
+    }
+
+    // Once the tests started, the guest's files are the run's own.
+    let bench = Bench::healthy();
+    bench.runner.writes("collect", bench.dir.join("vm").join("eventlog.json"), String::from("[]"));
+    let mut summary = bench.smoke();
+    assert!(!step(&summary, "collect").detail.contains("predates"));
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    for name in ["vm/results.json", "vm/eventlog.json"] {
+        assert!(summary.artefacts.contains(&String::from(name)), "{name}: {:?}", summary.artefacts);
+    }
+}

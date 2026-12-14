@@ -232,7 +232,8 @@ pub(crate) struct Summary {
     /// The VM and checkpoint.
     pub(crate) vm: VmSummary,
     /// The warnings of the setup checks, after the `latest is STALE` message when `latest` could
-    /// not be removed as the run opened.
+    /// not be removed as the run opened. [`finish`] replaces that message with
+    /// [`STALE_REPLACED`] when it then makes `latest` show this run.
     pub(crate) warnings: Vec<String>,
     /// The steps, in order.
     pub(crate) steps: Vec<Step>,
@@ -240,7 +241,21 @@ pub(crate) struct Summary {
     pub(crate) tests: Vec<TestReport>,
     /// The run's own files, relative to the run folder.
     pub(crate) artefacts: Vec<String>,
+    /// `badwire-vmtests` was started in the guest, so what the collection copied from the
+    /// guest's results folder is this run's. Not part of `summary.json`.
+    #[serde(skip)]
+    pub(crate) tests_started: bool,
 }
+
+/// How a `latest is STALE` warning starts.
+const STALE_PREFIX: &str = "latest is STALE: ";
+
+/// What replaces the open-time `latest is STALE` warning once the run made `latest` show itself.
+pub(crate) const STALE_REPLACED: &str = "latest could not be removed when the run opened (see \
+     harness.log); it was replaced when the run finished and shows this run";
+
+/// The name of the extra test case in `junit.xml` that carries a failure outside the verdicts.
+pub(crate) const HARNESS_CASE: &str = "harness";
 
 impl Summary {
     /// True if the run passed.
@@ -390,6 +405,7 @@ pub(crate) fn run(
         steps: run.steps,
         tests,
         artefacts: Vec::new(),
+        tests_started: run.tests_started,
     }
 }
 
@@ -1220,8 +1236,18 @@ impl Run<'_> {
         );
         match self.guest::<Collected>("collecting the results", &script) {
             Ok(collected) => {
+                // Before the tests start, the guest's results folder holds nothing of this run
+                // but the Event Log export: it may come from the checkpoint. It is kept as
+                // evidence and not listed as the run's artefacts (see `finish`).
+                let before = if self.tests_started {
+                    ""
+                } else {
+                    "; the tests did not start, so any file in vm/ other than eventlog.json \
+                     predates them (it may come from the checkpoint) and is not listed as an \
+                     artefact"
+                };
                 let detail = format!(
-                    "{} files copied to vm/, {} Event Log entries since the restore",
+                    "{} files copied to vm/, {} Event Log entries since the restore{before}",
                     collected.files.len(),
                     collected.events
                 );
@@ -1548,20 +1574,57 @@ pub(crate) fn open_run(
 /// The message for a `latest` that does not show this run and could not be removed.
 fn stale_latest(root: &Path, why: &str) -> String {
     format!(
-        "latest is STALE: {} shows an older run or part of one, not this run; do not read it as \
+        "{STALE_PREFIX}{} shows an older run or part of one, not this run; do not read it as \
          this run's result ({why})",
         root.join("latest").display()
     )
 }
 
-/// Writes `summary.json` and the merged `junit.xml`, lists the run's own files, and points
-/// `latest` at the run. Returns what became of `latest`, as found afterwards: how it was made;
-/// or that there is none, when it could not be made or the run's files could not be written;
-/// or that it is stale, when it then could not be removed either. If either file cannot be
-/// written, the run fails, saying so, and `latest` is not pointed at it.
+/// The test cases of `junit.xml`: `summary`'s tests and, when the run failed although none of
+/// them failed or ended in an error, one more, [`HARNESS_CASE`], as an error that carries the
+/// run's `reason`, or the failed steps when there is none. A CI system that reads only
+/// `junit.xml` then sees the failure too. `summary.json` lists the tests alone.
+pub(crate) fn junit_cases(summary: &Summary) -> Vec<TestReport> {
+    let mut cases = summary.tests.clone();
+    let any_failed = summary.tests.iter().any(|test| test.result.is_failure());
+    if summary.passed() || any_failed {
+        return cases;
+    }
+    let message = summary.reason.clone().unwrap_or_else(|| {
+        let steps: Vec<String> = summary
+            .steps
+            .iter()
+            .filter(|step| step.result == StepResult::Failed)
+            .map(|step| format!("the step {} failed: {}", step.name, step.detail))
+            .collect();
+        if steps.is_empty() { String::from("the run failed") } else { steps.join("; ") }
+    });
+    cases.push(TestReport {
+        id: HARNESS_CASE.to_owned(),
+        result: TestResult::Error,
+        duration_s: 0.0,
+        message: Some(message),
+        artefacts: vec![String::from("summary.json"), String::from("harness.log")],
+    });
+    cases
+}
+
+/// Writes `summary.json` and the merged `junit.xml` ([`junit_cases`]), lists the run's own
+/// files, and points `latest` at the run. Returns what became of `latest`, as found afterwards:
+/// how it was made; or that there is none, when it could not be made or the run's files could
+/// not be written; or that it is stale, when it then could not be removed either. If either
+/// file cannot be written, the run fails, saying so, and `latest` is not pointed at it.
+///
+/// The guest's files under `vm/` are listed only if the tests started; before that, the
+/// guest's results folder may hold files from the checkpoint, and only `vm/eventlog.json` is
+/// the run's.
+///
+/// A `latest is STALE` warning from the run's opening is replaced by [`STALE_REPLACED`] in the
+/// `summary.json` that `latest` is made from; if `latest` then cannot be made, the warning is
+/// put back and `summary.json` written again.
 pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Summary) -> String {
     let suite = summary.suite.clone().unwrap_or_else(|| String::from("filter"));
-    let junit = fs::write(dir.join("junit.xml"), report::junit(&suite, &summary.tests))
+    let junit = fs::write(dir.join("junit.xml"), report::junit(&suite, &junit_cases(summary)))
         .map_err(|error| format!("junit.xml could not be written: {error}"));
     let candidates = [
         "summary.json",
@@ -1576,18 +1639,31 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
         "vm/junit.xml",
         "vm/results.json",
     ];
+    let tests_started = summary.tests_started;
     summary.artefacts = candidates
         .iter()
+        .filter(|name| tests_started || !name.starts_with("vm/") || **name == "vm/eventlog.json")
         .filter(|name| **name == "summary.json" || dir.join(name).is_file())
         .map(|name| (*name).to_owned())
         .collect();
-    let written = junit.and_then(|()| {
+    // The warning goes before `latest` is made from this summary.json, and comes back if not.
+    let stale = summary.warnings.iter().position(|warning| warning.starts_with(STALE_PREFIX));
+    let stale = stale
+        .map(|at| (at, std::mem::replace(&mut summary.warnings[at], STALE_REPLACED.to_owned())));
+    let write_summary = |summary: &Summary| {
         let text = serde_json::to_string_pretty(summary)
             .map_err(|error| format!("summary.json could not be built: {error}"))?;
         fs::write(dir.join("summary.json"), text)
             .map_err(|error| format!("summary.json could not be written: {error}"))
-    });
+    };
+    let put_back = |summary: &mut Summary| {
+        if let Some((at, warning)) = &stale {
+            summary.warnings[*at].clone_from(warning);
+        }
+    };
+    let written = junit.and_then(|()| write_summary(summary));
     if let Err(problem) = written {
+        put_back(summary);
         summary.result = RunResult::Failed;
         summary.reason = Some(match summary.reason.take() {
             Some(reason) => format!("{reason}; {problem}"),
@@ -1603,12 +1679,25 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
     match host.link_latest(root, dir) {
         Ok(how) => format!("latest: {} ({how})", root.join("latest").display()),
         // What is there now may be an older run's link or part of a copy of this run.
-        Err(error) => match host.remove_latest(root) {
-            Ok(()) => format!("there is no latest: it could not be made ({error})"),
-            Err(second) => {
-                stale_latest(root, &format!("it could not be made ({error}), and {second}"))
+        Err(error) => {
+            let mut said = match host.remove_latest(root) {
+                Ok(()) => format!("there is no latest: it could not be made ({error})"),
+                Err(second) => {
+                    stale_latest(root, &format!("it could not be made ({error}), and {second}"))
+                }
+            };
+            if stale.is_some() {
+                put_back(summary);
+                if let Err(problem) = write_summary(summary) {
+                    let _ = write!(
+                        said,
+                        "; {problem}, so the run's summary.json says that latest was replaced, \
+                         which it was not"
+                    );
+                }
             }
-        },
+            said
+        }
     }
 }
 

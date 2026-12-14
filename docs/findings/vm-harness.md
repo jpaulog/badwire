@@ -292,7 +292,12 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     and restores nothing: the next run restores anyway, and the watchdog stays for a guest that
     stops answering. A collection that then fails is recorded as a step and never replaces the
     first reason. A guest that never answered (the boot deadline, a failed restore or start) is
-    not collected from. Tier 1 tests cover each of these; none has happened on the real VM.
+    not collected from. Before `badwire-vmtests` has started, the guest's results folder may
+    still hold files from the checkpoint (the copy step empties it, and a quick error can come
+    before the copy), so the collection still copies whatever is there into `vm/` as evidence,
+    but `summary.json` lists only `vm/eventlog.json` among the run's artefacts, and the
+    `collect` step's detail says that the other files predate the tests. Tier 1 tests cover
+    each of these; none has happened on the real VM.
 14. **Suite limits.** `badwire-vmtests` gets 15 minutes for `smoke`, 4 hours for `full` or a
     filter, and 3 hours for `soak`. Past the limit the harness stops every process in the VM
     whose path is under `C:\badwire-test\bin` and fails the run.
@@ -325,7 +330,11 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
 17. **Step 3 is skipped**, with a detail saying why, until `badwired` and `badwire doctor` exist.
 18. **Results folder.** `target/vm-results/<UTC time>/`, named `YYYY-MM-DDTHH-MM-SSZ` (no `:`,
     which Windows forbids in names), with `-2`, `-3`... if two runs start in one second. It holds
-    `summary.json`, `junit.xml` (the guest's tests plus the host part), `harness.log` (every
+    `summary.json`, `junit.xml` (the guest's tests plus the host part; when the run fails
+    although no test failed or ended in an error, for example because `results.json` does not
+    show elevation or a step failed, one more test case `harness` as an error with the run's
+    `reason`, or the failed steps when there is none, so a CI system that reads only
+    `junit.xml` does not report a pass), `harness.log` (every
     line the run printed), `powershell.log` (every PowerShell call: its name, time limit, time
     taken, result and its stderr, also on success and on timeout; after a timeout, also how the
     script that ended the call's process tree ended and its stderr, and the same for a host
@@ -352,11 +361,18 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     link or part of a copy, is removed, and the run ends with "there is no latest". The message
     reports what was done, not what was tried: only if that removal fails too, or the removal
     at the start fails and the end cannot replace it, does `latest` still show an older run,
-    and then the run says "latest is STALE: ... do not read it as this run's result". At the
-    start the message goes, through `Host::remove_latest` like every other removal, to
-    `harness.log` (and stderr) and under `warnings` in `summary.json`, not into `reason`, since
-    a stale `latest` does not fail the run (see "Open questions for the owner"); at the end it is the last
-    line of the output. The failures are injected in tier 1 tests; none
+    and then the run says "latest is STALE: ... do not read it as this run's result". The
+    removals in a run go through `Host::remove_latest`; the free function `remove_latest`, which
+    the real host's method calls, is also called directly by `link_latest` before it makes the
+    junction and by `vm_test::main`'s `stop`, for a run that ends before it has a folder. At the
+    start the message goes to `harness.log` (and stderr) and under `warnings` in
+    `summary.json`, not into `reason`, since a stale `latest` does not fail the run (see "Open
+    questions for the owner"). If the run then makes `latest` at the end, the `summary.json`
+    that `latest` shows replaces that warning with "latest could not be removed when the run
+    opened (see harness.log); it was replaced when the run finished and shows this run": the
+    warning is swapped before `summary.json` is written and `latest` made from it, and put
+    back, with `summary.json` written again, if `latest` cannot be made. At the end the message
+    is the last line of the output. The failures are injected in tier 1 tests; none
     was provoked on a real file system. `latest` can show another run in two more cases. A
     usage error (exit 2) leaves `latest` alone, because nothing ran. And two runs at once
     (decision 22: there is no lock) each remove and make `latest`, so while the later one is
