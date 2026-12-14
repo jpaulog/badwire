@@ -443,8 +443,8 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     `badwire-vmtests` runs `%SystemRoot%\System32\reg.exe query
     "HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters" /v VirtualMachineName /reg:64`
     by absolute path, with a 30 s limit, and if that fails the same for `...\Guest\Parameter`
-    (Microsoft's documentation spells the key that way; which spelling the VM has is not yet
-    read). The key comes from the VM's Data Exchange integration service, so with that service
+    (Microsoft's documentation spells the key that way; which spelling the VM has is not
+    recorded; the runs at 8a52d2d show that one of them answered). The key comes from the VM's Data Exchange integration service, so with that service
     off it may be missing and every driver test refused (unverified). The crate
     forbids `unsafe`, so the registry API is out, and `reg.exe` is documented and present in
     every Windows. Only the value line is read (name, `REG_SZ`, non-empty data, which may hold
@@ -458,8 +458,8 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     `--suite full` run fails if the VM does not show the key. Verified on this host: both keys
     are absent (`reg.exe` exits with 1), and `badwire-vmtests --filter T-DRV` reported T-DRV-1
     and T-DRV-2 as errors, not run, with that reason, while `--suite smoke` ran and passed
-    T-SMOKE-1. Not verified: that the VM has the key (M0-01 found `...\Virtual Machine` on the
-    host but not `Guest\Parameters`; no run since this change has read the guest).
+    T-SMOKE-1. The VM has the key: on the runs at 8a52d2d the guard reported "inside the Hyper-V guest
+    \"Win11\"" ("Real runs" below).
 26. **T-SMOKE-1's UDP sender is judged by its document too.** The catalog row says every
     `badwire-probe` run must complete (`status` `completed`, `schema_version` 1, exit code 0),
     but the loopback part checked the UDP sender by its exit code alone. The code now matches
@@ -676,8 +676,14 @@ warnings.
   The two passing runs at 25d7a14 were not back to back: between them came the refused run,
   which changed nothing, and the VM was turned off (`Stop-VM -TurnOff`) and started again
   (`Start-VM`) by hand. Each run restores the checkpoint first, but whether these two count as
-  "passes twice in a row" is for the owner to decide. Two back-to-back runs at the final HEAD
-  of this branch will be added after the commits of this round, which change the code again.
+  "passes twice in a row" is for the owner to decide.
+- **Seventh and eighth runs**, at commit 8a52d2d, the branch's final code, back to back with
+  nothing in between: `2026-12-14T23-13-01Z` and `2026-12-14T23-14-41Z`, both passed, in about
+  99 s each, T-SMOKE-1 in 52.6 s each, `"elevated": true` both times. This meets "passes twice
+  in a row" at the final code without the question above. On both runs `badwire-vmtests`
+  wrote "inside the Hyper-V guest \"Win11\"" to `vm/vmtests.stderr.txt`, so the driver guard
+  of decision 25 found the Data Exchange key and its `VirtualMachineName` in the VM. The
+  message does not say which of the two spellings of the key answered.
 
 Not exercised by any real run so far: the exit-code rule of decision 15, the reworked
 process-tree kill (no call timed out), the refusal of a changed checkpoint, the collection
