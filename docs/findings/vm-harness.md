@@ -127,6 +127,11 @@ confirmed the scripts' assumptions:
 | Clean state | `Saved` | true | `Microsoft:527EBC33-...` | by the user, VM running |
 | clean | `Saved` | true | `Microsoft:8C659387-...` | by the user, VM running |
 
+This table is from before the checkpoint `clean` was taken again, later on 14 December 2026:
+the `check` steps of the runs at da4485d and 25d7a14 ("Real runs") read `clean` with the ID
+`4f1290ae-4c6e-4d5a-bc84-3389d4e674b8`, and the restore, which refuses any other ID, used it.
+(The runs at 74b39d5 predate recording the ID.)
+
 All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` false with type
 `Microsoft:Hyper-V:System:Realized`; the script keeps only `Microsoft:Hyper-V:Snapshot:*`.
 
@@ -419,8 +424,9 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     and checks only that it gets an answer (by hand, the same command in the agent's
     non-elevated shell listed `S-1-16-8192`, Medium). The binary itself, run on the host from
     that shell with `--filter T-DRV-1` (a test that is not implemented, so nothing else ran),
-    wrote `"elevated": false` to `results.json` and nothing about elevation to stderr. It has
-    not run inside the VM yet.
+    wrote `"elevated": false` to `results.json` and nothing about elevation to stderr. Inside
+    the VM it ran on the two passing runs at commit 25d7a14 (`2026-12-14T22-32-24Z` and
+    `2026-12-14T22-35-15Z`, see "Real runs"), and both wrote `"elevated": true`.
 
 25. **`badwire-vmtests` refuses driver tests outside a Hyper-V guest.** It is an ordinary
     program, and anyone (an agent included) can start it on the host, where AGENTS.md forbids
@@ -614,7 +620,7 @@ switch part, collect, `latest`) has since run against the real VM: see "Real run
 failure paths (a restore that fails or times out, a guest that never answers, a clock that
 stays off, a copy that differs, the suite limit, the watchdog, a failed collection, a quick
 error followed by the collection, results that do not show elevation or hold a failure no
-verdict used) have run only against the fake runner: the 62 tier 1 tests in
+verdict used) have run only against the fake runner: the 65 tier 1 tests in
 `xtask/src/vm_test/tests.rs` cover the healthy run and every failure mode above. Every script
 parses in the real Windows PowerShell and runs only allowed commands; the named cmdlets that
 change a network setting, a process or a file in the guest appear only inside guest script
@@ -663,15 +669,19 @@ warnings.
     (`Start-VM`, automatic checkpoints off).
   - `2026-12-14T22-35-15Z`: passed in 96 s; `"elevated": true`.
 
-  The two passing runs at 25d7a14 have no other run between them except the refused one,
-  which made no change; this meets "passes twice in a row" at the branch's final code.
+  The two passing runs at 25d7a14 were not back to back: between them came the refused run,
+  which changed nothing, and the VM was turned off (`Stop-VM -TurnOff`) and started again
+  (`Start-VM`) by hand. Each run restores the checkpoint first, but whether these two count as
+  "passes twice in a row" is for the owner to decide. Two back-to-back runs at the final HEAD
+  of this branch will be added after the commits of this round, which change the code again.
 
 Not exercised by any real run so far: the exit-code rule of decision 15, the reworked
 process-tree kill (no call timed out), the refusal of a changed checkpoint, the collection
 after a quick error, the STALE message, and the results no verdict used. The elevation check
 was exercised on the fourth and sixth runs, and passed.
 
-Observed on the runs, on all three unless values are given per run:
+Observed on the five passing runs (two at 74b39d5, one at da4485d, two at 25d7a14), read from
+their `summary.json`, on all five unless values are given per run:
 
 - **Check.** The setup checks gave the two warnings above and the run went on, which it does
   only when every other check is ok.
@@ -684,8 +694,9 @@ Observed on the runs, on all three unless values are given per run:
   checkpoint, so no checkpoint was added.
 - **PowerShell Direct** answered after the start, from an elevated session.
 - **Guest clock.** -7 ms and 2 ms from the host's on the first two runs, at most 19 ms and
-  14 ms counting the round trip of the call; -7 ms, at most 19 ms, on the third: far inside
-  the 2 s tolerance on the readings the `clock` step reports.
+  14 ms counting the round trip of the call; -7 ms, at most 19 ms, on the third; -1 ms (at
+  most 13 ms) and 4 ms (at most 17 ms) on the two at 25d7a14: far inside the 2 s tolerance on
+  the readings the `clock` step reports.
 - **Copy in.** 2 files copied to `C:\badwire-test\bin`, SHA-256 equal on both sides.
 - **Firewall.** The guest rule `badwire-test-probe-from-host` admitted the host: `connect`
   succeeded 10 of 10 times from 192.168.77.1 to 192.168.77.2, so no block rule took precedence
@@ -694,13 +705,16 @@ Observed on the runs, on all three unless values are given per run:
   with 0. The harness starts it in one PowerShell Direct call and polls it in later ones, and
   reads the exit code from the file the `cmd.exe` wrapper writes; so the process outlived the
   call that started it and the wrapper wrote that file.
-- **T-SMOKE-1** passed, in about 52.5 s on the first two runs and 60.8 s on the third. A pass
+- **T-SMOKE-1** passed, in about 52.5 s on the first two runs, 60.8 s on the third and
+  52.6 s and 52.5 s on the two at 25d7a14. A pass
   needs both parts: loopback in the VM, and `connect` and `tcp` from the host across the
   internal switch.
 - **Collection.** 19 files copied to `vm/`, and 11 Event Log entries since the restore. A
   passing test is read from `vm/results.json`, so `Copy-Item -FromSession` put the guest's
   results folder at `vm/` and not at `vm/results/`.
-- **`latest`** was created as a junction.
+- **`latest`** was created as a junction on the first three runs, as they reported; after the
+  last run at 25d7a14 it is a junction to `2026-12-14T22-35-15Z` (read afterwards with
+  `Get-Item`). Whether the run before it made a junction or a copy is not recorded on disk.
 
 ### Still unverified after the real runs
 
@@ -760,6 +774,14 @@ Not observed on those runs:
    interrupted one; a STALE warning means it shows another run), and the retry line, which is
    back to main's "Retries follow §12's flake policy." AGENTS.md is outside this task's files,
    so under its scope rule these edits need the owner's approval.
+10. **The watchdog's 60 s and the 5-minute calls.** The task prompt says "if the VM does not
+    answer for 60 seconds, restore the checkpoint" (`docs/tasks/m0-agent-tasks.md`, M0-08,
+    item 4), and §12 says the same. The short guest calls keep a 60 s limit, but the copy of
+    the binaries into the VM and the collection of the results now get 300 s each (decision
+    13; both move files over PowerShell Direct, which can take longer than 60 s). So
+    during those two steps a VM that has stopped answering is noticed only after up to 5
+    minutes, not 60 s. Is that acceptable, or should the copies be split into calls that each
+    answer within 60 s?
 
 Smaller points:
 
