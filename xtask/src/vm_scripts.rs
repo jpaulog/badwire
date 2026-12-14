@@ -94,6 +94,8 @@ pub(crate) struct CheckpointInfo {
     pub(crate) id: String,
     /// `Standard`, `Recovery`, `Planned`, ...
     pub(crate) snapshot_type: String,
+    /// The VM state the checkpoint recorded, such as `Running` or `Off`, if reported.
+    pub(crate) state: Option<String>,
 }
 
 /// A checkpoint's settings in WMI (`Msvm_VirtualSystemSettingData`).
@@ -248,6 +250,7 @@ $vms = @(foreach ($vm in $found) {{
             name = [string]$snapshot.Name
             id = [string]$snapshot.Id
             snapshot_type = [string]$snapshot.SnapshotType
+            state = [string]$snapshot.State
         }}
     }})
     $savedStates = $null

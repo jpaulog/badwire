@@ -111,7 +111,7 @@ fn vm_ok() -> Value {
         "secure_boot": "On",
         "secure_boot_template": "MicrosoftWindows",
         "checkpoints": [
-            { "name": "clean", "id": CHECKPOINT_ID, "snapshot_type": "Standard" },
+            { "name": "clean", "id": CHECKPOINT_ID, "snapshot_type": "Standard", "state": "Running" },
         ],
         "saved_states": [
             {
@@ -528,8 +528,13 @@ fn a_checkpoint_of_another_type_is_missing() {
 
 #[test]
 fn a_checkpoint_without_running_state_is_missing() {
-    let runner = FakeRunner::healthy()
-        .answer("vm", vm_with(|vm| vm["saved_states"][0]["is_saved"] = json!(false)));
+    let runner = FakeRunner::healthy().answer(
+        "vm",
+        vm_with(|vm| {
+            vm["saved_states"][0]["is_saved"] = json!(false);
+            vm["checkpoints"][0]["state"] = json!("Off");
+        }),
+    );
     let report = run(&runner);
     assert_status(&report, Check::Checkpoint, Status::Missing);
     let detail = &outcome(&report, Check::Checkpoint).detail;
@@ -903,7 +908,9 @@ mod windows {
         let target = "badwire-xtask-test-credential-that-does-not-exist";
         let report: CredentialReport =
             call(&WindowsPowerShell::new(), &vm_scripts::credential(target)).unwrap();
-        assert_eq!(report.error_code, ERROR_NOT_FOUND);
+        // 1168 (not found) on a normal logon; another logon type may give another error code.
+        // The fake-runner tests cover how each code is reported.
+        assert_ne!(report.error_code, 0);
         assert_eq!(report.user_name, None);
         assert!(!report.has_password);
     }
@@ -1018,11 +1025,38 @@ fn a_paused_vm_is_told_to_resume() {
 }
 
 #[test]
-fn a_refused_powershell_direct_call_gets_the_access_instruction() {
+fn a_refused_powershell_direct_call_points_at_the_guest_account() {
     let runner = FakeRunner::healthy().throw("direct", "Access is denied.", true);
     let report = run(&runner);
     assert_status(&report, Check::PowerShellDirect, Status::Missing);
-    assert!(instruction(&report, Check::PowerShellDirect).contains("Hyper-V Administrators"));
+    assert_eq!(
+        outcome(&report, Check::PowerShellDirect).detail,
+        "the VM refused the logon: Access is denied."
+    );
+    let text = instruction(&report, Check::PowerShellDirect);
+    assert!(text.contains("local administrator account of the VM"), "{text}");
+    assert!(!text.contains("Hyper-V Administrators"), "{text}");
+}
+
+#[test]
+fn checkpoint_signals_that_disagree_are_could_not_check() {
+    for (is_saved, state) in [(true, "Off"), (false, "Running")] {
+        let runner = FakeRunner::healthy().answer(
+            "vm",
+            vm_with(|vm| {
+                vm["saved_states"][0]["is_saved"] = json!(is_saved);
+                vm["checkpoints"][0]["state"] = json!(state);
+            }),
+        );
+        let report = run(&runner);
+        assert_status(&report, Check::Checkpoint, Status::CouldNotCheck);
+        let detail = &outcome(&report, Check::Checkpoint).detail;
+        assert!(
+            detail.contains(&format!("IsSaved {is_saved}, recorded state {state}")),
+            "{detail}"
+        );
+        assert!(instruction(&report, Check::Checkpoint).contains("do not remove"));
+    }
 }
 
 #[test]

@@ -639,22 +639,42 @@ fn check_checkpoint(vm: &VmInfo, name: &str) -> Outcome {
                 states.iter().filter(|state| same_name(&state.name, name)).collect();
             if by_name.len() == 1 { by_name.first().copied() } else { None }
         });
-    match state.and_then(|state| state.is_saved) {
-        Some(true) => Outcome::ok(
+    // Two signals, neither verified on a real host yet: WMI's IsSaved and the state that
+    // Get-VMSnapshot records. Only when they agree does the check call the checkpoint good or
+    // tell the user to remove it.
+    let is_saved = state.and_then(|state| state.is_saved);
+    let recorded = checkpoint.state.as_deref().unwrap_or("unknown");
+    let signals = format!(
+        "IsSaved {}, recorded state {recorded}",
+        is_saved.map_or("unknown", |saved| if saved { "true" } else { "false" })
+    );
+    match (is_saved, recorded) {
+        (Some(true), state) if state != "Off" => Outcome::ok(
             Check::Checkpoint,
-            format!("{} is a Standard checkpoint of the running VM", quote(name)),
+            format!("{} is a Standard checkpoint of the running VM ({signals})", quote(name)),
         ),
-        Some(false) => Outcome::not_ok(
+        (Some(false), "Off") => Outcome::not_ok(
             Check::Checkpoint,
             Status::Missing,
             format!(
                 "{} holds no running state (a production checkpoint, or one taken while the VM \
-                 was off), so a restore returns a VM that is off",
+                 was off), so a restore returns a VM that is off ({signals})",
                 quote(name)
             ),
             format!("Remove it (Remove-VMCheckpoint), then take it again. {take_it}"),
         ),
-        None => Outcome::not_ok(
+        (Some(_), _) => Outcome::not_ok(
+            Check::Checkpoint,
+            Status::CouldNotCheck,
+            format!(
+                "{} is Standard, but its signals disagree on whether it holds the running VM \
+                 ({signals})",
+                quote(name)
+            ),
+            "Report it as a harness bug with this output; do not remove the checkpoint on this \
+             evidence.",
+        ),
+        (None, _) => Outcome::not_ok(
             Check::Checkpoint,
             Status::CouldNotCheck,
             format!(
@@ -1021,7 +1041,20 @@ fn check_direct(
                             quote(&vm.name)
                         ),
                     ),
-                    CallError::Script(script) if !script.access_denied => Outcome::not_ok(
+                    // Hyper-V already accepted this logon, so a refusal here is most likely the
+                    // guest refusing the account.
+                    CallError::Script(script) if script.access_denied => Outcome::not_ok(
+                        Check::PowerShellDirect,
+                        Status::Missing,
+                        format!("the VM refused the logon: {}", first_line(&script.message)),
+                        format!(
+                            "Check that the credential {} names a local administrator account of \
+                             the VM, with its current password. {}",
+                            quote(&config.vm.credential),
+                            credential_instruction(&config.vm.credential)
+                        ),
+                    ),
+                    CallError::Script(script) => Outcome::not_ok(
                         Check::PowerShellDirect,
                         Status::Missing,
                         format!("PowerShell Direct failed: {}", first_line(&script.message)),

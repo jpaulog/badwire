@@ -43,9 +43,12 @@ what could not be verified on the development host, because Hyper-V refused this
    works.
 2. **What counts as the `clean` checkpoint.** §12 asks for "a standard checkpoint of the running
    VM, so a restore returns a running machine". The check requires exactly one checkpoint with
-   the configured name. Its `SnapshotType` must be `Standard`, and its WMI settings
-   (`Msvm_VirtualSystemSettingData.IsSaved`) must refer to a saved state. A production
-   checkpoint, or a standard one taken while the VM was off, has no saved state and fails. Two
+   the configured name, and its `SnapshotType` must be `Standard`. Two signals must then agree:
+   its WMI settings (`Msvm_VirtualSystemSettingData.IsSaved`) and the VM state that
+   `Get-VMSnapshot` recorded. Saved state with a state other than `Off` passes. No saved state
+   with state `Off` fails as a production checkpoint, or one taken while the VM was off; only
+   then is the user told to remove it. When the signals disagree, the check reports `could not
+   check` with both values. Two
    checkpoints with the name fail too, because a restore by name would be ambiguous.
 3. **Two VMs or two switches with one name.** Hyper-V allows duplicate names. The check fails and
    asks the user to rename all but one, so the harness never picks one silently.
@@ -102,7 +105,12 @@ need a run on the host after the user signs out and in again:
   for a production one. When the ID does not match, the check falls back to the checkpoint's name.
   When neither matches, it reports `could not check` instead of guessing;
 - that `Get-VMNetworkAdapter -ManagementOS` finds the host's adapter on an internal switch and
-  that its MAC address matches `Get-NetAdapter`.
+  that its MAC address matches `Get-NetAdapter`;
+- how `Invoke-Command -VMId` reports a wrong password or an account that is not an
+  administrator. The check treats an access-denied error there as the VM refusing the account,
+  because Hyper-V has already accepted this logon;
+- the success path of the credential code (`Describe` on a stored credential, `Password` and the
+  zeroing of the buffer). Only a lookup of a missing name was run.
 
 The access script, the credential lookup (for a name that does not exist) and the parsing of
 every script were run for real.
