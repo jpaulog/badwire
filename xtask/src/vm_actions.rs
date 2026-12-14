@@ -787,11 +787,9 @@ mod tests {
             /// The text of each other `New-PSSession`.
             bad_sessions: Vec<String>,
             /// Redirections to a file inside a guest script block.
-            #[serde(default)]
             redirections_inside: u32,
             /// The text of each redirection to a file anywhere else, which would write on the
             /// host.
-            #[serde(default)]
             redirections_outside: Vec<String>,
         }
 

@@ -479,9 +479,10 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     as a parameter. The tier 1 tests use a driver entry that is not in the catalog
     (`T-NONE-0`), so a regression of the refusal shows as a wrong verdict ("not implemented
     yet") instead of dispatching a real driver test; and in this crate's tests `dispatch::run`
-    panics if a catalog driver test ever arrives with a proof. Changing `admit` to let every
-    test through, or the ID comparison to ignore a difference, was tried by hand: the tests
-    failed both times.
+    panics if a catalog driver test ever arrives with a proof (that panic is itself untested,
+    since no test may send one). Changing `admit` to let every test through, the ID comparison
+    to ignore a difference, the Windows-folder check to accept any last folder, or the output
+    wait to ignore its deadline was tried by hand: the tests failed each time.
     **Not verified.** That Hyper-V writes `VirtualMachineId` under the Data Exchange key in this
     VM, and that it equals `Get-VM`'s `Id`, has not been read: the runs at 8a52d2d only show
     that one of the keys held `VirtualMachineName` (the old check reported "inside the Hyper-V
