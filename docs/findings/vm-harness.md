@@ -2080,11 +2080,14 @@ Open points, for the owner:
    writable by Administrators only, as before; the `SAFETY` comment of `load` and the
    `# Safety` section of `load_unpinned` say so.
 3. **Volume mount points.** A folder that is the mount point of a volume without a drive
-   letter resolves to a path spelled the same, so it is not refused. Changing a mount point
-   needs Administrator rights.
+   letter resolves to a path spelled the same, so the comparison does not refuse it. The
+   look at each folder, added afterwards ("`verify` looks at every folder on the path",
+   below), is believed to refuse it, because such a folder is a reparse point; no test shows
+   that. Changing a mount point needs Administrator rights.
 4. **Only ASCII case is ignored.** A path that differs from the system's spelling in the
    case of another letter is refused, although the file system would accept it. It fails
-   closed, and the message names the spelling to use.
+   closed, and the message names the spelling to use. That the comparison ignores case at
+   all let one link through; see the same section below.
 
 ### What the held files guarantee of the driver was said too strongly
 
@@ -2195,3 +2198,50 @@ Needs human review (`AGENTS.md`), added in this round:
   process again before it stops it and refuses a folder argument that is no folder (its
   answer has the same fields as before).
 - **Section 10** was not touched.
+
+## Eighth part: what the Rust review of `9c53fc8..2a85293` changed
+
+Five points. Nothing in this part has run in the VM.
+
+### `verify` looks at every folder on the path
+
+The review's point: the comparison of the given path with the path the system resolves it
+to ignores the case of ASCII letters, and that is only right where names are not
+case-sensitive. In a folder with per-directory case sensitivity, `C:\cs\wd` can be a junction
+to `C:\cs\WD`; the path through it resolves to one that differs only in case, and `verify`
+accepted it. A new test did exactly that on this host and passed `verify` before the change.
+
+The change, in safe code: besides the comparison, `verify` now looks at every folder on each
+file's path, from the file's own folder up to the drive's root, with
+`std::fs::symlink_metadata`, which does not follow a link, and refuses with the new
+`VerifyError::LinkOnPath { file, path, folder }` when one has the reparse-point attribute.
+Its check is `Check::Folder`. A folder whose attributes cannot be read is refused as a read
+error that names it. The comparison stays, and runs first: it is what refuses a substituted
+or mapped drive and a short name, which are no reparse points, and its error names both
+paths for an ordinary link.
+
+Tests: the walk on real folders, on a folder that does not exist, and on a junction above
+the files' folder and as that folder; and the review's case, a junction `wd` to `WD` in a
+folder made case-sensitive with `fsutil.exe file setCaseSensitiveInfo` (an attribute of a
+folder the test made), which shows first that the comparison accepts the path and then that
+`verify` refuses it. Where such a folder or a junction cannot be made, that test checks
+nothing and says so; on this host both could be made.
+
+What the checks of the path show, and what they do not, is now stated the same way in the
+`// SAFETY:` comment of `load`, the `# Safety` section of `load_unpinned`, the module
+documentation and spec section 3:
+
+- Shown: with each file held, the path resolved to itself but for the case of ASCII letters,
+  and each folder on it was no reparse point when it was looked at.
+- Not shown: that this held at one instant, or that the held file is what the path led to
+  then. Both checks read the path by name after the file was opened, so the race of the
+  seventh part is unchanged, and still needs an `unsafe` call to close.
+- Believed, not verified: that a folder with a volume mounted on it has the reparse-point
+  attribute, and so is refused. No such folder exists on this host (`mountvol` lists only
+  drive letters), and a test may not mount a volume.
+- Folders that are reparse points for another reason (a cloud provider's folder, for one)
+  are refused too. That fails closed.
+
+**Unverified until the next VM run:** that no folder above `C:\badwire-test\bin` or above the
+unpacked `x64` folder in the guest is a reparse point. None is expected. A false refusal
+would make `driver_files` fail in `doctor-before` and end the run there.

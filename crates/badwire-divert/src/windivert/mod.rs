@@ -15,9 +15,13 @@
 //! 1. **The folder.** An absolute path on a drive letter, without `..`, at most
 //!    [`MAX_FOLDER_UTF16`] UTF-16 units long. A relative path is refused, so nothing is loaded
 //!    from the current directory or through the DLL search path. Once each file is held (see
-//!    below), the system must resolve the file's path to that same path: a folder reached
-//!    through a junction, a symbolic link, a substituted or mapped drive or a short (8.3)
-//!    name is refused ([`VerifyError::Redirected`]).
+//!    below), two things are asked of the file's path. The system must resolve it to that
+//!    same path, compared ignoring the case of ASCII letters: a substituted or mapped drive,
+//!    a short (8.3) name and a link that leads to a path spelled otherwise are refused
+//!    ([`VerifyError::Redirected`]). And no folder on it, from the file's own up to the
+//!    drive's root, may be a reparse point: a junction, a symbolic link or another one is
+//!    refused ([`VerifyError::LinkOnPath`]), also where the path it leads to differs from
+//!    its own only in the case of letters.
 //! 2. **The SHA-256 pin.** `WinDivert.dll` and `WinDivert64.sys` must be the files of one
 //!    release in the caller's [`PinPolicy`]; [`DEFAULT_PINS`] holds the official 2.2.2-A files.
 //!    The caller can pass other pins or turn the pin off.
@@ -71,19 +75,25 @@
 //! # What is not covered
 //!
 //! - The loader and `WinVerifyTrust` open the files again by path. The held handles keep the
-//!   files as they were, and not the path. `verify` refuses a path that the system resolves
-//!   to another one, so every folder on the path was a real folder when it was resolved, and
-//!   the files below it have been held open since. That the path then keeps leading to them
-//!   rests on Windows refusing to rename or replace a folder while a file below it is open.
-//!   A test of this crate sees that on the machine it runs on; it is not shown for every
-//!   Windows version and file system (`docs/findings/vm-harness.md`).
-//! - The resolution opens the path a second time and does not ask the held handle. A link on
-//!   the path that is swapped for a real folder between `verify`'s two opens is not seen:
-//!   `verify` then holds and hashes one file while the path leads to another. Asking the held
-//!   handle for its own final path would close that; it needs an `unsafe` call that is not
-//!   made yet (`docs/findings/vm-harness.md`). Because of this, and because the hold does not
-//!   undo a writable mapping of a file that was made before `verify` opened it, the folders on
-//!   the path must still be ones that only Administrators can write to.
+//!   files as they were, and not the path. What `verify` shows of the path is this and no
+//!   more: with each file held, the system resolved the file's path to that same path but
+//!   for the case of ASCII letters, and each folder on it, from the file's own up to the
+//!   drive's root, was no reparse point when it was looked at. That the path then keeps
+//!   leading to the held files rests on Windows refusing to rename or replace a folder while
+//!   a file below it is open. A test of this crate sees that on the machine it runs on; it
+//!   is not shown for every Windows version and file system
+//!   (`docs/findings/vm-harness.md`).
+//! - Both checks of the path read it by name: the resolution opens the path a second time,
+//!   and each folder is looked at once, one after the other. Neither asks the held handle
+//!   where it is. A link on the path that is swapped for a real folder between `verify`'s
+//!   open of the file and these looks is not seen: `verify` then holds and hashes one file
+//!   while the path leads to another. Asking the held handle for its own final path would
+//!   close that; it needs an `unsafe` call that is not made yet
+//!   (`docs/findings/vm-harness.md`). Because of this, and because the hold does not undo a
+//!   writable mapping of a file that was made before `verify` opened it, the folders on the
+//!   path must still be ones that only Administrators can write to.
+//! - A volume that is mounted on a folder: the folder is believed to be a reparse point, and
+//!   so to be refused. No test shows it, because a test may not mount a volume.
 //! - `WinVerifyTrust` is given the path, not the held handle. With the pin off, the signature
 //!   that is checked is that of whatever the path leads to at that moment, which the two
 //!   points above tie to the held file only as far as they go.

@@ -231,7 +231,8 @@ impl std::error::Error for FolderError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Check {
     /// The folder's path: its text ([`FolderError`]), and, once a file in it is held, that the
-    /// system resolves the file's path to that same path ([`VerifyError::Redirected`]).
+    /// system resolves the file's path to that same path ([`VerifyError::Redirected`]) and
+    /// that no folder on it is a link ([`VerifyError::LinkOnPath`]).
     Folder,
     /// Reading a file to hash it.
     Read,
@@ -283,6 +284,19 @@ pub enum VerifyError {
         /// The path the system reports for the file, without the `\\?\` prefix.
         resolved: PathBuf,
     },
+    /// A folder on a file's path is a reparse point: a junction, a symbolic link, the root of
+    /// a mounted volume or another one. What such a folder leads to can be changed after the
+    /// check without touching the files that were checked, so nothing is loaded through it.
+    /// This also refuses a link that [`VerifyError::Redirected`] cannot see, because the path
+    /// it leads to is spelled like its own but for the case of letters.
+    LinkOnPath {
+        /// The file whose path it is.
+        file: DriverFile,
+        /// The path that was given, in its plain form.
+        path: PathBuf,
+        /// The folder on that path that is a reparse point.
+        folder: PathBuf,
+    },
     /// The files are not a pinned WinDivert release: this file's SHA-256 is not the one the
     /// pins expect.
     PinMismatch {
@@ -311,7 +325,9 @@ impl VerifyError {
     /// The check that failed.
     pub fn check(&self) -> Check {
         match self {
-            Self::Folder { .. } | Self::Redirected { .. } => Check::Folder,
+            Self::Folder { .. } | Self::Redirected { .. } | Self::LinkOnPath { .. } => {
+                Check::Folder
+            }
             Self::Read { .. } => Check::Read,
             Self::PinMismatch { .. } => Check::Pin,
             Self::Untrusted { .. } => Check::Authenticode,
@@ -324,6 +340,7 @@ impl VerifyError {
             Self::Folder { .. } => None,
             Self::Read { file, .. }
             | Self::Redirected { file, .. }
+            | Self::LinkOnPath { file, .. }
             | Self::PinMismatch { file, .. }
             | Self::Untrusted { file, .. } => Some(*file),
         }
@@ -347,6 +364,15 @@ impl fmt::Display for VerifyError {
                  the system reports",
                 path.display(),
                 resolved.display()
+            ),
+            Self::LinkOnPath { path, folder, .. } => write!(
+                f,
+                "WinDivert is not loaded from {}: the folder {} on that path is a junction, a \
+                 symbolic link, a mounted volume or another reparse point, and what it leads to \
+                 could change after the check; give the folder by a path that leads through \
+                 none",
+                path.display(),
+                folder.display()
             ),
             Self::PinMismatch { path, found, .. } => write!(
                 f,
@@ -372,7 +398,7 @@ impl std::error::Error for VerifyError {
             Self::Folder { problem, .. } => Some(problem),
             Self::Read { source, .. } => Some(source),
             Self::Untrusted { status, .. } => Some(status),
-            Self::PinMismatch { .. } | Self::Redirected { .. } => None,
+            Self::PinMismatch { .. } | Self::Redirected { .. } | Self::LinkOnPath { .. } => None,
         }
     }
 }
@@ -572,6 +598,21 @@ mod tests {
              give the folder by the path the system reports"
         );
         assert!(std::error::Error::source(&redirected).is_none());
+
+        let link = VerifyError::LinkOnPath {
+            file: DriverFile::Sys,
+            path: PathBuf::from("C:\\cs\\wd\\WinDivert64.sys"),
+            folder: PathBuf::from("C:\\cs\\wd"),
+        };
+        assert_eq!((link.check(), link.file()), (Check::Folder, Some(DriverFile::Sys)));
+        assert_eq!(
+            link.to_string(),
+            "WinDivert is not loaded from C:\\cs\\wd\\WinDivert64.sys: the folder C:\\cs\\wd on that \
+             path is a junction, a symbolic link, a mounted volume or another reparse point, and \
+             what it leads to could change after the check; give the folder by a path that \
+             leads through none"
+        );
+        assert!(std::error::Error::source(&link).is_none());
     }
 
     #[test]

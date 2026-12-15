@@ -74,10 +74,15 @@ fn without_verbatim_prefix(resolved: &Path) -> PathBuf {
 /// system resolves that path to itself.
 ///
 /// [`std::fs::canonicalize`] opens the path and asks the system for the final path of what it
-/// opened. That differs from `path` when a folder on it is a junction, a symbolic link, a
-/// substituted or mapped drive or a short (8.3) name, or when the file is one of those. Such a
-/// path is refused whatever it leads to: where it leads can be changed without touching the
-/// held file.
+/// opened. That differs from `path` when the drive is a substituted or a mapped one, when a
+/// name on the path is a short (8.3) name, and when a link on it leads to a path that is
+/// spelled otherwise. Such a path is refused whatever it leads to: where it leads can be
+/// changed without touching the held file.
+///
+/// The comparison ignores the case of ASCII letters, so it does not see a link that leads to
+/// a path spelled like its own but for that case, which can exist where names are
+/// case-sensitive. [`refuse_links_above`] is the check that refuses links; this one is for
+/// what is no reparse point.
 ///
 /// The caller holds the file while this runs. This opens the path a second time, and does not
 /// ask the held handle: a link that was on the path when the file was opened and is a real
@@ -94,6 +99,33 @@ fn refuse_redirected(file: DriverFile, path: &Path) -> Result<(), VerifyError> {
     } else {
         Err(VerifyError::Redirected { file, path: path.to_path_buf(), resolved })
     }
+}
+
+/// Refuses the file at `path`, a path in the plain form of [`driver_folder`], when a folder
+/// on it is a reparse point: a junction, a symbolic link, the root of a mounted volume or
+/// another one. Every folder is looked at, from the file's own up to the drive's root, by its
+/// path and without following it ([`std::fs::symlink_metadata`]).
+///
+/// [`refuse_redirected`] cannot see every link: where names are case-sensitive, a link can
+/// lead to a folder whose path is its own but for the case of letters. A folder whose
+/// attributes cannot be read is refused too, as a read error that names it.
+///
+/// Each folder is read once, by name, when this runs: a link that is put on the path later,
+/// or was one a moment earlier, is not seen (module documentation, "What is not covered").
+fn refuse_links_above(file: DriverFile, path: &Path) -> Result<(), VerifyError> {
+    for folder in path.ancestors().skip(1) {
+        let attributes = std::fs::symlink_metadata(folder)
+            .map_err(|source| VerifyError::Read { file, path: folder.to_path_buf(), source })?
+            .file_attributes();
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(VerifyError::LinkOnPath {
+                file,
+                path: path.to_path_buf(),
+                folder: folder.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether `plain` and `resolved` are the same path, unit for unit, but for the case of ASCII
@@ -249,7 +281,8 @@ impl Verified {
 }
 
 /// Verifies the WinDivert files in `folder` (specification, section 3): the folder's path
-/// ([`driver_folder`]) and that it leads to each file through no link, then the SHA-256 of
+/// ([`driver_folder`]) and that it leads to each file through no link or other redirection
+/// that these checks can see, then the SHA-256 of
 /// `WinDivert.dll` and `WinDivert64.sys` against `pins`, then the Authenticode signatures
 /// ([`authenticode`]).
 ///
@@ -277,13 +310,26 @@ impl Verified {
 /// for writing is a read error (a sharing violation), and so is a file that is a link. While
 /// the proof lives, nobody else can write, delete or replace the two files.
 ///
-/// With each file held, the system is asked for the final path of what the file's path leads
-/// to ([`std::fs::canonicalize`]). Unless that is the path that was given, in its plain form
-/// and but for the case of ASCII letters, the folder is refused with
-/// [`VerifyError::Redirected`], which names both paths: a folder on the path is then a
-/// junction, a symbolic link, a substituted or mapped drive or a short (8.3) name, and where
-/// such a path leads can be changed after the check without touching the held files. So a
-/// folder that is reached through a link on purpose must be given by its real path.
+/// With each file held, the path to it is checked in two ways, because where such a path
+/// leads can be changed after the check without touching the held files:
+///
+/// - The system is asked for the final path of what the file's path leads to
+///   ([`std::fs::canonicalize`]). Unless that is the path that was given, in its plain form
+///   and but for the case of ASCII letters, the folder is refused with
+///   [`VerifyError::Redirected`], which names both paths. This refuses a substituted or
+///   mapped drive, a short (8.3) name, and a link that leads to a path spelled otherwise.
+/// - Every folder on the path, from the file's own up to the drive's root, is looked at
+///   without following it ([`std::fs::symlink_metadata`]). One that is a reparse point (a
+///   junction, a symbolic link, or another one) is refused with
+///   [`VerifyError::LinkOnPath`], which names it; one that cannot be read is a read error.
+///   This also refuses a link that the first check lets through, one that leads to a path
+///   spelled like its own but for the case of letters. The root folder of a volume that is
+///   mounted on a folder is believed to be a reparse point too, and so to be refused; no
+///   test shows it.
+///
+/// So a folder that is reached through a link on purpose must be given by its real path.
+/// Both checks read the path by name, once, when `verify` runs: what they do not show is in
+/// "What is not covered" in the documentation of the [`windivert`](super) module.
 pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyError> {
     let plain = driver_folder(folder)
         .map_err(|problem| VerifyError::Folder { folder: folder.to_path_buf(), problem })?;
@@ -299,6 +345,7 @@ pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyErr
         let held = hold(&path_of(file)).map_err(read)?;
         // With the file held, and before anything is made of its bytes.
         refuse_redirected(file, &path_of(file))?;
+        refuse_links_above(file, &path_of(file))?;
         let digest = sha256_reader(&held).map_err(read)?;
         Ok((held, digest))
     };
@@ -823,6 +870,97 @@ mod tests {
         if checked == 0 {
             eprintln!("no link to a folder could be made here; only the plain path was checked");
         }
+    }
+
+    #[test]
+    fn the_walk_names_the_folder_that_is_a_link_and_refuses_one_it_cannot_read() {
+        let folder = TempFolder::new("walk");
+        let real = folder.0.join("real");
+        let x64 = real.join("x64");
+        std::fs::create_dir_all(&x64).unwrap();
+        let file = |folder: &Path| folder.join("WinDivert.dll");
+        // No file needs to exist: only the folders above it are looked at.
+        assert!(refuse_links_above(DriverFile::Dll, &file(&x64)).is_ok());
+        assert!(refuse_links_above(DriverFile::Dll, &file(&folder.0)).is_ok());
+
+        // A folder that is not there cannot be shown to be no link.
+        let missing = folder.0.join("missing").join("x64");
+        let error = refuse_links_above(DriverFile::Sys, &file(&missing)).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Read, Some(DriverFile::Sys)));
+        let VerifyError::Read { path, source, .. } = error else { panic!("not a read error") };
+        assert_eq!(path, missing);
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+
+        let above = folder.0.join("above");
+        let itself = folder.0.join("itself");
+        if !link_folder(FolderLink::Junction, &real, &above)
+            || !link_folder(FolderLink::Junction, &x64, &itself)
+        {
+            eprintln!("no junction could be made here; only real folders were checked");
+            return;
+        }
+        for (given, link) in [(above.join("x64"), &above), (itself.clone(), &itself)] {
+            let error = refuse_links_above(DriverFile::Dll, &file(&given)).unwrap_err();
+            assert_eq!((error.check(), error.file()), (Check::Folder, Some(DriverFile::Dll)));
+            let VerifyError::LinkOnPath { path, folder, .. } = error else { panic!("{error}") };
+            assert_eq!(path, file(&given));
+            assert_eq!(&folder, link);
+        }
+    }
+
+    /// Makes names in the folder `folder` case-sensitive, with `fsutil.exe` from `System32`,
+    /// and says whether that worked. It changes one attribute of that folder, which the test
+    /// made; Windows refuses it where the feature is not installed.
+    fn make_case_sensitive(folder: &Path) -> bool {
+        let Some(root) = std::env::var_os("SystemRoot") else { return false };
+        let fsutil = PathBuf::from(root).join("System32").join("fsutil.exe");
+        let set = std::process::Command::new(fsutil)
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(folder)
+            .arg("enable")
+            .output();
+        set.is_ok_and(|set| set.status.success())
+    }
+
+    #[test]
+    fn a_junction_that_differs_from_its_target_only_in_letter_case_is_refused() {
+        // Where names are case-sensitive, `wd` can be a junction to `WD` beside it. The system
+        // resolves a path through it to one that differs only in the case of a letter, which
+        // the comparison of the two paths lets through; the look at each folder does not.
+        // Where such a folder or a junction cannot be made, this test checks nothing, and
+        // says so.
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("case-junction");
+        let sensitive = folder.0.join("cs");
+        std::fs::create_dir(&sensitive).unwrap();
+        if !make_case_sensitive(&sensitive) {
+            eprintln!("no case-sensitive folder could be made here; nothing was checked");
+            return;
+        }
+        let real = sensitive.join("WD");
+        std::fs::create_dir(&real).unwrap();
+        for file in DriverFile::ALL {
+            std::fs::write(real.join(file.file_name()), &signed).unwrap();
+        }
+        let link = sensitive.join("wd");
+        if !link_folder(FolderLink::Junction, &real, &link) {
+            eprintln!("no junction could be made here; nothing was checked");
+            return;
+        }
+        // The comparison alone accepts the path: this is what it cannot see.
+        let dll = link.join("WinDivert.dll");
+        let resolved = without_verbatim_prefix(&std::fs::canonicalize(&dll).unwrap());
+        assert_eq!(resolved, real.join("WinDivert.dll"));
+        assert!(is_same_path(&dll, &resolved));
+        assert!(refuse_redirected(DriverFile::Dll, &dll).is_ok());
+
+        let error = verify(&link, &PinPolicy::Unpinned).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Folder, Some(DriverFile::Dll)));
+        let VerifyError::LinkOnPath { path, folder: found, .. } = error else { panic!("{error}") };
+        assert_eq!(path, dll);
+        assert_eq!(found, link);
+        // By its own name the folder passes.
+        assert!(verify(&real, &PinPolicy::Unpinned).is_ok());
     }
 
     #[test]

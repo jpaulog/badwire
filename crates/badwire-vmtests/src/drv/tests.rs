@@ -1193,6 +1193,16 @@ fn verification_errors() -> Vec<(VerifyError, TestResult, &'static str, Option<&
             Some("WinDivert.dll"),
         ),
         (
+            VerifyError::LinkOnPath {
+                file: DriverFile::Sys,
+                path: sys.clone(),
+                folder: PathBuf::from(FOLDER),
+            },
+            TestResult::Error,
+            "folder",
+            Some("WinDivert64.sys"),
+        ),
+        (
             VerifyError::PinMismatch {
                 file: DriverFile::Dll,
                 path: dll,
@@ -1735,7 +1745,8 @@ fn signers_that_cannot_be_collected_are_only_a_warning() {
 
 #[test]
 fn the_signers_are_collected_even_for_files_that_fail_the_verification() {
-    let (error, ..) = verification_errors().remove(3);
+    // The last of them: a driver file without a valid signature.
+    let (error, ..) = verification_errors().pop().unwrap();
     let fake = Fake::with(|state| state.verify_error = Some(error));
     let evidence = fake.run();
     assert_eq!(evidence.result, Some(TestResult::Failed));
