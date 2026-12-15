@@ -1488,6 +1488,12 @@ fn a_variant_run_loads_the_variants_archive_and_takes_no_doctor_report() {
     }
     assert_eq!(bench.runner.count_from("doctor-launch"), 0);
     assert!(doctor_launches(&bench).is_empty());
+    // No step says that doctor runs.
+    let service = &step(&summary, "service").detail;
+    assert!(
+        service.ends_with("badwire doctor --json is not run in a variant run (the doctor steps)")
+    );
+    assert!(summary.steps.iter().all(|step| !step.detail.contains("doctor --json runs")));
     assert_eq!(bench.runner.count_from("doctor-read"), 0);
     assert!(!bench.dir.join("doctor-before.json").exists());
     assert!(!bench.dir.join("doctor-after.json").exists());
@@ -1602,6 +1608,14 @@ fn a_normal_run_of_t_drv_1_has_no_variant_and_runs_doctor() {
     for name in ["doctor-before", "doctor-after"] {
         assert_eq!(step(&summary, name).result, StepResult::Ok, "{name}");
     }
+    assert!(
+        step(&summary, "service").detail.ends_with(
+            "which is not built yet; badwire doctor --json runs in the doctor steps of a run with \
+             a driver test"
+        ),
+        "{}",
+        step(&summary, "service").detail
+    );
     assert_eq!(doctor_launches(&bench).len(), 2);
     let launch = tests_launch(&bench);
     assert!(

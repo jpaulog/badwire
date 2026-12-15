@@ -393,7 +393,8 @@ impl WinDivert {
     ///
     /// The error is the Win32 code read right after the call. `WinDivertOpen` reports failure
     /// as `INVALID_HANDLE_VALUE` and, on two allocation failures, as `NULL`
-    /// (`dll/windivert.c`, 2.2.2); both are failures here, and the code can then be 0.
+    /// (`dll/windivert.c`, 2.2.2; the source of the other known releases was not read); both
+    /// are failures here, whichever library returned them, and the code can then be 0.
     /// [`Win32Error::DRIVER_BLOCKED`] (1275) means Code Integrity or security software refused
     /// the driver.
     pub fn open(
@@ -405,9 +406,11 @@ impl WinDivert {
     ) -> Result<Handle<'_>, Win32Error> {
         // SAFETY: `filter` is a NUL-terminated string that outlives the call; the layer and
         // the flags are values of windivert.h, which `Layer` and `OpenFlags` only hold; any
-        // priority is passed as it is, since WinDivertOpen itself refuses one out of range
-        // with ERROR_INVALID_PARAMETER; `self.open` is WinDivertOpen, with this signature by
-        // the safety contract of `load_unpinned`, from a module that is never unloaded.
+        // priority is passed as it is: it is an INT16 passed by value, which every value
+        // fits, and that WinDivertOpen itself refuses one out of range with
+        // ERROR_INVALID_PARAMETER was read from the source of 2.2.2 only and is not what
+        // makes the call sound; `self.open` is WinDivertOpen, with this signature by the
+        // safety contract of `load_unpinned`, from a module that is never unloaded.
         let raw = unsafe { (self.open)(filter.as_ptr(), layer.code(), priority, flags.bits()) };
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(last_error());

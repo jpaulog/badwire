@@ -18,7 +18,8 @@ use badwire_doctor::host::{command, registry};
 
 use super::{
     DOCTOR_TIMEOUT, EVIDENCE_FILE, Evidence, ID, KeyState, Library, Machine, Opened, SERVICE_KEY,
-    Tool, collect_signers, key_state, report, run_steps, sc_exe, write_evidence, write_synced,
+    Tool, collect_signers, key_state, report, run_steps, sc_exe, variant_message, write_evidence,
+    write_synced,
 };
 use crate::doctor::Moment;
 use crate::report::{TestReport, TestResult};
@@ -152,14 +153,15 @@ pub(super) fn run(
     let dir = out.join(ID);
     if let Err(error) = fs::create_dir_all(&dir) {
         // Without a place for the evidence, nothing is loaded.
+        let message =
+            format!("could not create {}: {error}; the driver was not loaded", dir.display());
+        // Nothing was verified yet; a variant run's message still says that it is one.
+        let message = if variant { variant_message(None, &message) } else { message };
         return TestReport {
             id: ID.to_owned(),
             result: TestResult::Error,
             duration_s: started.elapsed().as_secs_f64(),
-            message: Some(format!(
-                "could not create {}: {error}; the driver was not loaded",
-                dir.display()
-            )),
+            message: Some(message),
             artefacts: Vec::new(),
         };
     }

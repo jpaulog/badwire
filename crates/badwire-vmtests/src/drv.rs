@@ -1506,11 +1506,18 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
     // loaded, so that it is not read as the result of the release badwire ships.
     let message = if evidence.variant {
         let release = evidence.verification.as_ref().and_then(|verification| verification.release);
-        format!("variant run of {}: {message}", release.unwrap_or(NO_RELEASE))
+        variant_message(release, &message)
     } else {
         message
     };
     TestReport { id: ID.to_owned(), result, duration_s, message: Some(message), artefacts }
+}
+
+/// The message of a variant run: `message` after `variant run of`, the name of the release
+/// the files verified as, and a colon. Without a verified release, `release` is `None` and
+/// the message says so in the name's place.
+fn variant_message(release: Option<&str>, message: &str) -> String {
+    format!("variant run of {}: {message}", release.unwrap_or(NO_RELEASE))
 }
 
 /// Runs T-DRV-1 with the unpacked x64 WinDivert files in `windivert` and the program

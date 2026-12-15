@@ -2841,7 +2841,10 @@ Decisions where the spec and the task were silent:
   happens: a variant run that is refused at the `archive` step carries it too, and its
   `variant` key is set.
 - **`variant` comes after `filter`** in `summary.json`. `junit.xml` and `results.json` do
-  not name the variant; the test's message, which starts with `variant run of`, is in both.
+  not name the variant. A message that `badwire-vmtests` wrote starts with `variant run of`
+  and is in both. A message the harness writes for a test that did not run or left no
+  result (`not run: ...`) has no such start: it is never a pass, and `summary.json` beside
+  it has the key and the warning.
 - **`latest` shows a variant run** like any other. Whoever reads `latest/summary.json` for
   T-DRV-1 must read `variant`: the result of a variant run says nothing of the shipped
   release. Not making `latest` for a variant run was considered and not done: the task did
@@ -2882,8 +2885,10 @@ No variant run was made. Nothing below is known:
 - **The widened gate of the safe load**: `Verified::library_is_known` now accepts the
   library of any release in `KNOWN_RELEASES`, and the `// SAFETY:` comment of
   `WinDivert::load` and the one above the first `transmute` in `load_unpinned` rest on the
-  header being identical in the five archives. No `unsafe` block changed, but the argument
-  for one did.
+  header being identical in the five archives. The `// SAFETY:` comment of
+  `WinDivert::open` now says that the priority is sound to pass because it is an `INT16`
+  by value, and that the library refusing one out of range was read from the 2.2.2 source
+  only. No `unsafe` block changed, but the arguments written above three of them did.
 - **The new public items of `badwire-divert`**: `WINDIVERT_2_2_1_A`, `WINDIVERT_2_2_0_A`,
   `WINDIVERT_2_2_0_B`, `WINDIVERT_2_2_0_C` and `KNOWN_RELEASES`.
 - **The committed hashes**: the four archive hashes in `xtask.toml` and the file hashes of
@@ -2893,7 +2898,11 @@ No variant run was made. Nothing below is known:
   `cargo xtask vm-test --variant <name>`, and `[windivert.variants."<name>"]`.
 - **The new keys**: `variant` in `evidence.json` and `variant` in `summary.json`.
   `AGENTS.md` lists the keys of `summary.json` without `variant`, and its VM-suite commands
-  without `--variant`. The task did not edit `AGENTS.md`; that is the owner's to do.
+  without `--variant`. Its bullet on runs with a driver test says that such a run takes a
+  `badwire doctor` report before and after the tests and stops before any test when the
+  first is not clean: that does not hold for a variant run, and section 12 now says so. By
+  `AGENTS.md`'s own rule the spec wins and the conflict is reported here. The task did not
+  edit `AGENTS.md`; that is the owner's to do.
 - **A variant run loads a driver without a doctor report before it** (above), in the test
   VM only.
 - **The spec**: section 3 (the binding bullet and the verification bullet) and section 12
@@ -2901,3 +2910,27 @@ No variant run was made. Nothing below is known:
   `summary.json`, Selection). The catalog row of T-DRV-1 is unchanged.
 - **`driver-policy.md`** records the four archives without saying who downloaded or
   approved them: the task was not told.
+
+### What the review of this part changed, and what it left
+
+The reviewer subagent read the three commits of this part. Fixed after it:
+
+- The one message of T-DRV-1 that `real.rs` writes itself, when the folder for the evidence
+  cannot be made, starts with `variant run of no verified release:` in a variant run, like
+  every other message of one.
+- The `service` step of a variant run no longer says that doctor runs in the doctor steps.
+- Section 12, step 3, says that a variant run takes no doctor report, and Variant runs says
+  that the archive's file name is compared with the table's name without regard to case.
+- The three corrections above in this part: the `// SAFETY:` comment of `open`, the
+  sentence on `junit.xml`, and the `AGENTS.md` bullet in the list for review.
+
+Left as it is:
+
+- **No test runs the two `main` functions.** `variant_problem` and `variant_of` are tested,
+  and so is the refusal at the `archive` step. That `vm_test::main` exits with 2 or 1 on
+  them, and that `badwire-vmtests` exits with 2, is read from the code: `vm_test::main`
+  reads the real `xtask.toml` and removes the real `latest`, and no other exit of either
+  `main` has a test.
+- **Step 3 in the list under One command** still reads "Installs the service and runs
+  `badwire doctor --json`": it is the plan for the service, and the paragraph on step 3
+  below it is what says how the harness does it today.

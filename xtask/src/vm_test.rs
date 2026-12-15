@@ -784,14 +784,18 @@ impl Run<'_> {
             );
         }
         let now = self.host.now();
+        let doctor = if plan.variant.is_some() {
+            "badwire doctor --json is not run in a variant run (the doctor steps)"
+        } else {
+            "badwire doctor --json runs in the doctor steps of a run with a driver test"
+        };
         self.step(
             "service",
             now,
             StepResult::Skipped,
-            String::from(
+            format!(
                 "the service half of section 12's step 3 (install badwired) waits for the \
-                 service, which is not built yet; badwire doctor --json runs in the doctor \
-                 steps of a run with a driver test",
+                 service, which is not built yet; {doctor}"
             ),
         );
         if plan.loads_driver() {

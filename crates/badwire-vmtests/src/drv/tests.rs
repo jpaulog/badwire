@@ -2527,3 +2527,18 @@ fn the_signer_of_a_signed_file_is_reported_with_its_certificate() {
         assert!(file["timestamp_signer_thumbprint"].is_string(), "{file}");
     }
 }
+
+#[test]
+fn every_message_of_a_variant_run_starts_with_what_it_is() {
+    // The steps' own messages go through `report`; the one message the real machine writes
+    // before any step, when the evidence has no folder, is built with the same words.
+    assert_eq!(
+        variant_message(Some("WinDivert 2.2.0-B x64"), "the driver was not loaded"),
+        "variant run of WinDivert 2.2.0-B x64: the driver was not loaded"
+    );
+    assert_eq!(
+        variant_message(None, "could not create C:\\r\\T-DRV-1: denied; the driver was not loaded"),
+        "variant run of no verified release: could not create C:\\r\\T-DRV-1: denied; the driver \
+         was not loaded"
+    );
+}
