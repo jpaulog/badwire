@@ -1949,7 +1949,8 @@ its ID be given to another process, which the script would then have stopped. No
 process is read again by its ID just before the stop, and stopped only if its creation date
 and its program's path are the ones listed. A process that is no longer the same is not
 stopped and counts as gone, and the later looks that decide "gone" or "still runs" use the
-same three facts.
+same three facts. (The eighth part changed this: such a process is now listed as skipped,
+not as gone, and is left out of the later looks.)
 
 A test runs the script on the host against a process the test starts, with the looks by ID
 changed as if the ID had been reused (another creation date, another program path, no
@@ -2303,7 +2304,10 @@ The change: the answer has a third list, `skipped`, each entry `name (id)` like 
   with that ID did not have the creation time and program path listed: ...", and says "none
   of its processes in the VM was stopped" when that is all there was.
 - A skipped process is no survivor: it adds no warning that what is collected may be
-  partial. The usual cause is that the listed process ended and its ID was given out again,
+  partial. This is a change beyond the wording. Before, the later looks covered every
+  listed process, so one whose second read differed only for a moment and that still ran
+  afterwards was reported as still running, with the warning; now it is left out of those
+  looks. The usual cause is that the listed process ended and its ID was given out again,
   and then nothing of the harness holds a file open. The other reading, a listed process
   whose program path can no longer be read while it ends, is not told from it; the run's
   reason names the process either way. The owner may want a warning here too.

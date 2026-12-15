@@ -712,8 +712,8 @@ pub(crate) const STOP_WAIT_S: u32 = 5;
 /// The guest's part of [`stop`]. `Stop-Process -Force` returns before the process is gone and,
 /// with its errors silenced, says nothing when it could not end one. So each process is looked
 /// for again, by its ID, its creation time and its program's path, for at most `$wait`
-/// seconds, and the answer says which are gone and which still run, each as the string
-/// `name (id)`.
+/// seconds, and the answer says which are gone, which still run and which were left alone,
+/// each as the string `name (id)`.
 ///
 /// Between the listing and the stop a listed process can end and its ID go to another one. So
 /// each process is read again by its ID just before `Stop-Process -Id`, and stopped only if
@@ -765,7 +765,7 @@ $aliveIds = @(foreach ($one in $alive) { $one.id })
 }"#;
 
 /// Stops every guest process that runs a program from the harness's bin folder, and reports
-/// which of them are gone and which still run ([`Stopped`]).
+/// which of them are gone, which still run and which it left alone ([`Stopped`]).
 pub(crate) fn stop(vm_id: &str, target: &str) -> Script {
     let bin = format!("{GUEST_BIN}\\");
     let arguments = [quote(&bin), STOP_WAIT_S.to_string()];
