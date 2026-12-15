@@ -28,6 +28,7 @@ allow-unwrap-in-tests = true
 # `badwire_doctor::run` runs doctor's checks on the real machine: elevated it runs CiTool, and
 # when a WinDivert driver already runs it loads the library. Its one caller is `badwire doctor`
 # (`crates/badwire-cli/src/main.rs`); a test or a tool of the gate must not become a second.
+# There too the `#[expect]` sits on the one statement that calls it, not on the function.
 disallowed-methods = [
     { path = "badwire_doctor::run", reason = "it runs doctor's checks on the real machine, which loads WinDivert.dll when a driver already runs: only `badwire doctor` calls it (AGENTS.md, Safety rules)", allow-invalid = true },
     { path = "badwire_divert::windivert::WinDivert::open", reason = "it installs and starts the WinDivert driver when none is loaded: only T-DRV-1 inside the test VM, and later the service; `badwire doctor` uses `open_existing` (AGENTS.md, Safety rules)", allow-invalid = true },

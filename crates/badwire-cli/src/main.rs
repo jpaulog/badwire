@@ -80,13 +80,17 @@ fn printed(report: &badwire_doctor::report::Report, json: bool) -> Result<(Strin
 
 /// Runs the checks, prints them and returns the exit code of the verdict.
 #[cfg(windows)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "this is `badwire doctor` itself, the one caller of the checks on the real machine; \
-              they read, and reach WinDivert only when its driver already runs (clippy.toml)"
-)]
 fn doctor(json: bool) -> ExitCode {
-    match printed(&badwire_doctor::run(), json) {
+    // The expectation is on this statement alone, so that nothing else added to this function
+    // is excused with it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is `badwire doctor` itself, the one caller of the checks on the real \
+                  machine; they read, and reach WinDivert only when its driver already runs \
+                  (clippy.toml)"
+    )]
+    let report = badwire_doctor::run();
+    match printed(&report, json) {
         Ok((text, code)) => {
             print!("{text}");
             ExitCode::from(code)

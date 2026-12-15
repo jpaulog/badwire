@@ -689,8 +689,15 @@ pub(crate) const STOP_WAIT_S: u32 = 5;
 
 /// The guest's part of [`stop`]. `Stop-Process -Force` returns before the process is gone and,
 /// with its errors silenced, says nothing when it could not end one. So each process is looked
-/// for again, by its ID and its creation time, for at most `$wait` seconds, and the answer
-/// says which are gone and which still run, each as the string `name (id)`.
+/// for again, by its ID, its creation time and its program's path, for at most `$wait`
+/// seconds, and the answer says which are gone and which still run, each as the string
+/// `name (id)`.
+///
+/// Between the listing and the stop a listed process can end and its ID go to another one. So
+/// each process is read again by its ID just before `Stop-Process -Id`, and stopped only if
+/// its creation time and its program's path are the ones listed; one that is no longer the
+/// same counts as gone. The time between that read and the stop is not closed: PowerShell
+/// stops by ID, not through a handle.
 ///
 /// Processes are selected by the start of their program's path, so the first statement
 /// refuses a `$bin` that is not a drive path with at least one folder and a backslash at its
@@ -704,17 +711,20 @@ $found = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
         $id = [int]$process.ProcessId
         $label = 'process ' + $id
         if ([string]$process.Name -ne '') { $label = [string]$process.Name + ' (' + $id + ')' }
-        [pscustomobject]@{ id = $id; label = $label; created = $process.CreationDate }
+        [pscustomobject]@{ id = $id; label = $label; created = $process.CreationDate; path = $path }
     }
 })
 foreach ($one in $found) {
-    Stop-Process -Id $one.id -Force -ErrorAction SilentlyContinue
+    $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
+    if ($null -ne $now -and $now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) {
+        Stop-Process -Id $one.id -Force -ErrorAction SilentlyContinue
+    }
 }
 $deadline = [DateTime]::UtcNow.AddSeconds([int]$wait)
 while ($true) {
     $alive = @(foreach ($one in $found) {
         $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
-        if ($null -ne $now -and $now.CreationDate -eq $one.created) { $one }
+        if ($null -ne $now -and $now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) { $one }
     })
     if ($alive.Count -eq 0 -or [DateTime]::UtcNow -ge $deadline) { break }
     Start-Sleep -Milliseconds 200
@@ -1804,6 +1814,50 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
             // Nothing is left to stop.
             let answer = stop_here(&bin, "", STOP_WAIT_S);
             assert_eq!(answer, Stopped { stopped: vec![], alive: vec![] });
+        }
+
+        /// Between the listing and the stop a listed process can end and its ID go to another
+        /// process. So each one is read again by its ID just before it is stopped, and stopped
+        /// only if it is still the process that was listed.
+        #[test]
+        fn the_stop_leaves_a_process_that_is_no_longer_the_one_listed() {
+            // The listing is the real one. Each later look by ID is changed as `change` says,
+            // as if another process held the ID by then. `Stop-Process` is the real cmdlet: a
+            // script that stops by ID alone ends the process this test started, and fails here.
+            let reused = |change: &str| {
+                format!(
+                    "$real = Get-Command -Name Get-CimInstance -CommandType Cmdlet\n\
+                     function Get-CimInstance {{\n    param($ClassName, $Filter)\n    \
+                     if (-not $Filter) {{ return (& $real -ClassName $ClassName) }}\n    \
+                     $now = & $real -ClassName $ClassName -Filter $Filter\n    \
+                     if ($null -eq $now) {{ return $null }}\n    \
+                     $seen = [pscustomobject]@{{ ProcessId = $now.ProcessId; Name = $now.Name; \
+                     CreationDate = $now.CreationDate; ExecutablePath = $now.ExecutablePath }}\n    \
+                     {change}\n    $seen\n}}"
+                )
+            };
+            for (what, change) in [
+                ("another creation date", "$seen.CreationDate = $seen.CreationDate.AddSeconds(-1)"),
+                ("another program", "$seen.ExecutablePath = 'C:\\other\\sleeper.exe'"),
+                ("no program path", "$seen.ExecutablePath = $null"),
+            ] {
+                let mut sleeper = Sleeper::start();
+                let it = format!("sleeper.exe ({})", sleeper.child.id());
+                let answer = stop_here(&sleeper.bin(), &reused(change), 1);
+                assert!(
+                    sleeper.child.try_wait().unwrap().is_none(),
+                    "{what}: the process was stopped although it was no longer the one listed"
+                );
+                // The listed process counts as gone: what holds its ID now is not it.
+                assert_eq!(answer, Stopped { stopped: vec![it], alive: vec![] }, "{what}");
+            }
+
+            // Unchanged, the same looks let the process be stopped: the test's functions work.
+            let mut sleeper = Sleeper::start();
+            let it = format!("sleeper.exe ({})", sleeper.child.id());
+            let answer = stop_here(&sleeper.bin(), &reused(""), STOP_WAIT_S);
+            assert_eq!(answer, Stopped { stopped: vec![it], alive: vec![] });
+            assert!(!sleeper.child.wait().unwrap().success());
         }
 
         #[test]

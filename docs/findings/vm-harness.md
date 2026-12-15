@@ -1926,3 +1926,28 @@ held. Two gaps are closed:
   later doctor, from being read as clean.
 
 Both have tests, and section 12's clean rules list them.
+
+### The stop script checks each process again right before it stops it
+
+The guest's part of the `stop` script lists the processes under the harness's bin folder
+and then calls `Stop-Process -Id` for each. Between the two a listed process can end and
+its ID be given to another process, which the script would then have stopped. Now each
+process is read again by its ID just before the stop, and stopped only if its creation date
+and its program's path are the ones listed. A process that is no longer the same is not
+stopped and counts as gone, and the later looks that decide "gone" or "still runs" use the
+same three facts.
+
+A test runs the script on the host against a process the test starts, with the looks by ID
+changed as if the ID had been reused (another creation date, another program path, no
+path) and with the real `Stop-Process`: the process still runs afterwards and is reported
+as gone. With the looks unchanged the process is stopped.
+
+What stays open: the time between that last read and `Stop-Process` is short, not zero.
+Closing it needs a process handle held across the check and the stop, as the host's own
+process-tree code does; in the guest the script stops by ID.
+
+### The lint exception of `badwire doctor` covers one statement
+
+In `badwire-cli`, `#[expect(clippy::disallowed_methods)]` sat on the whole function
+`doctor`. It now sits on the one statement that calls `badwire_doctor::run`, so a call of
+another guarded function added to that function is a lint error.
