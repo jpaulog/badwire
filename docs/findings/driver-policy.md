@@ -469,8 +469,11 @@ four variants". The session that coordinates the M0 tasks then downloaded them w
 from the URLs above and computed every value in this section with a script that reads the
 zip stream in memory, the header's SHA-256 included: `include/windivert.h` is 20,041 bytes
 with SHA-256 `5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9` in each of
-the five. The task that built the variant run was given these values and did not open, hash
-or unpack an archive itself. The earlier approval quoted above names 2.2.2-A only. The open question
+the five. No human has confirmed that hash independently; the owner's confirmation is
+outstanding, and the safe load of the four releases other than 2.2.2-A rests on this one
+computation until it is given. The task that built the variant run was given these values
+and did not open, hash or unpack an archive itself. The earlier approval quoted above names
+2.2.2-A only. The open question
 above, whether reading zip entries in memory is "unpacked on the host", holds for these four
 as well.
 
@@ -487,10 +490,10 @@ Event Log of each run. Those files stay out of git.
 
 | Variant | Policy mode (`driver_policy.mode`) | Windows build | Outcome | Error code | Driver version | 3076 / 3077 | `.sys` signer chain | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| WinDivert-2.2.2-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid; a nested Microsoft signature is present but was not validated (below) | T-DRV-1 passed, 4 runs of 4 |
+| WinDivert-2.2.2-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid; a nested Microsoft signature is present but was not validated (below) | T-DRV-1 passed, 5 runs of 5 |
 | WinDivert-2.2.1-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid (same signer as 2.2.2-A); nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
 | WinDivert-2.2.0-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | COMODO EV chain valid; nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
-| WinDivert-2.2.0-B | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | DigiCert EV chain valid; nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
+| WinDivert-2.2.0-B | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | DigiCert EV chain valid; nested Microsoft signature present, not validated | variant run passed, 2 runs of 2 |
 | WinDivert-2.2.0-C | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | DigiCert EV chain valid; block also names a Microsoft cross-certificate root; nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
 | WinDivert-2.2.2-A | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.1-A | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
@@ -570,7 +573,11 @@ no result, and stays empty until a run fills it.
 One run each, on 15 December 2026, through
 `cargo xtask vm-test --filter T-DRV-1 --variant <name>` at commit `6b4a762` of the branch
 `m0-01-variant-matrix`: the same VM, restored from `clean` before each run and again after
-it, the same build and the same policy mode as the 2.2.2-A runs above. None was retried. A
+it, the same build and the same policy mode as the 2.2.2-A runs above. None was retried.
+Two more runs followed at commit `7b113c7`, after the harness learned to compare the release
+the test verified with the variant it was asked for: 2.2.0-B a second time, and the normal
+T-DRV-1 with 2.2.2-A a fifth time, on the branch whose safe load knows five releases. Both
+ended as before. A
 variant run is not T-DRV-1's verdict: `badwire doctor` is not run in it, because doctor
 checks the shipped release only (`docs/findings/vm-harness.md`, twelfth part).
 

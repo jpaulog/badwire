@@ -3018,3 +3018,35 @@ For the owner, added by this round to the list above:
 - **The user-facing text** of `LoadError::UnknownLibrary` changed.
 - **`junit.xml`** has another test case name in a variant run; section 12 says so.
 - Still without a test: the exit codes of the two `main` functions (above).
+
+### Third round: the Rust review of `6b4a762..7b113c7`, and two more runs
+
+The review found nothing that had to be fixed first, and four small points. Three are fixed:
+
+- **An evidence file that cannot be opened** was reported as "there is no such file"
+  whatever the error was. `read_variant_evidence` now says that only when the file is not
+  found, and gives the system's error text otherwise. The verdict was an error before and
+  is one now.
+- **The release name from the guest's evidence had no length limit** in the message, which
+  goes whole into `summary.json` and `junit.xml`; the evidence file may hold 16 MiB. The
+  message now shows at most 80 characters of it, after the control characters are removed.
+- **Two cases had no test:** an evidence file over the size limit, and one that is not
+  UTF-8. Both are an error, and both now have a test, with the fake runner only.
+- **`driver-policy.md` did not say** that nobody has confirmed the header's hash
+  independently, although the SAFETY comment of `WinDivert::load` cites that paragraph for
+  it. The paragraph says so now. `sys.rs` is unchanged by this round.
+
+One is left as it is. A message that already starts with `variant run of` is kept, whatever
+release it names, as section 12 describes. So when a variant run's test verified another
+release than the one asked for, then failed, and its evidence did not come back, the test's
+message names the release it verified and not the variant that was asked for. The result is
+the test's own failure, so this cannot make a pass; `summary.json` names the variant that
+was asked for in `variant` and in its warning.
+
+Two runs on the test VM followed at commit `7b113c7`, none retried, each ending with the
+second restore: the normal T-DRV-1 with 2.2.2-A passed, with both doctor reports clean, on
+the branch whose safe load knows five releases; and the 2.2.0-B variant passed a second
+time. In that run the harness read `vm/T-DRV-1/evidence.json`, found the release the test
+verified equal to the one the variant stands for, and wrote the test case to `junit.xml`
+as `T-DRV-1 (variant WinDivert-2.2.0-B)`. So the evidence check and the mark have each run
+once on the real VM, on their passing path. Their failing paths have not.
