@@ -1652,8 +1652,6 @@ const NO_SUCH_SERVICE: &str = "badwire-test-no-such-service-41c7";
 #[cfg(windows)]
 #[test]
 fn sc_exe_reports_a_running_service_and_a_missing_one() {
-    use badwire_doctor::host::service::sc_exe;
-
     // Only queries, and never of WinDivert: the RPC service, which every Windows runs, and a
     // name that does not exist.
     let running = sc_exe(&["query", "RpcSs"]).unwrap();

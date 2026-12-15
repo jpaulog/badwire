@@ -14,12 +14,11 @@ use badwire_divert::windivert::{
     Win32Error, WinDivert,
 };
 
-use badwire_doctor::host::service::sc_exe;
 use badwire_doctor::host::{command, registry};
 
 use super::{
     DOCTOR_TIMEOUT, EVIDENCE_FILE, Evidence, ID, KeyState, Library, Machine, Opened, SERVICE_KEY,
-    Tool, collect_signers, key_state, report, run_steps, write_evidence, write_synced,
+    Tool, collect_signers, key_state, report, run_steps, sc_exe, write_evidence, write_synced,
 };
 use crate::doctor::Moment;
 use crate::report::{TestReport, TestResult};

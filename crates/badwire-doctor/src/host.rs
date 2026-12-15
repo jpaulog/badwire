@@ -4,10 +4,11 @@
 //! whether the process is elevated ([`elevation`]), the state of a service ([`service`]), the
 //! machine's native architecture ([`architecture`]) and events of an event log ([`event_log`]).
 //!
-//! `badwire doctor` and the VM tests share them. Doctor only reads with them. Two of them run
-//! whatever they are given, [`command::run`] and [`service::sc_exe`]: T-DRV-1 stops and
-//! deletes its driver service through the second. Everything builds on every OS; outside Windows
-//! the readers return an error.
+//! `badwire doctor` and the VM tests share them. Doctor only reads with them. One of them runs
+//! whatever it is given, [`command::run`]; the only `sc.exe` call here is
+//! [`service::query`]. The runner of `sc.exe` with which T-DRV-1 stops and deletes its driver
+//! service is `badwire-vmtests`' own. Everything builds on every OS; outside Windows the
+//! readers return an error.
 
 pub mod architecture;
 pub mod command;

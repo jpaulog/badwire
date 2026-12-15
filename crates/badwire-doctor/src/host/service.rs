@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The state of a Windows service, read with `sc.exe` from `System32`.
 //!
-//! `sc.exe query` only reads. Its exit code is the Win32 error of the call it made (1060 is "no
-//! such service"), and the state is taken from the output line whose value is a state code
-//! followed by that state's name, which `sc.exe` does not translate.
+//! `sc.exe query` only reads, and it is the only `sc.exe` call this crate makes or offers:
+//! [`query`] takes a service name and nothing else. Its exit code is the Win32 error of the
+//! call it made (1060 is "no such service"), and the state is taken from the output line whose
+//! value is a state code followed by that state's name, which `sc.exe` does not translate.
 
 use std::time::Duration;
 
@@ -54,19 +55,13 @@ pub fn service_state(output: &str) -> Option<(u32, &'static str)> {
     })
 }
 
-/// Runs `sc.exe` from `System32` with `args`, with a time limit of [`SC_TIMEOUT`].
-///
-/// This module's callers decide what they run: `query` and `qc` read, `stop` and `delete`
-/// change a service.
-pub fn sc_exe(args: &[&str]) -> Result<Tool, String> {
-    let (status, bytes) = run_system32("sc.exe", args, SC_TIMEOUT)?;
+/// The state of the service named `name`, read with `sc.exe query` from `System32`, with a
+/// time limit of [`SC_TIMEOUT`]. It changes nothing: the verb is fixed, and `name` is passed
+/// as the one argument after it, so no value of it makes `sc.exe` do anything but query.
+pub fn query(name: &str) -> Result<Tool, String> {
+    let (status, bytes) = run_system32("sc.exe", &["query", name], SC_TIMEOUT)?;
     // The output is in the console's code page; the state names and numbers are ASCII.
     Ok(Tool { exit_code: status.code(), output: String::from_utf8_lossy(&bytes).into_owned() })
-}
-
-/// The state of the service named `name`, read with `sc.exe query`. It changes nothing.
-pub fn query(name: &str) -> Result<Tool, String> {
-    sc_exe(&["query", name])
 }
 
 #[cfg(test)]

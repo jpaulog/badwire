@@ -1090,6 +1090,17 @@ pub(crate) fn signers_script(folder: &Path) -> Result<String, String> {
     ))
 }
 
+/// Runs `sc.exe` from `System32` with `args`, with a time limit of [`SC_TIMEOUT`].
+///
+/// The caller decides what it runs: `query` and `qc` read, `stop` and `delete` change a
+/// service. T-DRV-1 removes its driver service with it; `badwire doctor`, whose library offers
+/// only the query, cannot.
+pub(crate) fn sc_exe(args: &[&str]) -> Result<Tool, String> {
+    let (status, bytes) = run_system32("sc.exe", args, SC_TIMEOUT)?;
+    // The output is in the console's code page; the state names and numbers are ASCII.
+    Ok(Tool { exit_code: status.code(), output: String::from_utf8_lossy(&bytes).into_owned() })
+}
+
 /// The signers of the two files in `folder`: `Get-AuthenticodeSignature` through
 /// `powershell.exe` from `System32`, with no profile and a time limit. It only reads the files.
 pub(crate) fn collect_signers(folder: &Path) -> Result<serde_json::Value, String> {
