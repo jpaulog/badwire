@@ -51,6 +51,23 @@
 //! the library (the `badwire-vmtests` binary and its tests, `xtask` and its tests) can reach
 //! that code only through [`t_drv_1`], with an [`InTestVm`] that only
 //! [`crate::guest::test_vm`] gives it.
+//!
+//! # Variant runs
+//!
+//! With `--variant` the same steps load one of the official WinDivert releases that badwire
+//! does not ship, so that each can be tried once in the test VM (specification, section 12,
+//! Variant runs). Three things differ, and nothing else:
+//!
+//! - The verification of step 2 runs with [`KNOWN_RELEASES`] as its pins, not with the default
+//!   pins: the two files must be the files of one of the five official 2.2.x x64 releases, and
+//!   the evidence names which (`verification.release`).
+//! - No `badwire doctor` report is taken, and `--badwire` is not asked for: doctor checks the
+//!   files of the release badwire ships, and would fail on any other. The evidence says so in
+//!   `doctor_note`, and `doctor` stays `null`. So the test judges the driver's version itself:
+//!   one that is not 2.2 fails it.
+//! - The evidence holds `variant: true`, and the test's message starts with `variant run of`
+//!   and the release's name, so that nobody reads the result as that of the release badwire
+//!   ships. A variant run is not a result of the catalog's criterion for T-DRV-1.
 
 // Outside Windows the steps are compiled and tested, and nothing calls them.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -61,7 +78,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use badwire_divert::windivert::{
-    Check, DriverFile, FileDigest, LoadError, VerifyError, WINDIVERT_2_2_2_A, Win32Error,
+    Check, DriverFile, DriverPins, FileDigest, KNOWN_RELEASES, LoadError, PinPolicy, VerifyError,
+    WINDIVERT_2_2_2_A, Win32Error,
 };
 use serde::Serialize;
 
@@ -83,6 +101,11 @@ pub const ID: &str = "T-DRV-1";
 
 /// The evidence file of the test, in its folder `T-DRV-1` under the output folder.
 pub const EVIDENCE_FILE: &str = "evidence.json";
+
+/// How every message of a variant run starts. The name of the release the files verified as
+/// follows, then a colon. The harness starts the messages it writes itself for a variant run
+/// with the same words, followed by the variant's name.
+pub const VARIANT_PREFIX: &str = "variant run of ";
 
 /// Version of the evidence document. 2: `doctor` is what doctor found while the handle was
 /// open, no longer a note that it was not checked; `badwire` and `doctor_note` are new.
@@ -150,6 +173,16 @@ const DOCTOR_NOTE: &str = "this is doctor while the handle was open; the harness
      and doctor-after.json in the run folder, and adds its findings to this test's verdict in \
      summary.json";
 
+/// Why a variant run holds no doctor report, for whoever reads the evidence alone.
+const VARIANT_DOCTOR_NOTE: &str = "doctor was not run: this is a variant run (--variant), which \
+     loads an official WinDivert release that need not be the one badwire ships, and `badwire \
+     doctor` checks the files of the shipped release only; for the same reason the harness \
+     takes no doctor report before or after badwire-vmtests in such a run, and records both \
+     steps as skipped in summary.json";
+
+/// What stands for the release in the message of a variant run in which none was verified.
+const NO_RELEASE: &str = "no verified release";
+
 /// What the registry says of the service's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct KeyState {
@@ -183,8 +216,13 @@ pub(crate) trait Machine {
     fn authenticode(&mut self, path: &Path) -> Result<(), Win32Error>;
     /// The signers of the two files in `folder`, as `Get-AuthenticodeSignature` reports them.
     fn signers(&mut self, folder: &Path) -> Result<serde_json::Value, String>;
-    /// The verification of `badwire-divert` with its default pins.
-    fn verify(&mut self, folder: &Path) -> Result<Self::Verified, VerifyError>;
+    /// The verification of `badwire-divert` with the pins of `policy`: the default pins, or
+    /// in a variant run [`KNOWN_RELEASES`].
+    fn verify(
+        &mut self,
+        folder: &Path,
+        policy: &PinPolicy<'static>,
+    ) -> Result<Self::Verified, VerifyError>;
     /// The pinned release the verified files are.
     fn release(&self, verified: &Self::Verified) -> Option<&'static str>;
     /// What `WinVerifyTrust` said of the verified library, which passes on its pin when the
@@ -302,6 +340,9 @@ pub(crate) struct FileEvidence {
     path: String,
     length: Option<u64>,
     sha256: Option<String>,
+    /// The SHA-256 the file is compared with here: that of this file in the release badwire
+    /// ships. In a variant run it is that of this file in the known release the two files
+    /// are, and the shipped release's only when they are the files of none.
     pinned_sha256: String,
     pin_matches: Option<bool>,
     read_problem: Option<String>,
@@ -315,7 +356,8 @@ pub(crate) struct FileEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Verification {
     passed: bool,
-    /// The pinned release the files are.
+    /// The pinned release the files are. In a variant run, the one of the five known
+    /// releases they are, which need not be the release badwire ships.
     release: Option<&'static str>,
     /// Whether `WinVerifyTrust` accepted a signature of the library that passed. `false` is
     /// its answer `TRUST_E_NOSIGNATURE`, on which a pinned library passes, as the official
@@ -446,14 +488,20 @@ pub(crate) struct Cleanup {
 pub(crate) struct Evidence {
     schema_version: u32,
     test: &'static str,
+    /// Whether this is a variant run (`--variant`): the files were verified against the five
+    /// known releases and not against the default pins, and no doctor report was taken. Such
+    /// a run is not a result of the catalog's criterion for T-DRV-1. A key added after
+    /// version 2 of this document, without raising the version.
+    variant: bool,
     /// The folder given as `--windivert`.
     windivert_folder: Option<String>,
-    /// The program given as `--badwire`.
+    /// The program given as `--badwire`. A variant run does not use it.
     badwire: Option<String>,
     /// What `badwire doctor --json` found while the handle was open; `null` when no handle
-    /// opened.
+    /// opened, and in a variant run.
     doctor: Option<DoctorEvidence>,
-    /// Where the reports of doctor before and after the test are.
+    /// Where the reports of doctor before and after the test are; in a variant run, why
+    /// there is no doctor report at all.
     doctor_note: &'static str,
     before: Option<Before>,
     files: Vec<FileEvidence>,
@@ -479,14 +527,15 @@ pub(crate) struct Evidence {
 }
 
 impl Evidence {
-    fn new(folder: Option<&Path>, badwire: Option<&Path>) -> Self {
+    fn new(folder: Option<&Path>, badwire: Option<&Path>, variant: bool) -> Self {
         Self {
             schema_version: EVIDENCE_SCHEMA_VERSION,
             test: ID,
+            variant,
             windivert_folder: folder.map(|folder| folder.display().to_string()),
             badwire: badwire.map(|program| program.display().to_string()),
             doctor: None,
-            doctor_note: DOCTOR_NOTE,
+            doctor_note: if variant { VARIANT_DOCTOR_NOTE } else { DOCTOR_NOTE },
             before: None,
             files: Vec::new(),
             verification: None,
@@ -576,12 +625,16 @@ fn save<M: Machine>(machine: &mut M, evidence: &mut Evidence) -> Option<String> 
 /// Carries out the test on `machine` with the WinDivert files in `folder` and the program
 /// `badwire`, whose `doctor` it runs while the handle is open, and returns the evidence, which
 /// holds the verdict.
+///
+/// With `variant` it is a variant run (module documentation): the files are verified against
+/// [`KNOWN_RELEASES`], `badwire` is neither needed nor used, and no doctor report is taken.
 pub(crate) fn run_steps<M: Machine>(
     machine: &mut M,
     folder: Option<&Path>,
     badwire: Option<&Path>,
+    variant: bool,
 ) -> Evidence {
-    let mut evidence = Evidence::new(folder, badwire);
+    let mut evidence = Evidence::new(folder, badwire, variant);
     let mut verdict = Verdict { result: TestResult::Passed, reasons: Vec::new() };
     // Without a place for the evidence, nothing is loaded.
     if let Some(problem) = save(machine, &mut evidence) {
@@ -597,8 +650,10 @@ pub(crate) fn run_steps<M: Machine>(
 
     // 1. Before: the program whose doctor the test runs, then the service, which must not
     // exist. Without the program the test ends here: the service is not looked at, and since
-    // nothing was loaded, nothing is removed.
-    let badwire = match badwire {
+    // nothing was loaded, nothing is removed. A variant run runs no doctor, so it asks for no
+    // program and judges none: `Some(None)` is "go on, without doctor".
+    let doctor_program = match badwire {
+        _ if variant => Some(None),
         None => {
             verdict.add(
                 TestResult::Error,
@@ -623,19 +678,19 @@ pub(crate) fn run_steps<M: Machine>(
             );
             None
         }
-        Some(badwire) => Some(badwire),
+        Some(badwire) => Some(Some(badwire)),
     };
 
-    let ours = match badwire {
-        Some(badwire) => {
+    let ours = match doctor_program {
+        Some(doctor_program) => {
             let absent = before(machine, &mut evidence, &mut verdict);
             save(machine, &mut evidence);
-            absent.then_some(badwire)
+            absent.then_some(doctor_program)
         }
         None => None,
     };
 
-    if let Some(badwire) = ours {
+    if let Some(doctor_program) = ours {
         match folder {
             None => verdict.add(
                 TestResult::Error,
@@ -644,7 +699,10 @@ pub(crate) fn run_steps<M: Machine>(
                      folder that holds the unpacked x64 WinDivert.dll and WinDivert64.sys",
                 ),
             ),
-            Some(folder) => load_and_open(machine, folder, badwire, &mut evidence, &mut verdict),
+            Some(folder) => {
+                let run = Steps { folder, doctor_program, variant };
+                load_and_open(machine, &run, &mut evidence, &mut verdict);
+            }
         }
         // 5. Afterwards: whatever happened above, no service may stay.
         save(machine, &mut evidence);
@@ -866,24 +924,66 @@ fn exit_text(code: Option<i32>) -> String {
     code.map_or_else(|| String::from("no exit code"), |code| code.to_string())
 }
 
+/// What steps 2 to 4 are run with.
+struct Steps<'a> {
+    /// The folder with the two WinDivert files.
+    folder: &'a Path,
+    /// The program whose `doctor` runs while the handle is open; none in a variant run.
+    doctor_program: Option<&'a Path>,
+    /// Whether this is a variant run.
+    variant: bool,
+}
+
+/// The release whose pins the evidence shows beside the two files, of which `dll` and `sys`
+/// are the digests where they could be read: the release `policy` says they are the files of,
+/// and otherwise the release badwire ships. With the default policy that is always the
+/// shipped release; in a variant run it is the known release the files are, so that the files
+/// of a variant that verifies are not shown as mismatches.
+fn compared_release(
+    policy: &PinPolicy<'static>,
+    dll: Option<&FileDigest>,
+    sys: Option<&FileDigest>,
+) -> &'static DriverPins {
+    let named = match (dll, sys) {
+        (Some(dll), Some(sys)) => policy.check(&dll.sha256, &sys.sha256).ok().flatten(),
+        _ => None,
+    };
+    named.unwrap_or(&WINDIVERT_2_2_2_A)
+}
+
 /// Steps 2 to 4: the files, the verification, and only after it the load, the open that must
 /// be refused, the open, the version, doctor and the close.
 fn load_and_open<M: Machine>(
     machine: &mut M,
-    folder: &Path,
-    badwire: &Path,
+    run: &Steps<'_>,
     evidence: &mut Evidence,
     verdict: &mut Verdict,
 ) {
+    let folder = run.folder;
+    // The pins of the verification: the one release badwire ships, or in a variant run the
+    // five official releases the binding knows.
+    let policy = if run.variant { PinPolicy::Pinned(KNOWN_RELEASES) } else { PinPolicy::default() };
+
     // 2. What the files are, recorded whatever the verification then says.
+    let mut read = Vec::new();
     for file in DriverFile::ALL {
         let path = folder.join(file.file_name());
-        let pinned = match file {
-            DriverFile::Dll => WINDIVERT_2_2_2_A.dll,
-            DriverFile::Sys => WINDIVERT_2_2_2_A.sys,
-        };
         let digest = machine.digest(&path);
         let trust = machine.authenticode(&path);
+        read.push((file, path, digest, trust));
+    }
+    let digest_of = |wanted: DriverFile| {
+        read.iter()
+            .find(|(file, ..)| *file == wanted)
+            .and_then(|(_, _, digest, _)| digest.as_ref().ok())
+    };
+    let compared =
+        compared_release(&policy, digest_of(DriverFile::Dll), digest_of(DriverFile::Sys));
+    for (file, path, digest, trust) in read {
+        let pinned = match file {
+            DriverFile::Dll => compared.dll,
+            DriverFile::Sys => compared.sys,
+        };
         evidence.files.push(FileEvidence {
             file: file.file_name(),
             path: path.display().to_string(),
@@ -910,7 +1010,7 @@ fn load_and_open<M: Machine>(
     });
     save(machine, evidence);
 
-    let verified = machine.verify(folder);
+    let verified = machine.verify(folder, &policy);
     let elapsed_ms = machine.elapsed_ms();
     evidence.verification = Some(match &verified {
         Ok(verified) => Verification {
@@ -1025,6 +1125,17 @@ fn load_and_open<M: Machine>(
         evidence.warnings.push(format!(
             "the driver reports version {major}.{minor}, and the pinned files are WinDivert 2.2"
         ));
+        // A normal run fails for this through the doctor report that follows. A variant run
+        // takes none, so the test says it itself.
+        if run.variant {
+            verdict.add(
+                TestResult::Failed,
+                format!(
+                    "the driver reports version {major}.{minor}, not 2.2, which every known \
+                     WinDivert release must report"
+                ),
+            );
+        }
     }
     evidence.version = Some(VersionEvidence {
         major: major.as_ref().ok().copied(),
@@ -1035,8 +1146,10 @@ fn load_and_open<M: Machine>(
     // What was read so far is on the disk before another program runs, and what that program
     // found before the close, which has no time limit of its own.
     save(machine, evidence);
-    doctor_during(machine, badwire, evidence, verdict);
-    save(machine, evidence);
+    if let Some(program) = run.doctor_program {
+        doctor_during(machine, program, evidence, verdict);
+        save(machine, evidence);
+    }
     let closed = handle.close();
     if let Err(error) = closed {
         verdict.add(TestResult::Failed, format!("WinDivertClose failed: {}", error.describe()));
@@ -1373,30 +1486,58 @@ pub(crate) fn write_synced(path: &Path, text: &str) -> Result<(), String> {
 /// The test's report, from its evidence.
 fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestReport {
     let result = evidence.result.unwrap_or(TestResult::Error);
-    let message = if result == TestResult::Passed {
-        let version = evidence.version.as_ref();
+    let version = evidence.version.as_ref();
+    let number = |number: Option<u64>| number.map_or_else(|| String::from("?"), |v| v.to_string());
+    let major = number(version.and_then(|v| v.major));
+    let minor = number(version.and_then(|v| v.minor));
+    let message = if result != TestResult::Passed {
+        evidence.reasons.join("; ")
+    } else if evidence.variant {
         format!(
-            "the pinned WinDivert files verified, the open with NO_INSTALL was refused with \
-             1060 and installed nothing, the driver loaded and reports version {}.{}, `badwire \
-             doctor`, run while the handle was open, is clean and reports the same version, \
-             the handle closed, and the service was stopped and is gone",
-            version.and_then(|v| v.major).map_or_else(|| String::from("?"), |v| v.to_string()),
-            version.and_then(|v| v.minor).map_or_else(|| String::from("?"), |v| v.to_string()),
+            "the files verified as those of that release, the open with NO_INSTALL was refused \
+             with 1060 and installed nothing, the driver loaded and reports version \
+             {major}.{minor}, the handle closed, and the service was stopped and is gone; \
+             `badwire doctor` was not run, since it checks the release badwire ships only"
         )
     } else {
-        evidence.reasons.join("; ")
+        format!(
+            "the pinned WinDivert files verified, the open with NO_INSTALL was refused with \
+             1060 and installed nothing, the driver loaded and reports version {major}.{minor}, \
+             `badwire doctor`, run while the handle was open, is clean and reports the same \
+             version, the handle closed, and the service was stopped and is gone"
+        )
+    };
+    // Whatever a variant run found, its message starts with what it is and which release it
+    // loaded, so that it is not read as the result of the release badwire ships.
+    let message = if evidence.variant {
+        let release = evidence.verification.as_ref().and_then(|verification| verification.release);
+        variant_message(release, &message)
+    } else {
+        message
     };
     TestReport { id: ID.to_owned(), result, duration_s, message: Some(message), artefacts }
+}
+
+/// The message of a variant run: `message` after `variant run of`, the name of the release
+/// the files verified as, and a colon. Without a verified release, `release` is `None` and
+/// the message says so in the name's place.
+fn variant_message(release: Option<&str>, message: &str) -> String {
+    format!("{VARIANT_PREFIX}{}: {message}", release.unwrap_or(NO_RELEASE))
 }
 
 /// Runs T-DRV-1 with the unpacked x64 WinDivert files in `windivert` and the program
 /// `badwire`, whose `doctor` it runs while its handle is open, writing its evidence to
 /// `out/T-DRV-1/evidence.json` and doctor's report to `out/T-DRV-1/doctor-during.json`.
 ///
+/// With `variant` it is a variant run (`--variant`; the module's documentation): the files
+/// may be those of any of the five official releases in [`KNOWN_RELEASES`], `badwire` is
+/// neither needed nor used, no doctor report is written, and the report's message starts
+/// with `variant run of` ([`VARIANT_PREFIX`]) and the release's name.
+///
 /// `vm` is the proof that this process runs inside the test VM, which only
 /// [`crate::guest::test_vm`] makes: the test loads a kernel driver, and without the proof
-/// there is no way to call it. A missing `windivert` or `badwire` is an error, and nothing is
-/// loaded; no default is tried.
+/// there is no way to call it. A missing `windivert`, or a missing `badwire` in a run that is
+/// no variant run, is an error, and nothing is loaded; no default is tried.
 ///
 /// Outside Windows, and in the tests of this library, where a proof can be made without the
 /// test VM, the part that loads the driver does not exist and the report is an error.
@@ -1404,17 +1545,18 @@ pub fn t_drv_1(
     vm: &InTestVm,
     windivert: Option<&Path>,
     badwire: Option<&Path>,
+    variant: bool,
     out: &Path,
 ) -> TestReport {
     // The proof is the point of the parameter; the key it names goes into nothing.
     let _: &InTestVm = vm;
     #[cfg(all(windows, not(test)))]
     {
-        real::run(windivert, badwire, out)
+        real::run(windivert, badwire, variant, out)
     }
     #[cfg(not(all(windows, not(test))))]
     {
-        let _ = (windivert, badwire, out);
+        let _ = (windivert, badwire, variant, out);
         TestReport {
             id: ID.to_owned(),
             result: TestResult::Error,

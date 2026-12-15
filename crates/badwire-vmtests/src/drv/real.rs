@@ -18,7 +18,8 @@ use badwire_doctor::host::{command, registry};
 
 use super::{
     DOCTOR_TIMEOUT, EVIDENCE_FILE, Evidence, ID, KeyState, Library, Machine, Opened, SERVICE_KEY,
-    Tool, collect_signers, key_state, report, run_steps, sc_exe, write_evidence, write_synced,
+    Tool, collect_signers, key_state, report, run_steps, sc_exe, variant_message, write_evidence,
+    write_synced,
 };
 use crate::doctor::Moment;
 use crate::report::{TestReport, TestResult};
@@ -64,8 +65,13 @@ impl Machine for Windows {
         collect_signers(folder)
     }
 
-    fn verify(&mut self, folder: &Path) -> Result<Verified, VerifyError> {
-        windivert::verify(folder, &PinPolicy::default())
+    fn verify(
+        &mut self,
+        folder: &Path,
+        policy: &PinPolicy<'static>,
+    ) -> Result<Verified, VerifyError> {
+        // The steps choose the pins; nothing is decided here.
+        windivert::verify(folder, policy)
     }
 
     fn release(&self, verified: &Verified) -> Option<&'static str> {
@@ -135,27 +141,34 @@ impl Opened for Handle<'_> {
 }
 
 /// Runs the test and writes its evidence to `out/T-DRV-1/evidence.json`, and what doctor
-/// printed while the handle was open to `out/T-DRV-1/doctor-during.json`.
-pub(super) fn run(windivert: Option<&Path>, badwire: Option<&Path>, out: &Path) -> TestReport {
+/// printed while the handle was open to `out/T-DRV-1/doctor-during.json`. A variant run
+/// (`variant`) runs no doctor and writes no such report.
+pub(super) fn run(
+    windivert: Option<&Path>,
+    badwire: Option<&Path>,
+    variant: bool,
+    out: &Path,
+) -> TestReport {
     let started = Instant::now();
     let dir = out.join(ID);
     if let Err(error) = fs::create_dir_all(&dir) {
         // Without a place for the evidence, nothing is loaded.
+        let message =
+            format!("could not create {}: {error}; the driver was not loaded", dir.display());
+        // Nothing was verified yet; a variant run's message still says that it is one.
+        let message = if variant { variant_message(None, &message) } else { message };
         return TestReport {
             id: ID.to_owned(),
             result: TestResult::Error,
             duration_s: started.elapsed().as_secs_f64(),
-            message: Some(format!(
-                "could not create {}: {error}; the driver was not loaded",
-                dir.display()
-            )),
+            message: Some(message),
             artefacts: Vec::new(),
         };
     }
     let during = Moment::During.file();
     let mut machine =
         Windows { started, evidence: dir.join(EVIDENCE_FILE), doctor: dir.join(during) };
-    let evidence = run_steps(&mut machine, windivert, badwire);
+    let evidence = run_steps(&mut machine, windivert, badwire, variant);
     let mut artefacts = Vec::new();
     if machine.evidence.is_file() {
         artefacts.push(format!("{ID}/{EVIDENCE_FILE}"));

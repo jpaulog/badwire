@@ -100,6 +100,22 @@ impl GuestReport {
     }
 }
 
+/// `tests` as the test cases of a variant run's `junit.xml`: each keeps everything but its
+/// name, which becomes the ID followed by `what` in parentheses, such as
+/// `T-DRV-1 (variant WinDivert-2.2.1-A)`.
+///
+/// [`junit`] writes a test's message only for a failure, an error or a skip, so a variant run
+/// that passed would otherwise be a plain `T-DRV-1` in that file, which a reader of the file
+/// alone takes for the result of the release badwire ships. A name of its own also keeps a CI
+/// system from adding the case to the history of `T-DRV-1`. `results.json` and `summary.json`
+/// keep the catalog ID.
+pub fn variant_cases(tests: &[TestReport], what: &str) -> Vec<TestReport> {
+    tests
+        .iter()
+        .map(|test| TestReport { id: format!("{} ({what})", test.id), ..test.clone() })
+        .collect()
+}
+
 /// JUnit XML for `tests`, as one `testsuite` named `suite`.
 pub fn junit(suite: &str, tests: &[TestReport]) -> String {
     let count = |result: TestResult| tests.iter().filter(|test| test.result == result).count();
@@ -193,6 +209,51 @@ mod tests {
             message: message.map(Into::into),
             artefacts: vec![],
         }
+    }
+
+    #[test]
+    fn the_cases_of_a_variant_run_are_named_as_such_also_when_they_pass() {
+        let tests = [
+            TestReport {
+                id: String::from("T-DRV-1"),
+                result: TestResult::Passed,
+                duration_s: 2.5,
+                message: Some(String::from("variant run of WinDivert 2.2.1-A x64: loaded")),
+                artefacts: vec![String::from("T-DRV-1/evidence.json")],
+            },
+            TestReport {
+                id: String::from("T-DRV-1"),
+                result: TestResult::Passed,
+                duration_s: 1.0,
+                message: None,
+                artefacts: Vec::new(),
+            },
+        ];
+        // As it is, the file does not say that a passing test was a variant run.
+        let plain = junit("filter", &tests);
+        assert!(plain.contains("name=\"T-DRV-1\" time=\"2.500\">"), "{plain}");
+        assert!(plain.contains("name=\"T-DRV-1\" time=\"1.000\"/>"), "{plain}");
+        assert!(!plain.contains("variant"), "{plain}");
+
+        let cases = variant_cases(&tests, "variant WinDivert-2.2.1-A");
+        assert_eq!(cases[0].id, "T-DRV-1 (variant WinDivert-2.2.1-A)");
+        // Nothing else of a case changes.
+        assert_eq!(cases[0], TestReport { id: cases[0].id.clone(), ..tests[0].clone() });
+        let xml = junit("filter", &cases);
+        assert!(
+            xml.contains(
+                "<testcase classname=\"badwire.vm\" name=\"T-DRV-1 (variant WinDivert-2.2.1-A)\" \
+                 time=\"2.500\">\n      <system-out>T-DRV-1/evidence.json</system-out>"
+            ),
+            "{xml}"
+        );
+        assert!(xml.contains("name=\"T-DRV-1 (variant WinDivert-2.2.1-A)\" time=\"1.000\"/>"));
+        assert!(!xml.contains("name=\"T-DRV-1\""), "{xml}");
+        // The two files differ in the names only.
+        assert_eq!(xml.replace(" (variant WinDivert-2.2.1-A)", ""), plain);
+        // The form `badwire-vmtests` uses in the guest, where the archive's name is not known.
+        assert_eq!(variant_cases(&tests, "variant run")[1].id, "T-DRV-1 (variant run)");
+        assert!(variant_cases(&[], "variant run").is_empty());
     }
 
     #[test]

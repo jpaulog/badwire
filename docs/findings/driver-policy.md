@@ -24,6 +24,12 @@ Third update of 15 December 2026: the owner has ruled on conflict 8 (a summary m
 recorded, the result files may not), and the 2.2.2-A row for evaluation mode is filled:
 "Results" below.
 
+Fourth update of 15 December 2026: on the owner's approval the four other archives were
+downloaded ("Who did what, for the four archives" below), and each was loaded once in the
+test VM through a variant run of T-DRV-1; their evaluation rows are filled. `run-matrix.ps1`
+has still not run, nothing has run on the host, and no enforcement row is filled. This file
+still holds no go or no-go, so task M0-01 is not done.
+
 ## What was built
 
 `spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task
@@ -275,10 +281,10 @@ GitHub REST API (`gh api repos/basil00/WinDivert/releases`), which serves the sa
   v2.2.1 and v2.2.2 notes contain only the version title, so what those two releases changed
   was not read. B and C exist only for 2.2.0, the oldest of the three, so "each official variant"
   (T-DRV-2) is taken to mean these five archives (conflict 4).
-- Of the five archives, only `WinDivert-2.2.2-A.zip` from GitHub has been downloaded
-  ("Provenance of the downloaded archive"). The other four have not, and neither has the
-  reqrypt.org copy: whether that copy of 2.2.2-A is byte-identical to the GitHub one is unknown
-  until both are hashed.
+- When this was written, only `WinDivert-2.2.2-A.zip` from GitHub had been downloaded
+  ("Provenance of the downloaded archive"). The other four followed on 15 December 2026 and
+  are recorded there too. The reqrypt.org copy has not been downloaded: whether that copy of
+  2.2.2-A is byte-identical to the GitHub one is unknown until both are hashed.
 - The spec cites [WinDivert issue 414](https://github.com/basil00/WinDivert/issues/414)
   (2 December 2026): WinDivert 2.2.2 variant A fails with error 1275 on Windows 11 build 26300
   with the Windows Driver Policy enabled. On 14 December 2026 it is open with no comments and no
@@ -387,16 +393,19 @@ in which nothing restores this one. The spec's plan for T-DRV-2 does not account
 
 ### Provenance of the downloaded archive
 
-One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2.2.2-A.zip`
-(git-ignored, never committed).
+Five archives are on the host, zipped, in `spikes/driver-probe/variants/` (git-ignored, never
+committed). The first was `WinDivert-2.2.2-A.zip`, the release badwire ships: the points
+below were written for it when it was the only one. The other four are under "The four other
+archives" at the end of this section.
 
 - **Who, when, how.** The session that orchestrates task M0-09 downloaded it on 15 December
   2026 with `curl` from
   `https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip`.
 - **On what approval.** The owner approved in that session "downloading the WinDivert archive
-  and loading the driver inside the Win11 VM through `cargo xtask vm-test` for M0-09". Only
-  this archive is approved and downloaded; the other four (2.2.1-A, 2.2.0-A, 2.2.0-B, 2.2.0-C)
-  are not.
+  and loading the driver inside the Win11 VM through `cargo xtask vm-test` for M0-09". When
+  this was written, only this archive was approved and downloaded; the other four (2.2.1-A,
+  2.2.0-A, 2.2.0-B, 2.2.0-C) were not. They have been downloaded since (below); that
+  approval names this archive only.
 - **What it is.** 405137 bytes, the size the GitHub API lists for the asset (table above).
   SHA-256 `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`. As said above,
   that hash shows only that a file is the one that was downloaded; no value from the author
@@ -418,22 +427,80 @@ One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2
   entries in memory is inside that rule is for the owner to say; if it is not, the pins in
   `badwire-divert` have to be computed again inside the VM.
 
+**The four other archives** (for the variant runs of T-DRV-1; `vm-harness.md`, twelfth part).
+They were downloaded on 15 December 2026 from the project's GitHub releases, at the URLs of
+the table in "(a) Official WinDivert 2.2.x archives". Each has the size that table lists for
+it from GitHub's release listing. They are kept zipped beside the first one and are
+git-ignored.
+
+| Archive | Size (bytes) | SHA-256 of the archive | URL |
+| --- | --- | --- | --- |
+| WinDivert-2.2.1-A.zip | 405023 | `cf78031e9de3948e65a7d1ef197dbc3c9d4d67c5ac6a220f3b8a1c540b5e5dfd` | https://github.com/basil00/WinDivert/releases/download/v2.2.1/WinDivert-2.2.1-A.zip |
+| WinDivert-2.2.0-A.zip | 394610 | `2a7630aac0914746fbc565ac862fa096e3e54233883ac52d17c83107496b7a7f` | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-A.zip |
+| WinDivert-2.2.0-B.zip | 391608 | `9314cc87a362476e71f0818399fea57d05fd75ab33019962ed909cc5919a234c` | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-B.zip |
+| WinDivert-2.2.0-C.zip | 393068 | `bb66d1a8fa068c91fd9ec0710288da882464552e211fa8f903c8f0185880f915` | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-C.zip |
+
+The files inside, hashed as those of 2.2.2-A were: from the zip stream in memory on the host,
+with no entry written to disk, and nothing loaded or run.
+
+| Archive | `x64/WinDivert.dll` (bytes, SHA-256) | `x64/WinDivert64.sys` (bytes, SHA-256) |
+| --- | --- | --- |
+| WinDivert-2.2.1-A.zip | 47616, `4b0bdd875d02df084d87d1573bcecf393d67da4ab3ddcce725af2f477b90d87e` | 94664, `8248306bcc5fae20fd4f3d5c44f962c85cddbe020b34a1799350ce2034154b7d` |
+| WinDivert-2.2.0-A.zip | 47104, `6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e` | 90288, `5c3e7bbb06ebb134bed7b1231fdf3139a2052cbe5e8c8418e54237933b51bb4e` |
+| WinDivert-2.2.0-B.zip | 47104, `6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e` | 89152, `d996bfeaeee6065c68e7898105e84639511e0a64efc5b975efdb7b2b09a55e33` |
+| WinDivert-2.2.0-C.zip | 47104, `6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e` | 90456, `66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3` |
+
+What holds for all five archives, 2.2.2-A included, read the same way:
+
+- Each holds `<archive name>/x64/WinDivert.dll` and `<archive name>/x64/WinDivert64.sys`.
+- **`include/windivert.h` is the same file in all five, byte for byte** (its SHA-256 starts
+  `5017a1768c1592fd`). It declares `WinDivertOpen(const char *filter, WINDIVERT_LAYER layer,
+  INT16 priority, UINT64 flags)`, `WinDivertGetParam(HANDLE, WINDIVERT_PARAM, UINT64 *)` and
+  `WinDivertClose(HANDLE)`, with `WINDIVERT_LAYER_NETWORK = 0`, `WINDIVERT_FLAG_SNIFF =
+  0x0001`, `WINDIVERT_FLAG_NO_INSTALL = 0x0010`, `WINDIVERT_PARAM_VERSION_MAJOR = 3` and
+  `WINDIVERT_PARAM_VERSION_MINOR = 4`. `badwire-divert` rests on this: its safe load takes the
+  library of any of the five (`KNOWN_RELEASES`), while the default pins stay 2.2.2-A alone
+  (section 3).
+- **The three 2.2.0 archives hold one `WinDivert.dll`** and differ in `WinDivert64.sys`, as
+  their release notes say ("equivalent modulo the driver signature"). A pin of a release is
+  the pair of both hashes, so the driver file tells A, B and C apart.
+- No `WinDivert.dll` carries an embedded signature (its certificate table is empty), and
+  every `WinDivert64.sys` has a certificate table. Whose signatures those are, and whether
+  Windows accepts them, is for the runs.
+
+Who did what, for the four archives: on 15 December 2026 the owner was asked "do you want me
+to download the other four official WinDivert archives (2.2.1-A, 2.2.0-A, 2.2.0-B, 2.2.0-C)
+and run T-DRV-1 for each in the VM?" and answered "yes, record the results and run the other
+four variants". The session that coordinates the M0 tasks then downloaded them with `curl`
+from the URLs above and computed every value in this section with a script that reads the
+zip stream in memory, the header's SHA-256 included: `include/windivert.h` is 20,041 bytes
+with SHA-256 `5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9` in each of
+the five. No human has confirmed that hash independently; the owner's confirmation is
+outstanding, and the safe load of the four releases other than 2.2.2-A rests on this one
+computation until it is given. The task that built the variant run was given these values
+and did not open, hash or unpack an archive itself. The earlier approval quoted above names
+2.2.2-A only. The open question
+above, whether reading zip entries in memory is "unpacked on the host", holds for these four
+as well.
+
 ## Results
 
-**Run for one variant in one mode.** The 2.2.2-A row for evaluation mode is filled, from four
-runs of T-DRV-1 through `cargo xtask vm-test` on 15 December 2026 ("What the 2.2.2-A runs
-showed" below). Every other row is still not run. The rows were meant to come from
+**Run for all five variants in evaluation mode; not run in enforcement.** The 2.2.2-A row is
+filled from five runs of T-DRV-1 through `cargo xtask vm-test` on 15 December 2026 ("What the
+2.2.2-A runs showed" below). The four other evaluation rows are filled from one variant run
+each, and a second of 2.2.0-B, the same day ("What the four variant runs showed" below). Every enforcement row is
+still not run. The rows were meant to come from
 `run-matrix.ps1` and `results/<variant>.json`; that script has not run, and this row comes
 from the harness's `summary.json`, `evidence.json`, the two policy reports and the collected
 Event Log of each run. Those files stay out of git.
 
 | Variant | Policy mode (`driver_policy.mode`) | Windows build | Outcome | Error code | Driver version | 3076 / 3077 | `.sys` signer chain | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| WinDivert-2.2.2-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid; a nested Microsoft signature is present but was not validated (below) | T-DRV-1 passed, 4 runs of 4 |
-| WinDivert-2.2.1-A | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
-| WinDivert-2.2.0-A | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
-| WinDivert-2.2.0-B | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
-| WinDivert-2.2.0-C | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
+| WinDivert-2.2.2-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid; a nested Microsoft signature is present but was not validated (below) | T-DRV-1 passed, 5 runs of 5 |
+| WinDivert-2.2.1-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid (same signer as 2.2.2-A); nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
+| WinDivert-2.2.0-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | COMODO EV chain valid; nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
+| WinDivert-2.2.0-B | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | DigiCert EV chain valid; nested Microsoft signature present, not validated | variant run passed, 2 runs of 2 |
+| WinDivert-2.2.0-C | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | DigiCert EV chain valid; block also names a Microsoft cross-certificate root; nested Microsoft signature present, not validated | variant run passed, 1 run of 1 |
 | WinDivert-2.2.2-A | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.1-A | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.0-A | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
@@ -506,6 +573,70 @@ Archive hashes (SHA-256, recorded at download):
 
 Whether this table and the hashes may be committed at all is conflict 8 below. The table holds
 no result, and stays empty until a run fills it.
+
+### What the four variant runs showed (evaluation mode)
+
+One run each, on 15 December 2026, through
+`cargo xtask vm-test --filter T-DRV-1 --variant <name>` at commit `6b4a762` of the branch
+`m0-01-variant-matrix`: the same VM, restored from `clean` before each run and again after
+it, the same build and the same policy mode as the 2.2.2-A runs above. None was retried.
+Two more runs followed at commit `7b113c7`, after the harness learned to compare the release
+the test verified with the variant it was asked for: 2.2.0-B a second time, and the normal
+T-DRV-1 with 2.2.2-A a fifth time, on the branch whose safe load knows five releases. Both
+ended as before. A
+variant run is not T-DRV-1's verdict: `badwire doctor` is not run in it, because doctor
+checks the shipped release only (`docs/findings/vm-harness.md`, twelfth part).
+
+The same in all four:
+
+- **Files.** The two x64 files had the SHA-256 of the release the run was asked for, in the
+  guest, and the release the test verified was the one named on the command line.
+  `WinVerifyTrust` answered `TRUST_E_NOSIGNATURE` for the library and a valid signature for
+  the driver file.
+- **No install without the driver.** The open with `WINDIVERT_FLAG_NO_INSTALL` failed with
+  1060 and left no service, with the 2.2.0 library and with the 2.2.1 library as well.
+- **Load.** `WinDivertOpen` returned a handle; events 7045 (service `WinDivert` installed)
+  and 12589 "WinDivert2.2 LOAD". Both version parameters read 2 and 2. The handle closed.
+- **Removal.** `sc.exe stop` took the service from RUNNING to STOPPED, the next query
+  answered 1060 and the registry key was gone; 12589 "UNLOAD".
+- **Code Integrity.** No event 3076 and no event 3077 that names WinDivert, in the policy
+  report before and after each run. No doctor check stands behind this in a variant run.
+- **Nested signature.** Each driver file's certificate table, read on the host from the zip
+  entry in memory, holds the nested-signature attribute and the names "Microsoft Windows
+  Hardware Compatibility Publisher", "Microsoft Windows Third Party Component CA 2014" and
+  "Microsoft Root Certificate Authority 2010". Strings found in the block; no chain was
+  validated.
+
+The signer of `WinDivert64.sys`, as `Get-AuthenticodeSignature` reports it in the guest
+(status `Valid` for all four), and the root certificates Windows fetched at verification
+time (CAPI2 event 4097):
+
+| Variant | Signer subject | Issuer | Thumbprint | Certificate valid until | Timestamp signer | Roots fetched |
+| --- | --- | --- | --- | --- | --- | --- |
+| WinDivert-2.2.1-A | 成都密思听科技有限公司 | Sectigo Public Code Signing CA EV R36 | `043589F75FCE2795E7F2CC3E526D46784D5DDAB3` | 25 May 2023 | Sectigo RSA Time Stamping Signer #3 | Sectigo Public Code Signing Root R46, USERTrust RSA Certification Authority |
+| WinDivert-2.2.0-A | Cloudveil Technology Inc. | COMODO RSA Extended Validation Code Signing CA | `CCB01F0924E5250FE5E7E11857E1C51F97254D56` | 12 October 2020 | Sectigo RSA Time Stamping Signer #1 | COMODO RSA Certification Authority, USERTrust RSA Certification Authority |
+| WinDivert-2.2.0-B | Preempt Security, Inc. | DigiCert EV Code Signing CA (SHA2) | `8E036712225F571E152DB3C81F8114A862444A60` | 29 January 2020 | DigiCert SHA2 Timestamp Responder | DigiCert High Assurance EV Root CA |
+| WinDivert-2.2.0-C | Ars Nova Systems | DigiCert EV Code Signing CA (SHA2) | `D43FFBC0CACAC02B6FE77B827068C287DDFB9A1E` | 30 September 2020 | TIMESTAMP-SHA256-2019-10-15 (DigiCert) | DigiCert High Assurance EV Root CA |
+
+2.2.1-A has the same signer certificate as 2.2.2-A. The certificate table of 2.2.0-C also
+holds the name "Microsoft Code Verification Root", the root of the cross-certificates the
+Windows Driver Policy is about; the other four do not.
+
+What this does and does not show:
+
+- **In evaluation mode the five official releases behave alike on this VM**: each loads, and
+  the audit policy logs nothing for any of them. So this table does not rank the variants,
+  and it gives no reason to ship another release than 2.2.2-A.
+- **It does not tell which of them an enforcing policy would block.** The expected signal
+  would have been an audit event (3076) for a driver that enforcement would refuse. None
+  appeared, not even for 2.2.0-C with its cross-certificate name. Either every one of these
+  drivers satisfies the policy through its nested Microsoft signature, or the audit policy
+  on this build does not log what enforcement will block, or the events come later than the
+  15 seconds the second policy report waits. WinDivert issue 414 (error 1275 for 2.2.2-A once the policy
+  enforces) speaks against the first reading. The runs cannot tell these apart.
+- **Each run fetched root certificates from the network**, as the 2.2.2-A runs did.
+- **One run each, two of 2.2.0-B**, on one VM and one Insider build. The 2.2.2-A caveats
+  above hold here too.
 
 ## Conflicts and open questions
 

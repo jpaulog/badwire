@@ -9,8 +9,8 @@
 //!
 //! `WinDivertOpen` installs and starts a kernel driver, so the library that does it is never
 //! loaded on trust. `verify` checks a folder and returns a `Verified`; `WinDivert::load` takes
-//! only that, and loads only the library of a release this crate itself pins. (These three
-//! exist on Windows only.) The checks, in order:
+//! only that, and loads only the library of a release this crate knows ([`KNOWN_RELEASES`]).
+//! (These three exist on Windows only.) The checks, in order:
 //!
 //! 1. **The folder.** An absolute path on a drive letter, without `..`, at most
 //!    [`MAX_FOLDER_UTF16`] UTF-16 units long. A relative path is refused, so nothing is loaded
@@ -23,8 +23,9 @@
 //!    refused ([`VerifyError::LinkOnPath`]), also where the path it leads to differs from
 //!    its own only in the case of letters.
 //! 2. **The SHA-256 pin.** `WinDivert.dll` and `WinDivert64.sys` must be the files of one
-//!    release in the caller's [`PinPolicy`]; [`DEFAULT_PINS`] holds the official 2.2.2-A files.
-//!    The caller can pass other pins or turn the pin off.
+//!    release in the caller's [`PinPolicy`]; [`DEFAULT_PINS`] holds the official 2.2.2-A files,
+//!    the one release badwire ships and accepts by default. The caller can pass other pins,
+//!    such as [`KNOWN_RELEASES`], or turn the pin off.
 //! 3. **Authenticode.** `WinVerifyTrust` must accept `WinDivert64.sys`, always. It must
 //!    accept `WinDivert.dll` too when the pin is off. A pinned `WinDivert.dll` of which it
 //!    says `TRUST_E_NOSIGNATURE` passes on its pin, and that answer is kept in the
@@ -37,14 +38,25 @@
 //! # Another build is loaded only through `unsafe`
 //!
 //! This crate calls three exports of the library through function signatures written from
-//! `windivert.h` of release 2.2.2. Of a library whose SHA-256 is in [`DEFAULT_PINS`] it knows
-//! that they fit. Of any other it does not: a caller's own pins and
+//! `windivert.h` of release 2.2.2. That header is the same file, byte for byte, in the
+//! archives of the five official x64 releases 2.2.0-A, 2.2.0-B, 2.2.0-C, 2.2.1-A and 2.2.2-A
+//! (its SHA-256 starts `5017a1768c1592fd`; `docs/findings/driver-policy.md`). Of a library
+//! whose SHA-256 is that of one of them ([`KNOWN_RELEASES`]) the crate knows that the
+//! signatures fit. Of any other it does not: a caller's own pins and
 //! [`PinPolicy::Unpinned`] verify the files, not what they export. So the safe
 //! `WinDivert::load` refuses such a library ([`LoadError::UnknownLibrary`]), and the `unsafe`
 //! `WinDivert::load_unpinned` takes it, with the caller answering for the signatures. Since
 //! `unsafe` code lives only in this crate, a host that is to load an Administrator's own
 //! build needs a function here that takes that responsibility; none exists yet
 //! (`docs/findings/vm-harness.md`).
+//!
+//! [`KNOWN_RELEASES`] is not what badwire accepts. The default policy pins one release,
+//! [`DEFAULT_PINS`], and refuses the other four at the SHA-256 check, before any load. A
+//! caller gets one of them loaded only by pinning it on purpose, which the variant runs of
+//! T-DRV-1 do inside the test VM (specification, section 12). What the header does not show,
+//! the behaviour behind the exports, was read from the source of 2.2.2 only: that
+//! `WINDIVERT_FLAG_NO_INSTALL` installs nothing, what the library's entry point does, and the
+//! length of the folder it can start the driver from ([`MAX_FOLDER_UTF16`]).
 //!
 //! # What the Authenticode check is, and is not
 //!
@@ -127,7 +139,10 @@ mod verify;
 
 pub use error::{Check, DriverFile, FolderError, LoadError, VerifyError, Win32Error};
 pub use hash::{FileDigest, ParseDigestError, Sha256Digest, sha256_file, sha256_reader};
-pub use pin::{DEFAULT_PINS, DriverPins, PinPolicy, WINDIVERT_2_2_2_A};
+pub use pin::{
+    DEFAULT_PINS, DriverPins, KNOWN_RELEASES, PinPolicy, WINDIVERT_2_2_0_A, WINDIVERT_2_2_0_B,
+    WINDIVERT_2_2_0_C, WINDIVERT_2_2_1_A, WINDIVERT_2_2_2_A,
+};
 #[cfg(windows)]
 pub use sys::{Handle, Layer, OpenFlags, Param, WinDivert};
 #[cfg(windows)]
@@ -138,7 +153,8 @@ pub use verify::{Verified, authenticode, driver_folder, verify};
 /// `WinDivertGetDriverFileName` in `dll/windivert.c` (release 2.2.2) copies the library's path
 /// into a `MAX_PATH` (260) buffer, cuts it after the last backslash and appends
 /// `\WinDivert64.sys` (16 units), failing with `ERROR_BAD_PATHNAME` unless folder + 16 + 1 is
-/// less than 260.
+/// less than 260. The source of 2.2.0 and 2.2.1, whose libraries the safe load also takes
+/// ([`KNOWN_RELEASES`]), was not read for this.
 pub const MAX_FOLDER_UTF16: usize = 242;
 
 #[cfg(test)]

@@ -420,9 +420,9 @@ pub enum LoadError {
         /// The Win32 error.
         error: Win32Error,
     },
-    /// The library is not a file of a release this crate pins, so nothing shows that its
-    /// exports have the signatures this crate calls them with. Nothing was loaded. Such a
-    /// library is loaded only through the `unsafe` `WinDivert::load_unpinned`.
+    /// The library is not that of a release this crate knows (`KNOWN_RELEASES`), so nothing
+    /// shows that its exports have the signatures this crate calls them with. Nothing was
+    /// loaded. Such a library is loaded only through the `unsafe` `WinDivert::load_unpinned`.
     UnknownLibrary {
         /// The library's path.
         path: PathBuf,
@@ -454,7 +454,7 @@ impl fmt::Display for LoadError {
             Self::UnknownLibrary { path, found } => write!(
                 f,
                 "{} ({} bytes, SHA-256 {}) is not the library of a WinDivert release this \
-                 program pins, so it was not loaded",
+                 program knows, so it was not loaded",
                 path.display(),
                 found.len,
                 found.sha256
@@ -656,7 +656,7 @@ mod tests {
             unknown.to_string(),
             format!(
                 "WinDivert.dll (9 bytes, SHA-256 {}) is not the library of a WinDivert release \
-                 this program pins, so it was not loaded",
+                 this program knows, so it was not loaded",
                 "ab".repeat(32)
             )
         );

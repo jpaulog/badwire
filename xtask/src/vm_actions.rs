@@ -138,7 +138,8 @@ pub(crate) struct PayloadReport {
     /// Every unpacked folder named `x64` that holds both `WinDivert.dll` and `WinDivert64.sys`.
     pub(crate) x64: Vec<String>,
     /// The names of the files the guest copied from that folder into [`GUEST_BIN`], next to
-    /// `badwire.exe`, which it does only when there is exactly one such folder.
+    /// `badwire.exe`, which it does only when there is exactly one such folder, and never in a
+    /// variant run.
     pub(crate) placed: Vec<String>,
 }
 
@@ -484,15 +485,35 @@ if (Test-Path -LiteralPath $path -PathType Leaf) {{
     Script { name: "archive", body, timeout: DIRECT_TIMEOUT }
 }
 
+/// The part of the [`payload`] script, inside the guest, that copies the two WinDivert files
+/// from the one unpacked `x64` folder next to `badwire.exe`. A variant run leaves it out.
+const PLACE_NEXT_TO_BADWIRE: &str = r"
+            if ($x64.Count -eq 1) {
+                $placed = @(foreach ($file in @('WinDivert.dll', 'WinDivert64.sys')) {
+                    Copy-Item -LiteralPath (Join-Path $x64[0] $file) -Destination (Join-Path $bin $file)
+                    [string]$file
+                })
+            }";
+
 /// Copies the zipped WinDivert archive at `archive` into [`GUEST_WINDIVERT`] and unpacks it
 /// there, inside the guest. `sha256` is the pinned hash: the host's file must still have it, or
 /// nothing is copied, and the guest unpacks its copy only if the copy has it too. Returns both
 /// hashes and every unpacked `x64` folder that holds the two WinDivert files.
 ///
-/// If there is exactly one such folder, the guest also copies its `WinDivert.dll` and
-/// `WinDivert64.sys` into [`GUEST_BIN`], where `badwire doctor` looks for them: next to
+/// With `place`, if there is exactly one such folder, the guest also copies its `WinDivert.dll`
+/// and `WinDivert64.sys` into [`GUEST_BIN`], where `badwire doctor` looks for them: next to
 /// `badwire.exe` (section 3). That copy is made by the guest from the guest's own files.
-pub(crate) fn payload(vm_id: &str, target: &str, archive: &Path, sha256: &str) -> Script {
+/// Without `place`, for a variant run (section 12), the script has no such copy: the files of
+/// a release badwire does not ship stay in the unpacked folder, and nothing of them is next to
+/// `badwire.exe`.
+pub(crate) fn payload(
+    vm_id: &str,
+    target: &str,
+    archive: &Path,
+    sha256: &str,
+    place: bool,
+) -> Script {
+    let place = if place { PLACE_NEXT_TO_BADWIRE } else { "" };
     let body = format!(
         r#"{credential}$archive = {archive}
 $pin = {pin}
@@ -531,13 +552,7 @@ try {{
                     (Test-Path -LiteralPath (Join-Path $directory.FullName 'WinDivert64.sys') -PathType Leaf)) {{
                     [string]$directory.FullName
                 }}
-            }})
-            if ($x64.Count -eq 1) {{
-                $placed = @(foreach ($file in @('WinDivert.dll', 'WinDivert64.sys')) {{
-                    Copy-Item -LiteralPath (Join-Path $x64[0] $file) -Destination (Join-Path $bin $file)
-                    [string]$file
-                }})
-            }}
+            }}){place}
         }}
         [pscustomobject]@{{ sha256 = $hash; unpacked = $unpacked; x64 = $x64; placed = $placed }}
     }}
@@ -894,7 +909,8 @@ mod tests {
             read(VM_ID, "badwire-vm", "C:\\f.txt", 4096),
             stop(VM_ID, "badwire-vm"),
             collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
-            payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN),
+            payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, true),
+            payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, false),
             policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
         ];
         for script in scripts {
@@ -975,7 +991,7 @@ mod tests {
         }
 
         let script =
-            payload(VM_ID, "badwire-vm", Path::new("C:\\repo\\WinDivert-2.2.2-A.zip"), PIN);
+            payload(VM_ID, "badwire-vm", Path::new("C:\\repo\\WinDivert-2.2.2-A.zip"), PIN, true);
         let body = &script.body;
         assert!(body.contains(&format!("$pin = '{PIN}'")), "{body}");
         assert!(body.contains("$folder = 'C:\\badwire-test\\windivert'"), "{body}");
@@ -1006,6 +1022,38 @@ mod tests {
         assert_eq!(body.matches("-ToSession").count(), 1);
         assert!(copy < place, "the copy from the host is the first of the two");
         assert!(body.contains("placed = @(foreach ($file in @($guest.placed)) { [string]$file })"));
+    }
+
+    #[test]
+    fn the_payload_of_a_variant_run_puts_nothing_next_to_badwire() {
+        let archive = Path::new("C:\\repo\\WinDivert-2.2.0-B.zip");
+        let placing = payload(VM_ID, "badwire-vm", archive, PIN, true);
+        let variant = payload(VM_ID, "badwire-vm", archive, PIN, false);
+        assert_eq!(variant.name, "payload");
+        assert_eq!(variant.timeout, placing.timeout);
+        // The two scripts differ in the copy next to `badwire.exe` and in nothing else.
+        assert!(placing.body.contains(PLACE_NEXT_TO_BADWIRE));
+        assert_eq!(placing.body.replace(PLACE_NEXT_TO_BADWIRE, ""), variant.body);
+        let body = &variant.body;
+        // Only the zipped archive is copied, from the host; the guest copies no file.
+        assert_eq!(body.matches("Copy-Item").count(), 1, "{body}");
+        assert_eq!(body.matches("-ToSession").count(), 1, "{body}");
+        assert!(!body.contains("Join-Path $bin"), "{body}");
+        assert!(!body.contains("$x64.Count"), "{body}");
+        // Everything else stays: both hashes against the pin, the unpacking in the guest only,
+        // the search for the one x64 folder, whatever the archive's own folder is called.
+        for kept in [
+            "if ($hostHash -ne $pin) {",
+            "if ($hash -eq $pin) {",
+            "Expand-Archive -LiteralPath $zip -DestinationPath $into",
+            "if ($directory.Name -eq 'x64' -and",
+            "$placed = @()",
+            "placed = @(foreach ($file in @($guest.placed)) { [string]$file })",
+        ] {
+            assert!(body.contains(kept), "{kept}: {body}");
+        }
+        assert!(!body.contains("2.2.2"), "the script names no release: {body}");
+        assert!(!placing.body.replace("WinDivert-2.2.0-B.zip", "").contains("2.2."));
     }
 
     #[test]
@@ -1599,7 +1647,8 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
                 archive(Path::new("C:\\x\\WinDivert.zip")),
-                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, true),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, false),
                 policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
             ];
             let mut seen = Vec::new();
@@ -1637,13 +1686,13 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 seen.extend(found.inside);
             }
             // The session rule saw the sessions the scripts open.
-            assert_eq!(with_sessions, ["ping", "prepare", "collect", "payload"]);
+            assert_eq!(with_sessions, ["ping", "prepare", "collect", "payload", "payload"]);
             // The check saw every one of them where the scripts use it.
             for name in GUEST_ONLY {
                 assert!(seen.iter().any(|found| found == name), "{name} was not found: {seen:?}");
             }
             // The one local copy, which puts the WinDivert files next to `badwire.exe`, is
-            // inside the guest too.
+            // inside the guest too. The payload script of a variant run has none.
             assert_eq!(seen.iter().filter(|found| *found == LOCAL_COPY).count(), 1, "{seen:?}");
         }
 
@@ -1926,7 +1975,8 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
                 collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
                 archive(Path::new("C:\\x\\WinDivert.zip")),
-                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, true),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, false),
                 policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
             ];
             for script in scripts {

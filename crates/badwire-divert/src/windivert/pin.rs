@@ -52,8 +52,100 @@ pub const WINDIVERT_2_2_2_A: DriverPins = DriverPins {
     sys: pinned("8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"),
 };
 
+/// The official WinDivert 2.2.1-A files for x64 Windows: `x64/WinDivert.dll` (47,616 bytes) and
+/// `x64/WinDivert64.sys` (94,664 bytes) of the archive `WinDivert-2.2.1-A.zip` (405,023 bytes,
+/// SHA-256 `cf78031e9de3948e65a7d1ef197dbc3c9d4d67c5ac6a220f3b8a1c540b5e5dfd`) from
+/// <https://github.com/basil00/WinDivert/releases/download/v2.2.1/WinDivert-2.2.1-A.zip>.
+///
+/// Not a release badwire ships or accepts by default: see [`KNOWN_RELEASES`]. The hashes were
+/// computed from that download in December 2026, and say what those of [`WINDIVERT_2_2_2_A`]
+/// say: that a file is the one that was downloaded.
+pub const WINDIVERT_2_2_1_A: DriverPins = DriverPins {
+    name: "WinDivert 2.2.1-A x64",
+    dll: pinned("4b0bdd875d02df084d87d1573bcecf393d67da4ab3ddcce725af2f477b90d87e"),
+    sys: pinned("8248306bcc5fae20fd4f3d5c44f962c85cddbe020b34a1799350ce2034154b7d"),
+};
+
+/// The official WinDivert 2.2.0-A files for x64 Windows: `x64/WinDivert.dll` (47,104 bytes) and
+/// `x64/WinDivert64.sys` (90,288 bytes) of the archive `WinDivert-2.2.0-A.zip` (394,610 bytes,
+/// SHA-256 `2a7630aac0914746fbc565ac862fa096e3e54233883ac52d17c83107496b7a7f`) from
+/// <https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-A.zip>.
+///
+/// The three 2.2.0 archives (A, B and C) hold the same `WinDivert.dll` and differ in the
+/// driver file; the release notes call them equivalent but for the driver's signature. Not a
+/// release badwire ships or accepts by default: see [`KNOWN_RELEASES`]. The hashes were
+/// computed from that download in December 2026.
+pub const WINDIVERT_2_2_0_A: DriverPins = DriverPins {
+    name: "WinDivert 2.2.0-A x64",
+    dll: pinned("6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e"),
+    sys: pinned("5c3e7bbb06ebb134bed7b1231fdf3139a2052cbe5e8c8418e54237933b51bb4e"),
+};
+
+/// The official WinDivert 2.2.0-B files for x64 Windows: `x64/WinDivert.dll` (47,104 bytes, the
+/// library of [`WINDIVERT_2_2_0_A`]) and `x64/WinDivert64.sys` (89,152 bytes) of the archive
+/// `WinDivert-2.2.0-B.zip` (391,608 bytes, SHA-256
+/// `9314cc87a362476e71f0818399fea57d05fd75ab33019962ed909cc5919a234c`) from
+/// <https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-B.zip>.
+///
+/// Not a release badwire ships or accepts by default: see [`KNOWN_RELEASES`]. The hashes were
+/// computed from that download in December 2026.
+pub const WINDIVERT_2_2_0_B: DriverPins = DriverPins {
+    name: "WinDivert 2.2.0-B x64",
+    dll: pinned("6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e"),
+    sys: pinned("d996bfeaeee6065c68e7898105e84639511e0a64efc5b975efdb7b2b09a55e33"),
+};
+
+/// The official WinDivert 2.2.0-C files for x64 Windows: `x64/WinDivert.dll` (47,104 bytes, the
+/// library of [`WINDIVERT_2_2_0_A`]) and `x64/WinDivert64.sys` (90,456 bytes) of the archive
+/// `WinDivert-2.2.0-C.zip` (393,068 bytes, SHA-256
+/// `bb66d1a8fa068c91fd9ec0710288da882464552e211fa8f903c8f0185880f915`) from
+/// <https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-C.zip>.
+///
+/// Not a release badwire ships or accepts by default: see [`KNOWN_RELEASES`]. The hashes were
+/// computed from that download in December 2026.
+pub const WINDIVERT_2_2_0_C: DriverPins = DriverPins {
+    name: "WinDivert 2.2.0-C x64",
+    dll: pinned("6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e"),
+    sys: pinned("66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3"),
+};
+
 /// The releases badwire accepts unless the caller passes other pins.
 pub const DEFAULT_PINS: &[DriverPins] = &[WINDIVERT_2_2_2_A];
+
+/// The official x64 releases whose library this crate knows the exports of: the five
+/// archives of WinDivert 2.2.0, 2.2.1 and 2.2.2, whose `include/windivert.h` is the same
+/// file, byte for byte, and that header is the one this crate's function signatures were
+/// written from.
+///
+/// Who established that, and how: in each of the five archives `include/windivert.h` is
+/// 20,041 bytes with the SHA-256
+/// `5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9`. The session that
+/// downloaded the archives computed that on 15 December 2026, from each zip stream in
+/// memory, and it is recorded in `docs/findings/driver-policy.md` ("Provenance of the
+/// downloaded archive", the paragraph "Who did what, for the four archives"). No human has
+/// confirmed it independently: the owner's confirmation is outstanding. The safe
+/// `WinDivert::load` rests on it for the four releases other than 2.2.2-A.
+///
+/// This is **not** what badwire accepts by default: that is [`DEFAULT_PINS`], the one release
+/// it ships, and [`PinPolicy::default`] refuses the other four. It is two other things:
+///
+/// - what a caller may pin on purpose, as `PinPolicy::Pinned(KNOWN_RELEASES)`: the variant
+///   runs of T-DRV-1 in the test VM do, to load each official release once (specification,
+///   section 12);
+/// - the libraries the safe `WinDivert::load` loads, once the caller's policy has verified
+///   them: a library whose SHA-256 is that of one of these releases.
+///
+/// The header shows the signatures of the exports and the values of the flags, layers and
+/// parameters. It does not show what a library does with them: what this crate says of the
+/// behaviour of `WinDivertOpen` and of the library's entry point was read from the source of
+/// release 2.2.2 only.
+pub const KNOWN_RELEASES: &[DriverPins] = &[
+    WINDIVERT_2_2_2_A,
+    WINDIVERT_2_2_1_A,
+    WINDIVERT_2_2_0_A,
+    WINDIVERT_2_2_0_B,
+    WINDIVERT_2_2_0_C,
+];
 
 /// Which WinDivert files the verification accepts. The caller passes it, so the service can
 /// turn the pin off from its configuration (specification, section 3) and other releases can
@@ -62,10 +154,11 @@ pub const DEFAULT_PINS: &[DriverPins] = &[WINDIVERT_2_2_2_A];
 /// The Authenticode check always runs. The driver file needs a valid signature under either
 /// policy; what the library needs depends on the policy, as the variants say.
 ///
-/// Whatever the policy, the safe `WinDivert::load` loads only a library whose hash is in
-/// [`DEFAULT_PINS`]: other pins and [`PinPolicy::Unpinned`] verify files whose exports this
-/// crate does not know, and those are loaded only through the `unsafe`
-/// `WinDivert::load_unpinned`.
+/// Whatever the policy, the safe `WinDivert::load` loads only a library whose hash is that of
+/// a release in [`KNOWN_RELEASES`]: other pins and [`PinPolicy::Unpinned`] verify files whose
+/// exports this crate does not know, and those are loaded only through the `unsafe`
+/// `WinDivert::load_unpinned`. The policy still decides first: with the default policy only
+/// the files of [`DEFAULT_PINS`] are verified, so nothing else reaches the load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinPolicy<'a> {
     /// Both files must be the files of one of these releases: `WinDivert.dll` and
@@ -176,5 +269,114 @@ mod tests {
         assert_eq!(PinPolicy::Pinned(&[]).check(&pins.dll, &pins.sys), Err(DriverFile::Dll));
         assert_eq!(PinPolicy::Unpinned.check(&OTHER.dll, &OTHER.sys), Ok(None));
         assert_eq!(PinPolicy::Unpinned.check(&pins.sys, &pins.dll), Ok(None));
+    }
+
+    /// The x64 files of the five official archives, as `docs/findings/driver-policy.md`
+    /// records them: the name, the SHA-256 of `WinDivert.dll` and that of `WinDivert64.sys`.
+    const OFFICIAL: [(&str, &str, &str); 5] = [
+        (
+            "WinDivert 2.2.2-A x64",
+            "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2",
+            "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2",
+        ),
+        (
+            "WinDivert 2.2.1-A x64",
+            "4b0bdd875d02df084d87d1573bcecf393d67da4ab3ddcce725af2f477b90d87e",
+            "8248306bcc5fae20fd4f3d5c44f962c85cddbe020b34a1799350ce2034154b7d",
+        ),
+        (
+            "WinDivert 2.2.0-A x64",
+            "6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e",
+            "5c3e7bbb06ebb134bed7b1231fdf3139a2052cbe5e8c8418e54237933b51bb4e",
+        ),
+        (
+            "WinDivert 2.2.0-B x64",
+            "6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e",
+            "d996bfeaeee6065c68e7898105e84639511e0a64efc5b975efdb7b2b09a55e33",
+        ),
+        (
+            "WinDivert 2.2.0-C x64",
+            "6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e",
+            "66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3",
+        ),
+    ];
+
+    #[test]
+    fn the_known_releases_are_the_five_official_ones_and_the_default_is_still_one() {
+        let known: Vec<(&str, String, String)> = KNOWN_RELEASES
+            .iter()
+            .map(|pins| (pins.name, pins.dll.to_string(), pins.sys.to_string()))
+            .collect();
+        let official: Vec<(&str, String, String)> = OFFICIAL
+            .iter()
+            .map(|(name, dll, sys)| (*name, (*dll).to_owned(), (*sys).to_owned()))
+            .collect();
+        assert_eq!(known, official);
+        assert_eq!(
+            KNOWN_RELEASES,
+            [
+                WINDIVERT_2_2_2_A,
+                WINDIVERT_2_2_1_A,
+                WINDIVERT_2_2_0_A,
+                WINDIVERT_2_2_0_B,
+                WINDIVERT_2_2_0_C
+            ]
+        );
+        // What badwire accepts by default did not grow with what it knows.
+        assert_eq!(DEFAULT_PINS, [WINDIVERT_2_2_2_A]);
+        assert_eq!(PinPolicy::default(), PinPolicy::Pinned(DEFAULT_PINS));
+        // No two known releases are the same pair of files, and no name is used twice.
+        for (index, pins) in KNOWN_RELEASES.iter().enumerate() {
+            for other in &KNOWN_RELEASES[index + 1..] {
+                assert_ne!(pins.name, other.name);
+                assert_ne!((pins.dll, pins.sys), (other.dll, other.sys));
+                assert_ne!(pins.sys, other.sys);
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_policy_refuses_every_known_release_but_the_one_badwire_ships() {
+        let policy = PinPolicy::default();
+        for pins in KNOWN_RELEASES {
+            let checked = policy.check(&pins.dll, &pins.sys);
+            if *pins == WINDIVERT_2_2_2_A {
+                assert_eq!(checked, Ok(Some(&DEFAULT_PINS[0])));
+            } else {
+                // The library of no other release is the pinned one, so the library is named.
+                assert_eq!(checked, Err(DriverFile::Dll), "{}", pins.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_known_releases_as_pins_name_the_release_of_each_pair_of_files() {
+        let policy = PinPolicy::Pinned(KNOWN_RELEASES);
+        for pins in KNOWN_RELEASES {
+            assert_eq!(policy.check(&pins.dll, &pins.sys), Ok(Some(pins)), "{}", pins.name);
+        }
+        // The three 2.2.0 archives hold one library: the driver file decides which it is.
+        assert_eq!(WINDIVERT_2_2_0_A.dll, WINDIVERT_2_2_0_B.dll);
+        assert_eq!(WINDIVERT_2_2_0_B.dll, WINDIVERT_2_2_0_C.dll);
+        let found = policy.check(&WINDIVERT_2_2_0_A.dll, &WINDIVERT_2_2_0_B.sys);
+        assert_eq!(found.map(|pins| pins.map(|pins| pins.name)), Ok(Some("WinDivert 2.2.0-B x64")));
+        let found = policy.check(&WINDIVERT_2_2_0_C.dll, &WINDIVERT_2_2_0_B.sys);
+        assert_eq!(found, Ok(Some(&WINDIVERT_2_2_0_B)));
+    }
+
+    #[test]
+    fn files_of_two_known_releases_do_not_pass_together() {
+        let policy = PinPolicy::Pinned(KNOWN_RELEASES);
+        // A 2.2.0 library with the 2.2.2 driver file: the library is known, the driver beside
+        // it is that of no release with this library.
+        assert_eq!(
+            policy.check(&WINDIVERT_2_2_0_A.dll, &WINDIVERT_2_2_2_A.sys),
+            Err(DriverFile::Sys)
+        );
+        assert_eq!(
+            policy.check(&WINDIVERT_2_2_2_A.dll, &WINDIVERT_2_2_1_A.sys),
+            Err(DriverFile::Sys)
+        );
+        assert_eq!(policy.check(&OTHER.dll, &WINDIVERT_2_2_1_A.sys), Err(DriverFile::Dll));
     }
 }

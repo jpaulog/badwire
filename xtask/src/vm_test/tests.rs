@@ -30,6 +30,9 @@ enum Answer {
     Ping { offset_ms: i64, elevated: bool },
 }
 
+/// A file the fake runner writes when a script runs: its path and its bytes.
+type PlacedFile = (PathBuf, Vec<u8>);
+
 /// Answers each script by name from a queue; the last answer of a queue repeats. Each call
 /// advances the shared virtual clock by 1 s, or by the script's time limit when it times out.
 /// A route sends the scripts of one name whose text holds a marker to a queue of their own.
@@ -39,7 +42,7 @@ struct FakeRunner {
     /// `(name, marker, queue)`: a script named `name` whose body contains `marker` is answered
     /// from `queue`.
     routes: RefCell<Vec<(&'static str, &'static str, &'static str)>>,
-    files: RefCell<HashMap<&'static str, Vec<(PathBuf, String)>>>,
+    files: RefCell<HashMap<&'static str, Vec<PlacedFile>>>,
     calls: RefCell<Vec<Script>>,
 }
 
@@ -73,7 +76,12 @@ impl FakeRunner {
 
     /// Writes `text` to `path` when the script `name` runs, as the copy of `collect` would.
     fn writes(&self, name: &'static str, path: PathBuf, text: String) {
-        self.files.borrow_mut().entry(name).or_default().push((path, text));
+        self.writes_bytes(name, path, text.into_bytes());
+    }
+
+    /// Writes `bytes` to `path` when the script `name` runs: a file that need not be text.
+    fn writes_bytes(&self, name: &'static str, path: PathBuf, bytes: Vec<u8>) {
+        self.files.borrow_mut().entry(name).or_default().push((path, bytes));
     }
 
     fn count(&self, name: &str) -> usize {
@@ -444,7 +452,7 @@ impl Bench {
     /// A run that opened with `stale`, what `open_run` says of a `latest` it could not remove.
     fn run_with(&self, suite: Option<Suite>, filter: Option<&str>, stale: Option<&str>) -> Summary {
         let selection = catalog::select(suite, filter).unwrap();
-        let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
+        let plan = Plan { suite, filter: filter.map(str::to_owned), variant: None, selection };
         run(&self.runner, &self.host, &config(), &plan, &self.dir, false, stale)
     }
 
@@ -546,6 +554,7 @@ fn the_summary_has_the_documented_keys_and_latest_points_at_the_run() {
         "schema_version",
         "suite",
         "filter",
+        "variant",
         "started_at",
         "ended_at",
         "duration_s",
@@ -570,7 +579,15 @@ fn the_summary_has_the_documented_keys_and_latest_points_at_the_run() {
     expected.sort_unstable();
     assert_eq!(sorted(&value["vm"]), expected);
     // The file itself lists the keys in the documented order.
-    assert!(text.starts_with("{\n  \"schema_version\": 1,\n  \"suite\": \"smoke\""), "{text}");
+    assert!(
+        text.starts_with(
+            "{\n  \"schema_version\": 1,\n  \"suite\": \"smoke\",\n  \"filter\": null,\n  \
+             \"variant\": null,\n  \"started_at\""
+        ),
+        "{text}"
+    );
+    // A run without --variant has the key, and it is null.
+    assert_eq!(value["variant"], Value::Null);
     assert_eq!(value["result"], "passed");
     assert_eq!(value["suite"], "smoke");
     let copied = fs::read_to_string(bench.root.join("latest").join("summary.json")).unwrap();
