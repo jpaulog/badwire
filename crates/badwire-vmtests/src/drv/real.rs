@@ -72,6 +72,12 @@ impl Machine for Windows {
         verified.dll_signature()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "T-DRV-1 is the test that loads the driver: this is reached only from \
+                  `t_drv_1`, with the proof that the process runs inside the test VM \
+                  (clippy.toml)"
+    )]
     fn load(&mut self, verified: &Verified) -> Result<WinDivert, LoadError> {
         WinDivert::load(verified)
     }

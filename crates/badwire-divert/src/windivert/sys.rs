@@ -218,6 +218,11 @@ impl WinDivert {
     ///
     /// Never call this on a development host or from a test of the commit gate: see the
     /// module's documentation.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the safe loader is the one place that may call the unsafe one: it has just \
+                  checked that the library is a pinned release (clippy.toml)"
+    )]
     pub fn load(verified: &Verified) -> Result<Self, LoadError> {
         refuse_unknown_library(verified)?;
         // SAFETY: the library's SHA-256 is that of a release in `DEFAULT_PINS`, checked just
