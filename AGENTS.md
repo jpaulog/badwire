@@ -68,14 +68,17 @@ cargo xtask vm-test --suite smoke|full|soak
 cargo xtask vm-test --filter <test-id>
 ```
 
-- `vm-test`, and `vm-setup` without `--check`, exit with code 2 and "not implemented yet" until
-  M0-08 is finished. If your task needs them, stop and report it. Do not work around it.
-- `vm-setup --check` reports what is missing and changes nothing. The VM name, addresses and
-  credential name come from `xtask.toml`. The suite needs Hyper-V Administrators on the host.
-- Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last. Failures exit non-zero.
-- Read `target/vm-results/latest/summary.json`. It holds the suite, start and end time, Windows
-  build, and for each test its ID, result, duration and artefact paths. M0-08 fixes the exact
-  keys. To diagnose a failure, open that test's artefact paths. Retries follow §12's flake policy.
+- `vm-setup --check` reports what is missing and changes nothing; `vm-test` runs it first and
+  restores nothing unless it passes. The VM name, addresses and credential name come from
+  `xtask.toml`, or from the file `--config` names. The suite needs Hyper-V Administrators on the
+  host.
+- Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last run that finished. There
+  is no `latest` during a run or after an interrupted one, and a `latest is STALE` warning means
+  it shows another run (§12). Failures exit non-zero.
+- `latest/summary.json` (§12) holds `schema_version`, `suite`, `filter`, `started_at`, `ended_at`,
+  `duration_s`, `result`, `reason`, `windows_build`, `vm`, `warnings`, `steps[]`, `artefacts` and
+  `tests[]` (`id`, `result`, `duration_s`, `message`, `artefacts`: paths relative to the run
+  folder; open them to diagnose a failure). Retries follow §12's flake policy.
 
 ## Safety rules
 

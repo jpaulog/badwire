@@ -6,11 +6,19 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod pe;
 mod powershell;
+mod process;
+mod vm_actions;
+mod vm_build;
 mod vm_scripts;
 mod vm_setup;
+mod vm_test;
 
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+
+use badwire_vmtests::catalog::Suite;
 
 const HELP: &str = "\
 badwire workspace automation
@@ -21,8 +29,10 @@ Commands:
   check-deps   Fail if badwire-gui depends on badwire-core or badwire-divert
   vm-setup --check
                Report whether the Hyper-V test VM in xtask.toml is ready; changes nothing
-               (vm-setup without --check is not implemented yet: task M0-08)
-  vm-test      Run the driver test suites in the VM (not implemented yet: task M0-08)
+  vm-build     Build the binaries for the VM with a static C runtime and check their imports
+  vm-test [--suite smoke|full|soak] [--filter <id>] [--config <path>]
+               Restore the VM's checkpoint and run the VM tests in it (section 12). Results go
+               to target/vm-results/<timestamp>/ and target/vm-results/latest/
   help         Show this message";
 
 /// Crates the GUI must never link: it talks to the service only through the
@@ -38,10 +48,47 @@ enum Request {
     CheckDeps,
     /// `vm-setup --check`.
     VmSetupCheck,
-    /// A command that is not built yet (task M0-08): exit 2.
-    NotImplemented(&'static str),
+    /// `vm-build`.
+    VmBuild,
+    /// `vm-test`.
+    VmTest(VmTestArgs),
     /// A usage error, with its message: exit 2.
     Usage(String),
+}
+
+/// The arguments of `vm-test`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct VmTestArgs {
+    /// `--suite`.
+    suite: Option<Suite>,
+    /// `--filter`.
+    filter: Option<String>,
+    /// `--config`: another `xtask.toml`.
+    config: Option<PathBuf>,
+}
+
+/// Reads the arguments after `vm-test`.
+fn parse_vm_test(args: &[&str]) -> Result<VmTestArgs, String> {
+    let mut parsed = VmTestArgs::default();
+    let mut rest = args.iter();
+    while let Some(&arg) = rest.next() {
+        let mut value = || rest.next().copied().ok_or_else(|| format!("{arg} needs a value"));
+        match arg {
+            "--suite" => {
+                let name = value()?;
+                let suite = Suite::parse(name)
+                    .ok_or_else(|| format!("unknown suite `{name}`: use smoke, full or soak"))?;
+                parsed.suite = Some(suite);
+            }
+            "--filter" => parsed.filter = Some(value()?.to_owned()),
+            "--config" => parsed.config = Some(PathBuf::from(value()?)),
+            other => return Err(format!("unknown argument `{other}` for vm-test")),
+        }
+    }
+    if parsed.suite.is_none() && parsed.filter.is_none() {
+        return Err(String::from("vm-test needs --suite smoke|full|soak, --filter <id>, or both"));
+    }
+    Ok(parsed)
 }
 
 /// Reads the arguments after `cargo xtask`.
@@ -50,9 +97,16 @@ fn parse_args(args: &[String]) -> Request {
         [] | ["help" | "--help" | "-h"] => Request::Help,
         ["check-deps"] => Request::CheckDeps,
         ["vm-setup", "--check"] => Request::VmSetupCheck,
-        ["vm-setup"] => Request::NotImplemented("vm-setup"),
-        ["vm-setup", ..] => Request::Usage(String::from("usage: cargo xtask vm-setup --check")),
-        ["vm-test", ..] => Request::NotImplemented("vm-test"),
+        // The setup itself is the user's: the harness never changes host settings.
+        ["vm-setup", ..] => Request::Usage(String::from(
+            "usage: cargo xtask vm-setup --check (the setup itself is done by hand, following \
+             the instructions --check prints)",
+        )),
+        ["vm-build"] => Request::VmBuild,
+        ["vm-test", rest @ ..] => match parse_vm_test(rest) {
+            Ok(args) => Request::VmTest(args),
+            Err(message) => Request::Usage(message),
+        },
         [command, ..] => Request::Usage(format!("unknown command or arguments `{command}`")),
     }
 }
@@ -66,10 +120,12 @@ fn main() -> ExitCode {
         }
         Request::CheckDeps => check_deps(),
         Request::VmSetupCheck => vm_setup_check(),
-        Request::NotImplemented(command) => {
-            eprintln!("cargo xtask {command}: not implemented yet (task M0-08).");
-            ExitCode::from(2)
-        }
+        Request::VmBuild => vm_build_only(),
+        Request::VmTest(args) => vm_test::main(
+            args.suite,
+            args.filter.as_deref(),
+            &args.config.unwrap_or_else(config::default_path),
+        ),
         Request::Usage(message) => {
             eprintln!("{message}\n\n{HELP}");
             ExitCode::from(2)
@@ -90,6 +146,30 @@ fn vm_setup_check() -> ExitCode {
     let report = vm_setup::check(&powershell::WindowsPowerShell::new(), &config);
     println!("{}", report.render(&config));
     if report.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// `cargo xtask vm-build`: builds the VM binaries as `vm-test` does and checks their imports.
+fn vm_build_only() -> ExitCode {
+    let log = vm_build::workspace_root().join("target").join("vm-build").join("build.log");
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match vm_build::build(&log) {
+        Ok(built) => {
+            for (name, dlls) in &built.imports {
+                println!("{name}: imports {}", dlls.join(", "));
+            }
+            for file in &built.files {
+                println!("built {}", file.display());
+            }
+            println!("No binary imports a C runtime DLL. Build log: {}", log.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("vm-build: {message}. Build log: {}", log.display());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Runs `cargo tree` for `badwire-gui` and fails if a forbidden crate appears
@@ -152,7 +232,7 @@ fn forbidden_in(tree: &str) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, forbidden_in, parse_args};
+    use super::*;
 
     fn parse(args: &[&str]) -> Request {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -160,13 +240,28 @@ mod tests {
     }
 
     #[test]
-    fn only_vm_setup_check_is_built_of_the_vm_commands() {
+    fn the_vm_commands_parse() {
         assert_eq!(parse(&["vm-setup", "--check"]), Request::VmSetupCheck);
-        assert_eq!(parse(&["vm-setup"]), Request::NotImplemented("vm-setup"));
-        assert_eq!(parse(&["vm-test", "--suite", "smoke"]), Request::NotImplemented("vm-test"));
-        assert_eq!(parse(&["vm-test"]), Request::NotImplemented("vm-test"));
+        assert!(matches!(parse(&["vm-setup"]), Request::Usage(_)));
         assert!(matches!(parse(&["vm-setup", "--bogus"]), Request::Usage(_)));
         assert!(matches!(parse(&["vm-setup", "--check", "x"]), Request::Usage(_)));
+        assert_eq!(parse(&["vm-build"]), Request::VmBuild);
+        assert_eq!(
+            parse(&["vm-test", "--suite", "smoke"]),
+            Request::VmTest(VmTestArgs { suite: Some(Suite::Smoke), ..VmTestArgs::default() })
+        );
+        assert_eq!(
+            parse(&["vm-test", "--filter", "T-SMOKE-1", "--config", "x.toml"]),
+            Request::VmTest(VmTestArgs {
+                suite: None,
+                filter: Some(String::from("T-SMOKE-1")),
+                config: Some(PathBuf::from("x.toml")),
+            })
+        );
+        assert!(matches!(parse(&["vm-test"]), Request::Usage(_)));
+        assert!(matches!(parse(&["vm-test", "--suite"]), Request::Usage(_)));
+        assert!(matches!(parse(&["vm-test", "--suite", "nightly"]), Request::Usage(_)));
+        assert!(matches!(parse(&["vm-test", "--suite", "smoke", "--bogus"]), Request::Usage(_)));
     }
 
     #[test]

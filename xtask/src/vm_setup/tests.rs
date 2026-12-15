@@ -108,6 +108,7 @@ fn vm_ok() -> Value {
         "memory_startup": 8_589_934_592_u64,
         "dynamic_memory": false,
         "checkpoint_type": "Standard",
+        "automatic_checkpoints": false,
         "secure_boot": "On",
         "secure_boot_template": "MicrosoftWindows",
         "checkpoints": [
@@ -122,8 +123,18 @@ fn vm_ok() -> Value {
         ],
         "saved_state_error": null,
         "adapters": [
-            { "name": "Network Adapter", "switch_name": "Default Switch", "mac": "00155D0000AA" },
-            { "name": "Test", "switch_name": "badwire-test", "mac": SWITCH_MAC },
+            {
+                "name": "Network Adapter",
+                "switch_name": "Default Switch",
+                "switch_id": "C08CB7B8-9B3C-408E-8E30-5E16A3AEB444",
+                "mac": "00155D0000AA",
+            },
+            {
+                "name": "Test",
+                "switch_name": "badwire-test",
+                "switch_id": "7d3f0e52-1a1b-4c2d-9e8f-001122334455",
+                "mac": SWITCH_MAC,
+            },
         ],
     })
 }
@@ -157,6 +168,9 @@ fn direct_ok() -> Value {
     json!({
         "computer": "WIN11",
         "build": "26100",
+        "user": "WIN11\\tester",
+        "elevated": true,
+        "sshd": { "status": "Running", "start_type": "Automatic" },
         "addresses": [
             {
                 "address": "127.0.0.1",
@@ -223,7 +237,7 @@ fn instruction(report: &Report, check: Check) -> &str {
     outcome(report, check).instruction.as_deref().unwrap_or("")
 }
 
-const ALL: [Check; 13] = [
+const ALL: [Check; 17] = [
     Check::HyperV,
     Check::Vm,
     Check::Generation,
@@ -231,12 +245,16 @@ const ALL: [Check; 13] = [
     Check::Processors,
     Check::Memory,
     Check::Checkpoint,
+    Check::AutomaticCheckpoints,
+    Check::DefaultSwitch,
     Check::Switch,
     Check::VmAdapter,
     Check::HostAddress,
     Check::Credential,
     Check::PowerShellDirect,
+    Check::Elevation,
     Check::VmAddress,
+    Check::OpenSsh,
 ];
 
 #[test]
@@ -917,7 +935,7 @@ fn the_report_lists_each_outcome_with_its_instruction_and_a_summary() {
     assert!(text.contains("skipped          VM                 needs Hyper-V access, which is not available\nskipped          Generation"));
     assert!(text.contains("ok               Credential         generic credential 'badwire-vm'"));
     assert!(text.ends_with(
-        "1 ok, 0 warning, 1 missing, 0 could not check, 11 skipped. Nothing was changed."
+        "1 ok, 0 warning, 1 missing, 0 could not check, 15 skipped. Nothing was changed."
     ));
 }
 
@@ -1189,4 +1207,87 @@ fn a_credential_query_timeout_does_not_blame_hyper_v() {
     let report = run(&runner);
     assert_status(&report, Check::Credential, Status::CouldNotCheck);
     assert!(!instruction(&report, Check::Credential).contains("vmms"));
+}
+
+#[test]
+fn automatic_checkpoints_on_are_missing_and_say_to_turn_them_off_before_the_checkpoint() {
+    let runner =
+        FakeRunner::healthy().answer("vm", vm_with(|vm| vm["automatic_checkpoints"] = json!(true)));
+    let report = run(&runner);
+    assert_status(&report, Check::AutomaticCheckpoints, Status::Missing);
+    let text = instruction(&report, Check::AutomaticCheckpoints);
+    assert!(
+        text.starts_with("Run Set-VM -Name 'win11' -AutomaticCheckpointsEnabled $false; then,")
+    );
+    assert!(text.contains("Checkpoint-VM -Name 'win11' -SnapshotName 'clean'"), "{text}");
+    assert!(!report.passed());
+}
+
+#[test]
+fn the_default_switch_is_found_by_its_id_or_its_name_and_its_absence_is_a_warning() {
+    // By ID, whatever the switch is called.
+    let renamed = vm_with(|vm| vm["adapters"][0]["switch_name"] = json!("Standardswitch"));
+    assert_status(
+        &run(&FakeRunner::healthy().answer("vm", renamed)),
+        Check::DefaultSwitch,
+        Status::Ok,
+    );
+    // By name when Hyper-V reports no ID.
+    let no_id = vm_with(|vm| vm["adapters"][0]["switch_id"] = json!(null));
+    assert_status(
+        &run(&FakeRunner::healthy().answer("vm", no_id)),
+        Check::DefaultSwitch,
+        Status::Ok,
+    );
+    // An adapter on another switch called "Default Switch" but with another ID does not count.
+    let other = vm_with(|vm| {
+        vm["adapters"][0]["switch_id"] = json!("11111111-1111-1111-1111-111111111111")
+    });
+    let report = run(&FakeRunner::healthy().answer("vm", other));
+    assert_status(&report, Check::DefaultSwitch, Status::Warning);
+    assert!(
+        instruction(&report, Check::DefaultSwitch)
+            .starts_with("Run Add-VMNetworkAdapter -VMName 'win11' -SwitchName 'Default Switch'")
+    );
+    assert!(report.passed(), "a warning still passes");
+}
+
+#[test]
+fn a_session_that_is_not_elevated_is_missing() {
+    let mut direct = direct_ok();
+    direct["elevated"] = json!(false);
+    let report = run(&FakeRunner::healthy().answer("direct", direct));
+    assert_status(&report, Check::Elevation, Status::Missing);
+    assert!(
+        outcome(&report, Check::Elevation).detail.contains("'WIN11\\tester' does not run elevated")
+    );
+    assert!(instruction(&report, Check::Elevation).contains("cmdkey /generic:\"badwire-vm\""));
+    assert!(!report.passed());
+}
+
+#[test]
+fn open_ssh_server_must_be_installed_and_running() {
+    let mut absent = direct_ok();
+    absent["sshd"] = json!(null);
+    let report = run(&FakeRunner::healthy().answer("direct", absent));
+    assert_status(&report, Check::OpenSsh, Status::Missing);
+    assert!(instruction(&report, Check::OpenSsh).contains("Add-WindowsCapability -Online"));
+
+    let mut stopped = direct_ok();
+    stopped["sshd"] = json!({ "status": "Stopped", "start_type": "Manual" });
+    let report = run(&FakeRunner::healthy().answer("direct", stopped));
+    assert_status(&report, Check::OpenSsh, Status::Missing);
+    assert_eq!(outcome(&report, Check::OpenSsh).detail, "sshd is Stopped, start type Manual");
+    assert!(instruction(&report, Check::OpenSsh).contains("Start-Service sshd"));
+}
+
+#[test]
+fn the_checks_that_read_powershell_direct_are_skipped_without_it() {
+    let runner =
+        FakeRunner::healthy().fail("direct", RunError::TimedOut { after: Duration::from_secs(60) });
+    let report = run(&runner);
+    for check in [Check::Elevation, Check::VmAddress, Check::OpenSsh] {
+        assert_status(&report, check, Status::Skipped);
+        assert_eq!(outcome(&report, check).instruction, None);
+    }
 }

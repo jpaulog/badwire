@@ -1,8 +1,10 @@
-# Hyper-V harness: decisions and open questions (task M0-08, first part)
+# Hyper-V harness: decisions and open questions (task M0-08)
 
-The first part of task M0-08 built `xtask.toml` and `cargo xtask vm-setup --check`. It did not
-build `vm-test`. This file records where §12 is silent and what the check decided. It also lists
-what could not be verified on the development host, because Hyper-V refused this session's logon.
+The first part of task M0-08 built `xtask.toml` and `cargo xtask vm-setup --check`; the second
+part built `cargo xtask vm-test`, `cargo xtask vm-build` and the `badwire-vmtests` crate. This
+file records where §12 is silent and what each part decided, what was verified on the
+development host, what the real runs showed, and what is still unverified. The second
+part's sections start at "Second part: `vm-test`".
 
 ## What was built
 
@@ -15,12 +17,12 @@ what could not be verified on the development host, because Hyper-V refused this
   typographic: U+201C, U+201D, U+201E), `$`, backticks or `%`. The report prints names in
   commands to paste, one inside double quotes, where cmd expands `%` and PowerShell expands `$`
   and backticks and ends the string at any double quote.
-- `cargo xtask vm-setup --check` runs 13 checks. Each ends as `ok`, `warning`, `missing`,
-  `could not check` or `skipped`. Every outcome except `ok` and `skipped` carries one instruction
-  line. A skipped check names the check it waits for, and that check carries the instruction. The
-  run exits 0 when every check is `ok` or `warning`, and 1 otherwise, including when `xtask.toml`
-  cannot be used. `vm-setup` without `--check` and `vm-test` still exit 2 with "not implemented
-  yet".
+- `cargo xtask vm-setup --check` runs 13 checks (17 since the second part). Each ends as `ok`,
+  `warning`, `missing`, `could not check` or `skipped`. Every outcome except `ok` and `skipped`
+  carries one instruction line. A skipped check names the check it waits for, and that check carries
+  the instruction. The run exits 0 when every check is `ok` or `warning`, and 1 otherwise, including
+  when `xtask.toml` cannot be used. (In the first part, `vm-setup` without `--check` and `vm-test`
+  exited 2 with "not implemented yet"; see the second part.)
 - The PowerShell layer is in `xtask/src/powershell.rs`, behind the `Runner` trait. It runs Windows
   PowerShell 5.1 by absolute path, with `-NoLogo -NoProfile -NonInteractive -OutputFormat Text
   -EncodedCommand`, stdin closed, a hidden console of its own (`CREATE_NO_WINDOW`, so a script
@@ -31,7 +33,10 @@ what could not be verified on the development host, because Hyper-V refused this
   `powershell.exe`. Another Windows test parses every script and checks that each command it
   runs is on an allow-list: `Get-*`, `Import-Module`, `New-Object`, `Where-Object`,
   `ForEach-Object`, `Add-Type`, `Invoke-Command`, `ConvertTo-Json` and the envelope's own helper.
-  Text from the guest or from Windows is printed with control characters replaced.
+  Text from the guest or from Windows is printed with control characters replaced. There are
+  two such filters: `printable` in `vm_setup.rs` puts U+FFFD in place of each control
+  character in the `--check` report, and `scrub` in `vm_test.rs` (second part) puts a space in
+  place of each in everything `vm-test` prints, the `--check` report it prints included.
 - Each script prints one JSON envelope on stdout. Errors are caught inside the script, because
   Windows PowerShell writes its error stream as CLIXML when the stream is redirected. A refusal
   is recognised by exception type, error code or the `PermissionDenied` category, not by its
@@ -82,6 +87,12 @@ what could not be verified on the development host, because Hyper-V refused this
    `powershell.exe`, builds the `PSCredential` there, and never prints, logs or stores it.
    Nothing reaches Rust or stdout. A test checks that no other script calls the password
    function. Please confirm that this reading of the rule is the intended one.
+   **Second part:** the same snippet, unchanged, is now shared (`vm_scripts::guest_credential`)
+   by every script that talks to the guest: `direct`, `ping`, `prepare`, `firewall`, `launch`,
+   `poll`, `read`, `stop` and `collect`. So the password is read once per guest call, including
+   every 10 s poll. Each script drops the `PSCredential` (`$credential = $null`) right after the
+   session is made; tests check that only these scripts call the password function and that each
+   calls it once. The confirmation asked for above now covers these scripts too.
 7. **Who may use Hyper-V.** §12 says the harness needs Hyper-V Administrators. The check also
    accepts an elevated administrator, which Hyper-V allows, and says which applies. When Hyper-V
    refuses the logon, the instruction depends on two facts. One is whether the account is listed
@@ -116,6 +127,11 @@ confirmed the scripts' assumptions:
 | Clean state | `Saved` | true | `Microsoft:527EBC33-...` | by the user, VM running |
 | clean | `Saved` | true | `Microsoft:8C659387-...` | by the user, VM running |
 
+This table is from before the checkpoint `clean` was taken again, later on 14 December 2026:
+the `check` steps of the runs at da4485d and 25d7a14 ("Real runs") read `clean` with the ID
+`4f1290ae-4c6e-4d5a-bc84-3389d4e674b8`, and the restore, which refuses any other ID, used it.
+(The runs at 74b39d5 predate recording the ID.)
+
 All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` false with type
 `Microsoft:Hyper-V:System:Realized`; the script keeps only `Microsoft:Hyper-V:Snapshot:*`.
 
@@ -124,45 +140,804 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
 - **The VM query** read the VM `Win11` for the configured `win11` (names match without regard to
   case), its generation, firmware, processors, memory, checkpoints and adapters.
 - **The network query** found the internal switch `badwire-test`, the host adapter
-  `vEthernet (badwire-test)` by MAC address (`00155D012102` from `Get-VMNetworkAdapter
-  -ManagementOS`, `00-15-5D-01-21-02` from `Get-NetAdapter`), and its static address
-  192.168.77.1/24. No hidden adapter shares that MAC address.
+  `vEthernet (badwire-test)` by MAC address (`<MAC of the host adapter>` without separators
+  from `Get-VMNetworkAdapter -ManagementOS`, the same address with dashes between the bytes
+  from `Get-NetAdapter`), and its static address 192.168.77.1/24. No hidden adapter shares that
+  MAC address.
 - **The credential and PowerShell Direct:** `Describe` found `badwire-vm` with an account and a
   password, and `Password` built the `PSCredential` that PowerShell Direct accepted: the VM
   answered with its name and Windows build. The stored-credential path has therefore run. The
   buffer zeroing ran too but cannot be observed from outside.
-- **Guest addresses:** the guest reports MAC addresses as `00-15-5D-01-21-01`, which normalises to
-  the host's `00155D012101` for the VM's adapter, so the VM-address check can match the adapter
-  once one is on the internal switch.
+- **Guest addresses:** the guest reports MAC addresses with dashes between the bytes
+  (`<MAC on badwire-test>` in the form `00-15-5D-xx-xx-xx`; 00-15-5D is Hyper-V's prefix),
+  which normalises to the form the host's
+  Hyper-V cmdlets give for the VM's adapter (no separators), so the VM-address check can match
+  the adapter once one is on the internal switch.
 
-## Not verified yet
 
-- The VM-address check against a real adapter on the internal switch: the VM has none yet.
-- What a production checkpoint reads in `IsSaved` and `Get-VMSnapshot`'s State.
+### Still unverified from the first part
+
 - How `Invoke-Command -VMId` reports a wrong password or an account that is not an
   administrator. The check treats an access-denied error there as the VM refusing the account,
   because Hyper-V has already accepted this logon. No credential was changed to test it.
+- What a production checkpoint reads in `IsSaved` and `Get-VMSnapshot`'s State.
 - `Add-VMNetworkAdapter` on the running VM. Microsoft documents hot add of network adapters for
-  Generation 2 VMs, so the instruction no longer says to turn the VM off; it was not run here.
-
-## Open questions for the rest of M0-08
-
-- **The VM's state after a restore.** §12 says a restore of the `clean` checkpoint "returns a
-  running machine in seconds". Microsoft's documentation implies that applying a standard
-  checkpoint resumes the saved running state, but does not say so outright. `vm-test` should
-  check the VM's state after `Restore-VMCheckpoint`, and call `Start-VM` if it is `Saved` or
-  `Off`, before it waits for PowerShell Direct. A good checkpoint records state `Saved`, which
-  suggests the VM comes back saved and needs `Start-VM`. Confirm this on the host.
-- **Descendant processes on a timeout.** When a call passes its time limit, only
-  `powershell.exe` is ended, not processes it started, such as `csc.exe` from `Add-Type`. Reading
-  their output is bounded, so `--check` cannot hang, but a descendant may keep running. A Windows
-  Job Object with kill-on-close is the full fix; `vm-test`, which starts longer-lived processes,
-  should build it.
+  Generation 2 VMs, so the instruction does not say to turn the VM off. (The user has since added
+  the adapter by hand; how is not recorded here.)
 - **Wildcards in printed commands.** The scripts never pass a name to a cmdlet parameter that
   takes wildcards, but the printed instructions use `-Name` and `-VMName`. For a name that
   contains `*`, `?` or `[`, a pasted command could act on other VMs. The instructions could use
-  `Get-VM -Id '<guid>' | ...` instead.
-- **Further reference-VM checks.** §12 also asks for a second adapter on the Default Switch and for
-  OpenSSH Server in the VM, which the protected-port test T-SAFE-2 uses (§10, protected ports).
-  `--check` does not verify either yet. PowerShell Direct runs over VMBus, so the protected-port
-  exemptions do not affect the harness's own control channel.
+  `Get-VM -Id '<guid>' | ...` instead. Still open.
+
+## Second part: `vm-test`
+
+### What was built
+
+- **`cargo xtask vm-test --suite smoke|full|soak [--filter <id>] [--config <path>]`**
+  (`xtask/src/vm_test.rs`, the Hyper-V and guest scripts in `xtask/src/vm_actions.rs`). Steps, in
+  order, each recorded in `summary.json` under `steps`: `check`, `build`, `restore`, `start`,
+  `wait`, `clock`, `copy`, `firewall`, `service`, `run`, `switch`, `collect`, and `watchdog` when
+  it fires. `--config` exists so a run can be pointed at a test configuration; the default is
+  `xtask.toml`.
+- **`cargo xtask vm-build`** runs the release build alone (`xtask/src/vm_build.rs`) and writes
+  `target/vm-build/build.log`.
+- **`badwire-vmtests`** (`crates/badwire-vmtests`), the binary that runs in the VM. It holds the
+  §12 catalog in order, with `implemented` and the suites of each ID, selects by suite and filter,
+  runs the implemented tests and writes `results.json` and `junit.xml` to `--out`. Off Windows it
+  is a stub that exits 1. It depends on `serde` and `serde_json` (MIT OR Apache-2.0, already
+  in the lock file) and, on Windows only, on `winreg` 0.56.0 (MIT) to read the registry
+  (decision 25). xtask depends on it for the catalog and the result types.
+- **`vm-setup --check`** has four more checks, all read-only: `Auto checkpoints`, `Default
+  Switch`, `Elevation` and `OpenSSH Server`. `vm-setup` without `--check` is now a usage error
+  (exit 2), because the setup itself is done by hand.
+- **Processes** (`xtask/src/process.rs`): every child of xtask, PowerShell or cargo, runs with a
+  time limit, stdin closed and both output streams drained in full up to a size limit.
+- **PE reading** (`xtask/src/pe.rs`): the import and delay-import tables of a PE file, read with
+  checked arithmetic, so the build can refuse a binary that imports a C runtime DLL.
+
+### Decisions where §12 is silent
+
+1. **Step order: checks and build before the restore.** §12 lists the restore first and the
+   build second. The harness runs the setup checks and the build first, so that a VM that is not
+   ready or a build that fails leaves the VM exactly as it was. Every refusal before the restore
+   ends with "nothing was changed" and the same instructions as `--check` (also in
+   `setup-check.txt`).
+2. **Warnings do not block.** A warning (processor count, memory, no Default Switch adapter)
+   affects timing, not whether the harness works. It is listed under `warnings` in `summary.json`
+   and in the one-screen summary. Anything `missing` or `could not check`, and any check skipped
+   for want of another, blocks. Because the PowerShell Direct checks need a running VM, `vm-test`
+   refuses to restore a VM that is off; that is how "fails cleanly when the VM is off" is meant
+   to be met. It is tested in tier 1 (`a_vm_that_is_off_is_refused_without_a_restore`) and
+   was seen on the real VM on 14 December 2026 ("Real runs" below).
+3. **Automatic checkpoints are `missing`, not a warning.** With them on, every `Start-VM` creates
+   a checkpoint, and the harness starts the VM after each restore. The check fails, and the
+   instruction is to turn them off and then take `clean` again (the setting may be part of what
+   a restore puts back; unverified). The `start` script refuses too, as a second guard, and a
+   restore that reports them on stops the run before `Start-VM`. On the real runs they were
+   off. The harness does not itself observe whether a start creates a checkpoint. What was seen:
+   a read-only `Get-VMSnapshot` after the runs listed only `clean` and the older automatic
+   checkpoint, so no checkpoint was added by the runs. The spec's reference VM now says
+   automatic checkpoints are off.
+4. **The Default Switch adapter is a warning.** §12 asks for it, but the harness never uses it.
+   An adapter counts when its switch ID is the Default Switch's fixed ID
+   (`c08cb7b8-9b3c-408e-8e30-5e16a3aeb444`), or failing an ID, when the switch is named
+   `Default Switch`.
+5. **Elevation is `missing` when the PowerShell Direct session is not elevated.** The tests run
+   elevated, and a non-elevated session could not add the firewall rule. The check reports the
+   account and whether its token holds the Administrators role (`IsInRole`).
+6. **OpenSSH Server is `missing` when the `sshd` service is absent or not running.** T-SAFE-2
+   needs it. The instruction installs the capability, sets the service to start automatically
+   and starts it.
+7. **Restore of a running VM.** `Restore-VMCheckpoint` refuses a running VM. The `restore`
+   script finds the VM by ID and exactly one checkpoint whose name equals the configured one
+   (otherwise it stops and leaves the VM as it was), then turns the VM off (`Stop-VM -TurnOff`)
+   if it is `Running` or `Paused`, and restores the checkpoint. Any other state (`Saving`,
+   `Starting`...) fails the run. Turning off is safe, because the restore discards the VM's
+   state anyway. Verified on the first real runs: the VM was `Running` before each restore, and
+   `Stop-VM -TurnOff` followed by `Restore-VMCheckpoint` worked.
+   **The checkpoint is the one that was checked.** The setup check reads one checkpoint's type
+   and saved state; the restore can follow up to half an hour later (the build lies between),
+   and the watchdog's restore hours later. A checkpoint removed and taken again under the same
+   name in between is another checkpoint, which nothing has checked. So the check hands the
+   checkpoint's ID to both restores (`vm_setup::checkpoint_id`, the same "exactly one of that
+   name" rule as the check), and the script requires the one checkpoint of that name to have
+   that ID. If it does not, it stops before `Stop-VM` with "the checkpoint changed since the
+   check; the VM was left as it was". A checkpoint whose ID is not a GUID is refused before the
+   build. The watchdog therefore leaves a hung VM alone when the checkpoint was replaced during
+   the run, and says so; whether it should rather restore the new checkpoint of that name is
+   for the owner to decide (see "Open questions for the owner"). The comparison runs in a Windows test through
+   the real PowerShell, on a stand-in for the checkpoint (same ID in another case passes,
+   another ID throws). Against Hyper-V it has run once, on the third real run (commit da4485d):
+   the check read the ID of `clean` and the restore, which refuses any other ID, succeeded. The
+   refusal of a changed checkpoint has not run against Hyper-V.
+8. **State after the restore.** `Running` goes on; `Saved` or `Off` gets `Start-VM`; anything else
+   fails. Verified on the first real runs: the Standard checkpoint taken of the running VM
+   restored to `Saved`, and `Start-VM` resumed it to `Running`.
+9. **Waiting for the guest.** After the start, a PowerShell Direct ping is retried every 5 s for
+   up to 5 minutes. A guest that never answers fails the run as "PowerShell Direct did not answer
+   within 300 s after the restore"; the watchdog does not restore again here, because the VM has
+   just been restored.
+10. **Guest clock.** The ping opens a PowerShell Direct session and asks the guest for its name,
+    build and account first. Then it reads the host's clock just before and just after a second
+    call that only returns the guest's UTC time in milliseconds, so neither PowerShell's start,
+    the session's setup nor the other queries lie between the two readings. The guest
+    read its clock at some moment between them, so the true offset is at most the larger distance
+    from the guest's reading to either host reading. That bound, not the estimate from the midpoint,
+    must be within the tolerance: a slow round trip cannot hide a guest that is behind. Tolerance is
+    2 s, and the harness waits up to 2 minutes (one ping every 5 s) for Hyper-V time synchronisation
+    to bring it in. Past that the run fails, saying how far behind or ahead the guest is and naming
+    `Get-VMIntegrationService`. It never sets a clock, on the host or in the VM; a test checks that
+    no script contains `Set-Date` or `w32tm`.
+11. **Where the binaries go.** `C:\badwire-test\bin` and results in `C:\badwire-test\results`,
+    both deleted and created again after every restore. One `New-PSSession` copies the files,
+    and `Get-FileHash` (SHA-256) on both sides must agree.
+12. **Running the tests detached.** One `Invoke-Command` lasting a whole suite would tie the run
+    to one PowerShell Direct call, so a hang and a long suite could not be told apart. The
+    harness starts `cmd.exe /d /s /v:on /c ""prog" args 1> "out" 2> "err" & echo !errorlevel! >
+    "exit""` through `Invoke-CimMethod Win32_Process Create`, so the process belongs to no
+    PowerShell session, and records its process ID and creation time. It polls every 10 s
+    whether that process (ID and creation time, so a reused ID does not count) still runs, and
+    then reads the exit file. Values containing `"`, `%`, `!`, `^`, `&`, `|`, `<`, `>`, `(`,
+    `)` or a control character are refused, since cmd would interpret them, and so are
+    arguments containing white space, since they are joined unquoted.
+13. **The watchdog.** §12: "If the VM stops answering for 60 seconds, the harness restores the
+    checkpoint." The short guest calls (ping, poll, read, firewall, launch, stop) have a 60 s
+    limit, the copy in and the collection 5 minutes. After the guest has first answered, a call
+    that reaches its limit, or calls that keep failing for 60 s after the last good answer in
+    the poll and clock loops, end the run: the harness restores the checkpoint (the `watchdog`
+    step, so the VM is not left hung) and fails with a reason that names the call. The VM is
+    left as the restore leaves it (`Saved`, as after the restores of the real runs), so the next
+    run needs `Start-VM` first, and the reason says so. The watchdog itself has not fired
+    against the real VM. The 10 s poll is the heartbeat while the tests run. A VM that stops
+    answering outranks every other failure: if the tests had already failed, or the harness was
+    stopping them at the suite limit, the watchdog still restores the VM; the earlier failure
+    stays first in the reason ("...; then the VM stopped answering ...").
+    **Quick errors collect the evidence.** Any other failure after PowerShell Direct first
+    answered (a quick error in the copy, the firewall rule or the launch; a guest clock that
+    stays off; a session that is not elevated) still runs the collection, once, best effort,
+    and restores nothing: the next run restores anyway, and the watchdog stays for a guest that
+    stops answering. A collection that then fails is recorded as a step and never replaces the
+    first reason. A guest that never answered (the boot deadline, a failed restore or start) is
+    not collected from. Before `badwire-vmtests` has started, the guest's results folder may
+    still hold files from the checkpoint (the copy step empties it, and a quick error can come
+    before the copy), so the collection still copies whatever is there into `vm/` as evidence,
+    but `summary.json` lists only `vm/eventlog.json` among the run's artefacts, and the
+    `collect` step's detail says that the other files predate the tests. Tier 1 tests cover
+    each of these; none has happened on the real VM.
+14. **Suite limits.** `badwire-vmtests` gets 15 minutes for `smoke`, 4 hours for `full` or a
+    filter, and 3 hours for `soak`. Past the limit the harness stops every process in the VM
+    whose path is under `C:\badwire-test\bin` and fails the run.
+15. **Exit codes of `badwire-vmtests`.** 0 and 1 are normal (1 means a test failed; the results
+    say which). Anything else, such as `-1073741819` (an access violation), is a crash; no exit
+    code at all means it or its `cmd.exe` was killed. Both fail the `run` step, and every test
+    without a result is reported as `error`. **The run fails whenever a step failed**, even if
+    `results.json` says every test passed (a crash on the way out, or a collection that failed
+    after copying the results). **Exit code 1 must agree with the results.** `badwire-vmtests`
+    writes `results.json` first and `junit.xml` second, and exits with 1 if either write fails;
+    so it can exit with 1 after writing results in which every test passed. The harness
+    therefore fails the run when the exit code is 1 and none of the entries its verdicts used
+    (decision 16) failed or ended in an error, with the reason "badwire-vmtests exited with 1,
+    but no result the verdicts used is failed or errored: ...". It compares the guest's own
+    results, before the host's part of a test is merged in, since a failure on the host does
+    not explain an exit code in the guest. The `run` step still reads `ok` in that case (the
+    results arrive only with the collection); the run's `reason` carries the failure.
+16. **Results that are missing or malformed.** If `results.json` is absent, unreadable or of
+    another schema version, every selected test is `error` with the reason and the exit code of
+    `badwire-vmtests`. A test that was selected but has no entry is `error` too. A verdict takes
+    the first entry for each selected, implemented ID. Every other entry is used by no verdict:
+    a later entry for the same ID, an ID that was not selected, a selected ID that is not
+    implemented (reported `skipped` whatever the guest says). If any of those failed or ended in
+    an error, the run fails with the reason "vm/results.json holds failed or errored entries
+    that no verdict used: <ID> <result> (<why>), ..."; passed and skipped ones are ignored. An
+    implemented test that the guest reports `skipped` is `error`, so it cannot merge into a
+    pass with the host's part. Artefact paths from the
+    guest must be relative and stay inside its results folder (no `..`, `.`, empty part, drive
+    or UNC path), or the test is `error`; `results.json` over 16 MiB is not read.
+17. **Step 3 is skipped**, with a detail saying why, until `badwired` and `badwire doctor` exist.
+18. **Results folder.** `target/vm-results/<UTC time>/`, named `YYYY-MM-DDTHH-MM-SSZ` (no `:`,
+    which Windows forbids in names), with `-2`, `-3`... if two runs start in one second. It holds
+    `summary.json`, `junit.xml` (the guest's tests plus the host part; when the run fails
+    although no test failed or ended in an error, for example because `results.json` does not
+    show elevation or a step failed, one more test case `harness` as an error with the run's
+    `reason`, or the failed steps when there is none, so a CI system that reads only
+    `junit.xml` does not report a pass; `junit.xml` is written before `summary.json`, and if
+    `summary.json` then cannot be written it is written again with that failure, or, if that
+    fails too, removed, and the run's last line says which; the failed rewrite is injected in a
+    tier 1 test, never provoked on a real file system), `harness.log` (every
+    line the run printed), `powershell.log` (every PowerShell call: its name, time limit, time
+    taken, result and its stderr, also on success and on timeout; after a timeout, also how the
+    script that ended the call's process tree ended and its stderr, and the same for a host
+    probe that timed out), `setup-check.txt`,
+    `build.log` (cargo's output and each binary's imports), `host/` (the host part's probe
+    output) and `vm/` (everything copied back, including `eventlog.json`). The Event Log
+    excerpt starts 5 minutes before the restore or before the guest's first clock reading,
+    whichever is earlier, because the restored guest logs on its checkpoint's clock until it is
+    synchronised, and filtering by the host's time alone would drop exactly those events.
+19. **`latest`.** A directory junction made with `New-Item -ItemType Junction`, which needs
+    neither administrator rights nor developer mode (a symbolic link needs one of them). If the
+    junction cannot be made, `latest` is a copy of the run folder. An old `latest` is removed
+    as a link (never following it into the run it points at); a test checks that Rust's
+    `is_symlink()` is true for a junction, which it is on this host. On the first real runs
+    `latest` was made as a junction.
+    **When `latest` shows which run.** A run removes `latest` as soon as it has its folder,
+    before the setup checks and so before anything touches the VM, and makes it again at the
+    very end, after `junit.xml` and `summary.json` are written. So during a run, and after one
+    that was interrupted (Ctrl-C, a crash, a restart of the host), there is no `latest`; before
+    this change it stayed on the previous run, which could be an older passing one. A run that
+    ends before it has a folder (nothing implemented, `xtask.toml` unusable, the folder cannot
+    be made), or whose `junit.xml` or `summary.json` cannot be written, removes `latest` and
+    fails. If `latest` cannot be made (neither junction nor copy), whatever is there, an older
+    link or part of a copy, is removed, and the run ends with "there is no latest". The message
+    reports what was done, not what was tried: only if that removal fails too, or the removal
+    at the start fails and the end cannot replace it, does `latest` still show an older run,
+    and then the run says "latest is STALE: ... do not read it as this run's result". The
+    removals in a run go through `Host::remove_latest`; the free function `remove_latest`, which
+    the real host's method calls, is also called directly by `link_latest` before it makes the
+    junction and by `vm_test::main`'s `stop`, for a run that ends before it has a folder. At the
+    start the message goes to `harness.log` (and stderr) and under `warnings` in
+    `summary.json`, not into `reason`, since a stale `latest` does not fail the run (see "Open
+    questions for the owner"). If the run then makes `latest` at the end, the `summary.json`
+    that `latest` shows replaces that warning with "latest could not be removed when the run
+    opened (see harness.log); it was replaced when the run finished and shows this run": the
+    warning is swapped before `summary.json` is written and `latest` made from it, and put
+    back, with `summary.json` written again, if `latest` cannot be made. At the end the message
+    is the last line of the output. The failures are injected in tier 1 tests; none
+    was provoked on a real file system. `latest` can show another run in two more cases. A
+    usage error (exit 2) leaves `latest` alone, because nothing ran. And two runs at once
+    (decision 22: there is no lock) each remove and make `latest`, so while the later one is
+    still running, or after it was interrupted, `latest` can be the earlier one's.
+20. **`summary.json` keys** are fixed in §12 and AGENTS.md: `schema_version`, `suite`, `filter`,
+    `started_at`, `ended_at`, `duration_s`, `result`, `reason`, `windows_build`, `vm` (`name`,
+    `checkpoint`), `warnings`, `steps[]` (`name`, `result`, `duration_s`, `detail`), `tests[]`
+    (`id`, `result`, `duration_s`, `message`, `artefacts`), `artefacts`. Every selected test
+    appears, in catalog order; one that is not implemented is `skipped`, and does not fail the
+    run.
+21. **Selection.** A filter is a catalog ID or a prefix of one ending at a hyphen, compared
+    without regard to case, made of letters, digits and hyphens, at most 32 characters. With no
+    `--suite` it selects from the whole catalog. A selection with nothing implemented exits 1
+    before the build, so an empty run cannot pass.
+22. **No retries yet.** §12's flake policy is not applied automatically; a failure is reported
+    once. **No lock** stops two runs at once on one VM; a second run would restore the VM under
+    the first. Both are open (see "Open questions for the owner").
+23. **The release build.** `cargo build --release --locked --target x86_64-pc-windows-msvc
+    --target-dir target/vm-build -p badwire-probe -p badwire-vmtests` with
+    `CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+crt-static`. Giving `--target` means the flag
+    reaches only the target's code, not build scripts or proc macros, and the separate target
+    folder keeps the developer's and CI's builds untouched. `CARGO_ENCODED_RUSTFLAGS` takes
+    precedence over a `RUSTFLAGS` in the caller's environment. After the build, each binary's
+    import table is read, and any C runtime DLL (`vcruntime*`, `msvcp*`, `msvcr*`, `ucrtbase`,
+    `api-ms-win-crt-*`, `concrt*`, `vccorlib*`) fails the build.
+24. **`badwire-vmtests` proves that it runs elevated.** The task says "run the test binary
+    elevated", and the session that starts it is elevated, but a process started through
+    `Win32_Process.Create` could in principle get another token, and nothing in T-SMOKE-1 needs
+    elevation, so a pass would not show it. `badwire-vmtests` therefore reads its own token's
+    mandatory integrity level and writes `elevated` to `results.json`; the harness fails the
+    run, with a reason, when that is false or missing. The crate forbids `unsafe` code, so
+    `GetTokenInformation` is out. It runs `<Windows folder>\System32\whoami.exe /groups /fo csv
+    /nh` by absolute path (documented, present in every Windows since Vista, inheriting this
+    process's token), the Windows folder read from the registry, not from `%SystemRoot%`
+    (decision 25), and looks for the label's SID: `S-1-16-12288` (High) or above, such as
+    `S-1-16-16384` (System), counts as elevated; `S-1-16-8192` (Medium) does not. The SID is
+    matched, not the label's name, which Windows translates; and membership of Administrators
+    is not used, since a filtered administrator token lists that group too (deny-only). Output
+    with no label, or with two, is an error, and so is a `whoami` that does not exit within
+    30 s, or whose output does not end 5 s after that (decision 25); then `elevated` is `null` and the reason is on `badwire-vmtests`'s stderr
+    (`vm/vmtests.stderr.txt`). Adding the field keeps `results.json` at `schema_version` 1
+    (adding a field does not raise it); a document without it reads as `null`. Tier 1 tests
+    cover the parser (an elevated, a filtered, a System and a Medium Plus token, and malformed
+    output) and the harness's reasons; a Windows test runs the real `whoami.exe` on the host
+    and checks only that it gets an answer (by hand, the same command in the agent's
+    non-elevated shell listed `S-1-16-8192`, Medium). The binary itself, run on the host from
+    that shell with `--filter T-DRV-1` (a test that is not implemented, so nothing else ran),
+    wrote `"elevated": false` to `results.json` and nothing about elevation to stderr. Inside
+    the VM it ran on the two passing runs at commit 25d7a14 (`2026-12-14T22-32-24Z` and
+    `2026-12-14T22-35-15Z`, see "Real runs"), and both wrote `"elevated": true`.
+
+25. **`badwire-vmtests` refuses driver tests outside the test VM.** It is an ordinary
+    program, and anyone (an agent included) can start it on the host, where AGENTS.md forbids
+    loading a driver. Once task M0-09 implements T-DRV-1, that would load WinDivert there. So
+    each catalog entry says whether the test loads a driver (`loads_driver`), and every
+    planned entry does by default: every test but T-SMOKE-1 diverts traffic through WinDivert
+    through the service, calls into it, or installs software with its own driver. Two are
+    marked to be safe rather than because they are known to load one: T-FILT-1 compares with
+    `WinDivertHelperEvalFilter`, a helper in `WinDivert.dll` that may not need the driver, and
+    T-COEX-1 installs a VPN client, which brings its own. Whoever implements a test can clear
+    the mark; a catalog test pins that only T-SMOKE-1 is unmarked.
+    **What it checks.** The first version accepted any machine whose Data Exchange key held a
+    non-empty `VirtualMachineName`, so a host that is itself a Hyper-V guest (a cloud VM, a Dev
+    Box, a nested VM, a stale image or a hand-written key) passed; and it found `reg.exe`
+    through `%SystemRoot%`, which whoever starts it can set. Now the harness passes the ID of
+    the VM whose checkpoint it restored (`--vm-id`, the GUID of `Get-VM`, which the setup check
+    reads), and before any test `badwire-vmtests` reads `VirtualMachineId` from
+    `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters`, then from `...\Guest\Parameter`
+    (Microsoft's documentation spells the key that way), but only when the first does not
+    exist or holds no ID. The first key that holds an ID decides: it must parse as a GUID and
+    equal `--vm-id`, compared as GUIDs (case and braces do not matter). A key that exists but
+    cannot be read (a value of another type, access denied, any other error) ends the check:
+    the second spelling is not read, since §12 counts a check that cannot be made as not the
+    test VM. Without `--vm-id`, with neither key, with no ID or a malformed one, with an ID
+    that differs, or with a read that fails, the check fails closed: every selected test that
+    loads a driver, implemented or not, is `error` with the reason and does not run; tests that
+    load none still run. On the harness's side a refused test is a failed entry that no verdict
+    used, so the run fails (a `--suite full` run fails until the VM shows a matching ID). The
+    check runs on every run, and stderr (`vm/vmtests.stderr.txt`) says which key answered and
+    whether the ID matched, never the IDs or the VM's name.
+    **How it reads.** Through the `winreg` crate (0.56.0, MIT, Windows only; it reuses the
+    `windows-sys` 0.61.2 already in the lock file, so the lock file gains only `winreg`, and
+    `cargo deny check` passes with `deny.toml` unchanged), in the registry's 64-bit view, taking
+    only `REG_SZ` data, decoded without `unsafe`. No program is started and the environment is
+    not read. The crate keeps `forbid(unsafe_code)`; the unsafe calls into the registry API are
+    inside `winreg`. This was chosen over keeping `reg.exe` with a checked `SystemRoot` because
+    reading the key directly removes the program, its translated output and its time limit
+    altogether. `whoami.exe` (decision 24) still has to be started, so the Windows folder is now
+    read the same way, from `SystemRoot` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`,
+    must be an absolute drive path whose last folder is `Windows` (no `..`, `.`, empty part,
+    `/` or other reserved character), and is read once per process. Waiting for a tool's output
+    now has a time limit too: the tool's own limit plus 5 s of grace after it exited, so a tool
+    that exits just before its limit is not reported as giving no output; output that a process
+    it started keeps open past that is an error, and so is a read of the output that fails
+    (it is never taken as the whole output). The reader thread is made with
+    `thread::Builder`, so a thread that cannot be made is an error (the tool is killed) rather
+    than a panic; and a tool whose kill fails is not waited for, since that wait could last
+    forever. Tier 1 tests cover the grace (output sent after the limit, within the grace), a
+    read error, and that a process is waited for only after a kill that worked (a fake
+    process); a thread that cannot be made and a kill that fails were not provoked, and no
+    real grandchild was used.
+    **In code.** The check returns a proof, `guest::InTestVm`, that has no public constructor.
+    A test is run only as a `guest::Admitted`, which only `guest::admit` makes, and only with
+    the proof for a test that loads a driver; `dispatch::run`, now in the library, takes an
+    `Admitted`, and its documented rule is that every driver test function takes `&InTestVm`
+    as a parameter. The tier 1 tests use a driver entry that is not in the catalog
+    (`T-NONE-0`), so a regression of the refusal shows as a wrong verdict ("not implemented
+    yet") instead of dispatching a real driver test; and in this crate's tests `dispatch::run`
+    panics if a catalog driver test ever arrives with a proof (that panic is itself untested,
+    since no test may send one). Changing `admit` to let every test through, the ID comparison
+    to ignore a difference, the Windows-folder check to accept any last folder, or the output
+    wait to ignore its deadline was tried by hand: the tests failed each time.
+    **Verified on the real VM** on the runs at 972425b ("Real runs" below): Hyper-V writes
+    `VirtualMachineId` under `...\Guest\Parameters`, and it equals `Get-VM`'s `Id`. The key
+    comes from the VM's Data Exchange integration service, so with that service off it may be
+    missing; the guard then refuses every driver test (fail closed).
+    No switch skips the check, but it guards against starting the binary on the wrong machine
+    by mistake, not against a caller who reads its own machine's ID and passes it. Verified on
+    this host, at the commit that made this change: both keys are absent, and
+    `badwire-vmtests --filter T-DRV` with and without a `--vm-id` reported T-DRV-1 and T-DRV-2
+    as errors, not run, saying that neither key exists; a `--vm-id` that is not a GUID is a
+    usage error (exit 2).
+26. **T-SMOKE-1's UDP sender is judged by its document too.** The catalog row says every
+    `badwire-probe` run must complete (`status` `completed`, `schema_version` 1, exit code 0),
+    but the loopback part checked the UDP sender by its exit code alone. The code now matches
+    the row, rather than the row the code: the sender's document is parsed like the others
+    (`checks::udp_sender`), and its `packets_sent` must be the 1,000 the row says `udp` sends.
+    This is stricter, at no cost, and keeps one rule for every probe run. It passed on the host
+    (loopback) and in the VM. The evidence that `checks::udp_sender` itself ran in the VM is
+    the two runs at 972425b, whose code certainly includes it: both passed T-SMOKE-1, and
+    their `vm/T-SMOKE-1/loopback-udp-send.json` (`2026-12-14T23-51-47Z` and
+    `2026-12-14T23-53-40Z`, read again for this revision) reads `status` `completed` and
+    `packets_sent` 1000. The same file of the runs at 8a52d2d reads the same, but whether that
+    code already judged the document is not what that file shows.
+    No tier 1 test fails if the call to `checks::udp_sender` is removed from the loopback part;
+    `checks::udp_sender` itself is tested.
+
+### The timeout and the process tree
+
+The first part ended only `powershell.exe` on a timeout. A Job Object with kill-on-close is the
+complete fix, but the standard library has no API for it, xtask forbids `unsafe`, and the crates
+that wrap it assign the process after it is created, which leaves the same gap for anything it
+starts at once. Instead, on a timeout xtask:
+
+1. kills the root process through its `Child` handle, which xtask keeps open, so the root's
+   process ID cannot be reused while the next step runs;
+2. runs a short PowerShell script (30 s limit) that lists `Win32_Process` once and walks it
+   from the root's ID, breadth first. It takes a listed process as a descendant, and looks at
+   that process's children, only if the process's creation time is not earlier than its
+   parent's (`-lt`: a child created in the same tick is kept, while `-le` would drop real
+   children such as a `conhost.exe` created in the same tick) and,
+   after the listing, a handle opened on the process that holds its ID shows the listed
+   creation time (within 1 ms; the listing rounds to microseconds). The handle stays open until
+   the script ends, so the ID cannot be reused meanwhile, and each process is ended through its
+   handle (`Process.Kill()`), never by ID;
+3. waits up to 5 s for the output pipes to close, and reports "still holds its output open" if a
+   descendant keeps them open, rather than returning partial output as complete.
+
+**What a reused process ID can and cannot do.** The first version followed any process whose
+parent ID was in the tree and that was created after that parent's recorded creation time. If a
+tree member ended and an unrelated process took its ID and started a child, that child passed
+both tests and was stopped; and `Stop-Process -Id` could hit whichever process held a found ID
+by then. Now a process that passed the handle check has held its ID from its creation until
+after the listing, so a listed process that names it as parent and was created after it is its
+child, and a child left behind by an earlier holder of its ID is dropped because it is older;
+and a process that took over an ID is refused, with everything below it, because its creation
+time differs. Only a child created strictly earlier than its parent is dropped, and creation
+times are wall-clock times, so the exceptions below remain. Three Windows tests cover it: the walk run by the real PowerShell over made-up
+listings (the reuse case, an ended parent, older processes with a reused parent ID); the handle
+check against a real `ping.exe` (refused with another creation time, held and ended with its
+own, and the `Process` object does keep its handle open after `Handle` is read, which the test
+reads from the object's private `haveProcessHandle` field); and the test below.
+
+Still not guaranteed:
+
+- A backward step of the wall clock, or two creation times in the same tick, can still add an
+  unrelated process: a child of an earlier holder of a tree member's ID that reads as no older
+  than the member. A backward step can also hide a real descendant, which then reads as older
+  than its parent.
+- The root has ended when the script runs, so its creation time is not read but taken as one
+  second before xtask started it (creation times come from a coarser clock than Rust's
+  `SystemTime`). xtask's open `Child` handle reserves the root's ID from the start, but a
+  still-running child of an earlier holder of that ID, created within that second, is taken
+  for a child of the root and ended.
+- A process that a descendant creates after the listing escapes; a process whose parent has
+  already ended is orphaned and not found; and a process that xtask's account may not open with
+  full access is neither ended nor followed.
+- That a listed creation time and the one read through a handle agree within 1 ms was observed
+  on this host only (6 ticks, 0.6 µs, apart).
+
+The walk's error output is kept: `kill_tree` returns how the script ended and its stderr, and
+the caller writes them to `powershell.log` under the call that timed out (for a host probe, as
+an entry of its own; after a build, in `build.log`). Tier 1 tests check the report's form and
+that the recorder writes it; the Windows test below checks that a real timeout returns the
+report with exit code 0 and no error output. That report does not show that the walk found or
+ended anything: the script runs with `$ErrorActionPreference = 'SilentlyContinue'` and ignores
+an error of `Kill()`, so it exits 0 with no error output either way. A Windows test starts
+PowerShell, which starts
+`ping -n 120` and records its process
+ID, times the run out after 15 s, and checks that the `ping` is gone; it passes.
+
+Ctrl-C is not handled. Every child runs with `CREATE_NO_WINDOW` (its own hidden console, so a
+script cannot change the caller's code page), so a Ctrl-C in the developer's console reaches only
+xtask, which ends without running the tree kill. A PowerShell call that was restoring or copying,
+or the cargo build, keeps running in the background. Handling it needs a console control handler
+(`unsafe`, or a new dependency such as `ctrlc`) or a Job Object; neither was added. Until then,
+after a Ctrl-C, check `Get-VM` before running again.
+
+### The smoke test: T-SMOKE-1
+
+§12's catalog had no test that runs without the driver, so T-SMOKE-1 was added to it. It has two
+parts, merged into one result (the worse of the two, with both messages and both sets of
+artefacts):
+
+- **Loopback, in the VM** (`badwire-vmtests`): `badwire-probe echo` on `127.0.0.1:0` for 15 s;
+  `tcp` for 2 s (passes with no reset); `connect` 10 times at 20 per second (all succeed); `udp`
+  receiver and sender, 1000 packets at 1000 per second (no loss, no duplicates, p99 one-way delay
+  at most 100 ms); the echo server reports at least 11 connections.
+- **Across the internal switch, host to VM** (the harness): the VM runs `badwire-probe echo` on
+  the VM's test address, port 0, for 30 s, started detached; the harness reads its `listening on`
+  line from the guest's stderr file (30 s limit), then runs on the host only clients:
+  `connect` 10 times and `tcp` for 3 s against that address. Afterwards the echo server's report
+  must show at least 11 connections.
+
+Every pass criterion the code enforces is listed in T-SMOKE-1's row of §12's catalog.
+
+Firewall design (the spec is silent):
+
+- The host never listens and never changes a network or firewall setting. Outbound connections
+  are allowed by the default Windows firewall policy, and a client raises no prompt. The host
+  runs the statically built `badwire-probe.exe` from `target/vm-build`.
+- The VM's test adapter has no gateway, so Windows puts it in the Public profile (on the first
+  real runs both of the guest's network profiles were Public), where inbound connections are
+  blocked. After each restore the harness adds one rule in the VM,
+  `badwire-test-probe-from-host`: inbound, allow, TCP, program
+  `C:\badwire-test\bin\badwire-probe.exe`, local address the VM's test address, remote address
+  the host's, every profile (`-Profile Any`). A rule of that name is removed first. The rule
+  stays in the VM until the next restore removes it; nothing depends on a rule in the
+  checkpoint. The step records the guest's connection profiles.
+- `New-NetFirewallRule`, `Remove-NetFirewallRule`, `Stop-Process`, `Remove-Item`,
+  `Invoke-CimMethod` and `Set-Content` are on the scripts' allow-list for the guest's sake. A
+  Windows test parses every action script with the real PowerShell parser, without running
+  it, and fails if any of these named cmdlets appears other than inside the `-ScriptBlock` of
+  an `Invoke-Command` that names the VM (`-VMId`) or a session (`-Session $variable`, the
+  variable unqualified) whose variable is a VM session: every binding of that name anywhere
+  in the script, with or without a scope qualifier, is exactly `$v = <New-PSSession>` that
+  names the VM, and there is one. Any other binding makes it none: a variable anywhere in the
+  left side of another assignment (typed, array, scoped, `+=`, index or member), `++`/`--`, a
+  `param` or function parameter, a `foreach` variable, `[ref]$v`, a `data` section, or the
+  value of `-OutVariable`, `-PipelineVariable`, `-ErrorVariable`, `-WarningVariable` or
+  `-InformationVariable` (any prefix, the aliases `ov`, `pv`, `ev`, `wv`, `iv`, a leading
+  `+`), or of `Tee-Object -Variable` (`tee`, any prefix); a name there that is not a
+  constant, any `Set-Variable`/`New-Variable` (`sv`, `nv`, `set`), or any string that
+  contains `Variable:` (a path on the Variable: drive, plain or provider-qualified as
+  `Microsoft.PowerShell.Core\Variable::s`, as `New-Item -Path Variable:\s`,
+  `Copy-Item Variable:\t Variable:\s`, `Set-Item Variable:\s` or `Set-Location Variable:`
+  would use) makes no variable a VM session. The automatic variables `$_`, `$PSItem` and
+  `$input` are never VM sessions. A redirection to a file (`>`, `>>`, `2>`, `*>`) outside such
+  a script block fails it too, and so does any function or filter named `Invoke-Command`,
+  `New-PSSession` or one of the named cmdlets (with or without a scope qualifier, anywhere in
+  the script) and any alias definition at all (`New-Alias`, `Set-Alias`, `Import-Alias` and
+  their aliases; the alias's name is not resolved). The same test requires
+  every `New-PSSession` in every action script to carry `-VMId` and no parameter other than
+  `-VMId`, `-Credential` and `-ErrorAction` (so no `-ComputerName`, positional or splatted
+  argument), and checks that it saw the sessions of `ping`, `prepare` and `collect`. Negative
+  controls show that the check catches a host-level use of each kind, an `Invoke-Command`
+  without a target, a positional script block, a session from `Get-PSSession` or from an
+  unassigned variable, `New-PSSession` without `-VMId` or with `-ComputerName`, a good
+  session rebound in each of the forms above (the typed, array, `$global:`/`$script:`,
+  `param`, `foreach`, `-OutVariable` and `-PipelineVariable` forms were confirmed bypasses of
+  the earlier version, and the first of them was seen to pass it before the fix), a good
+  session used as `$global:s`, and a host-level redirection. The controls added after 972425b
+  (the `Variable:` paths, `set`, `Tee-Object -Variable`, the automatic variables, and the
+  functions and aliases named like a checked command) were each seen to pass the earlier
+  version, all 25 of them, before the fix; the provider-qualified path, added last, passed
+  the first form of the new rule (a string that starts with `Variable:`) before it became
+  "contains". What it does not check: .NET method calls such as
+  `[IO.File]::Delete(...)` or `$process.Kill()`, which are not cmdlets; a variable set by
+  other means (`$ExecutionContext.SessionState.PSVariable`, `Invoke-Expression`, a splatted
+  `-OutVariable` or `-Variable`, a `Variable:` path built at run time); a function or alias
+  made through the `Function:` or `Alias:` drive, a module or a dot-sourced file; abbreviated
+  parameter names of `Invoke-Command` and `New-PSSession`, which simply fail the check; and
+  the host-level
+  `Copy-Item` and `New-Item`, which write on the host by design: `collect` copies into the
+  run folder, the junction `latest` is made under the results folder, and `prepare`'s
+  `Copy-Item -ToSession` writes into the guest from the host.
+- UDP across the switch is not tested yet; the rule is TCP only.
+
+### Verified on this host (14 December 2026)
+
+Before the first real runs, without touching the VM:
+
+- `badwire-vmtests --suite smoke` ran on the host and passed T-SMOKE-1's loopback part in 15.5 s:
+  `tcp` 132,873 frames, p50 0.055 ms, p99 0.133 ms; `connect` 10 of 10; `udp` 1000 of 1000, none
+  reordered, p99 0.043 ms; `echo` 11 connections.
+- `cargo xtask vm-build` built both binaries in about 19 s. Their imports, by xtask's reader and
+  by `dumpbin /dependents`, agree: `badwire-probe.exe` imports `kernel32.dll`, `ws2_32.dll`,
+  `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll`; `badwire-vmtests.exe` imports
+  `KERNEL32.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll`. No C runtime DLL. The
+  default debug build of `badwire-probe.exe` imports `VCRUNTIME140.dll` and `api-ms-win-crt-*`,
+  which the reader reports as C runtime DLLs. With `RUSTFLAGS=-Ctarget-feature=-crt-static` in the
+  environment, the build still used `+crt-static`.
+- `cargo xtask vm-test --suite smoke --config <file naming a VM that does not exist>` refused in
+  7 s with exit 1, wrote `summary.json`, `junit.xml`, `harness.log`, `powershell.log` (four calls,
+  each with its stderr) and `setup-check.txt`, and made `latest` a junction. Run again after
+  the review fixes: the same, and the junction call is in `powershell.log` too. Then
+  `vm-test --filter T-DRV-1` exited 1 with "nothing to run" and removed `latest`, leaving the
+  run folders. The real `xtask.toml` was never used with `vm-test`.
+- The process-tree test and the junction test pass on this host.
+- The `ping` script, run three times against the running `Win11` through the real runner (a
+  read-only query; nothing in the VM changed, nothing restored): Windows build 26300, session
+  elevated, the bracketed clock call took 24-38 ms, the guest's clock was 19-26 ms behind (at
+  most 43 ms counting the round trip), while each whole call took 2.3-2.9 s. So the bound is
+  far inside the 2 s tolerance, and bracketing the whole call, as the first version did, would
+  have spent most of the tolerance on PowerShell's start and the session's setup.
+- `cargo xtask vm-setup --check` against `Win11` (read-only) at the end of the second part: see
+  the next section.
+
+The healthy path of `vm-test` (restore, start, wait, clock, copy, firewall, launch and poll, the
+switch part, collect, `latest`) has since run against the real VM: see "Real runs". Its
+failure paths (a restore that fails or times out, a guest that never answers, a clock that
+stays off, a copy that differs, the suite limit, the watchdog, a failed collection, a quick
+error followed by the collection, results that do not show elevation or hold a failure no
+verdict used) have run only against the fake runner: the 65 tier 1 tests in
+`xtask/src/vm_test/tests.rs` cover the healthy run and every failure mode above. Every script
+parses in the real Windows PowerShell and runs only allowed commands; the named cmdlets that
+change a network setting, a process or a file in the guest appear only inside guest script
+blocks, and every session names the VM (see "Firewall design" for what that parser check
+does not cover).
+
+### `--check` on 14 December 2026
+
+Run twice while the user was still setting the VM up; both runs only read.
+
+- With the VM off: 9 ok, 2 warnings (16 virtual processors; 8192 MB with dynamic memory on),
+  2 missing (no checkpoint `clean`; automatic checkpoints on), and the four checks that need
+  PowerShell Direct skipped. The adapter on `badwire-test` was found.
+- With the VM running, at the end of the second part: 12 ok, 2 warnings (as above), 3 missing
+  (no checkpoint `clean`; automatic checkpoints on; the VM has no 192.168.77.2/24 yet, only a
+  link-local address on the test adapter and a Default Switch address). The new guest checks ran
+  for real: `Elevation` ok (the session of `<guest>\<account>` runs elevated), `OpenSSH
+  Server` ok (`sshd` running, start type Automatic), `Default Switch` ok (adapter `Network
+  Adapter`), PowerShell Direct answered with Windows build 26300.
+
+### Real runs (14 and 15 December 2026)
+
+The smoke suite (`cargo xtask vm-test --suite smoke`) has passed eleven times against the real
+VM (two at 74b39d5, one at da4485d, two at 25d7a14, two at 8a52d2d, two at 972425b, two at
+229c563), and refused once, as intended, with the VM off. No file in a run folder records the
+commit; each commit is as the owner's agent reported it.
+
+- **Eleventh and twelfth runs**, at commit 229c563, the branch's final code (the driver guard
+  refusing at once when a key cannot be read, and `command.rs`'s output grace and bounded
+  waits), back to back with nothing in between: `2026-12-15T00-20-23Z` passed in 104 s and
+  `2026-12-15T00-22-08Z` in 99 s; T-SMOKE-1 in 52.8 s and 55.8 s; guest clock 2 ms and -2 ms
+  (at most 14 ms and 15 ms with the round trip); `"elevated": true` both times, so `whoami.exe`
+  still answers through the changed runner; and both `vm/vmtests.stderr.txt` read "inside the
+  test VM: HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters answered and its
+  VirtualMachineId matched --vm-id". This meets "passes twice in a row" at the final code. The VM: Windows build 26300, 16 virtual processors and dynamic
+memory on, hence two setup warnings.
+
+- **Ninth and tenth runs**, at commit 972425b: the driver
+  guard pinned to the VM's ID, the registry read through `winreg`, `--vm-id`, the new
+  guard-test rules, the `junit.xml` removal. The commit is as the owner's agent reported it; no
+  file in a run folder records the commit. Back to back with nothing in between:
+  `2026-12-14T23-51-47Z` passed in 106 s and `2026-12-14T23-53-40Z` in 100 s; T-SMOKE-1 in
+  52.8 s and 52.6 s; guest clock -1 ms and -3 ms (at most 15 ms each with the round trip);
+  `"elevated": true` both times, so reading `SystemRoot` from the registry to find
+  `whoami.exe` works in the VM. The `build` step passed, so the static build with `winreg`
+  imports no C runtime DLL. On both runs `vm/vmtests.stderr.txt` reads "inside the test VM:
+  HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters answered and its
+  VirtualMachineId matched --vm-id": Hyper-V writes `VirtualMachineId` under that key, with
+  the spelling `Parameters`, and it equals the ID `Get-VM` gives on the host. No driver test
+  exists yet, so the guard has admitted nothing on the real VM; it has only proved its check.
+
+- **First and second runs**, at commit 74b39d5: twice in a row, passed both times, in about
+  96 s each. This met "the smoke suite passes twice in a row" of task M0-08 at 74b39d5.
+- **Third run**, at commit da4485d (the commit is as the owner reported it; the run's files do
+  not record it): run folder `2026-12-14T21-50-27Z`, passed in 113 s (`duration_s` 112.96).
+  The `check` step read the ID of checkpoint `clean`, and the `restore` step, whose script
+  refuses any other ID, succeeded, so the restore used that ID. `latest` was made as a
+  junction to that run folder under the new flow, which removes `latest` when a run opens and
+  makes it again at the end (the junction was seen afterwards with `dir /AL`). At da4485d the
+  suite has therefore passed once, not twice in a row.
+- **Fourth to sixth runs**, at commit 25d7a14, with the changes of the third review
+  (elevation, the collection after quick errors, the results no verdict used, the STALE
+  message in the log, the kill script's output):
+  - `2026-12-14T22-32-24Z`: passed in 103 s; `results.json` reported `"elevated": true`.
+  - `2026-12-14T22-34-28Z`, **with the VM off**: the VM was turned off by hand
+    (`Stop-VM -TurnOff`) before the run. The run failed at the `check` step after 7 s, with
+    exit code 1, "the VM is not ready (PowerShell Direct: the VM is Off ...); nothing was
+    changed", and T-SMOKE-1 as an error, not run. Afterwards the VM was still `Off`, and
+    `Get-VMSnapshot` listed the same two checkpoints with the same IDs. This meets "fails
+    cleanly when the VM is off" of task M0-08 on the real VM. The VM was then started by hand
+    (`Start-VM`, automatic checkpoints off).
+  - `2026-12-14T22-35-15Z`: passed in 96 s; `"elevated": true`.
+
+  The two passing runs at 25d7a14 were not back to back: between them came the refused run,
+  which changed nothing, and the VM was turned off (`Stop-VM -TurnOff`) and started again
+  (`Start-VM`) by hand. Each run restores the checkpoint first, but whether these two count as
+  "passes twice in a row" is for the owner to decide.
+- **Seventh and eighth runs**, at commit 8a52d2d, then the branch's latest code (972425b came
+  after it and is the last code that ran on the VM), back to back with
+  nothing in between: `2026-12-14T23-13-01Z` and `2026-12-14T23-14-41Z`, both passed, in about
+  99 s each, T-SMOKE-1 in 52.6 s each, `"elevated": true` both times. This meets "passes twice
+  in a row" at 8a52d2d without the question above. On both runs `badwire-vmtests`
+  wrote "inside the Hyper-V guest \"Win11\"" to `vm/vmtests.stderr.txt`, so the first version
+  of the driver guard found a Data Exchange key and its `VirtualMachineName` in the VM. The
+  message does not say which of the two spellings of the key answered, and that version did
+  not read `VirtualMachineId`, which the guard now compares (decision 25).
+
+Not exercised by any real run so far: the exit-code rule of decision 15, the reworked
+process-tree kill (no call timed out), the refusal of a changed checkpoint, the collection
+after a quick error, the STALE message, and the results no verdict used. The elevation check
+was exercised on the fourth, sixth, seventh, eighth, ninth and tenth runs, and passed each time.
+
+Observed on the seven passing runs (two at 74b39d5, one at da4485d, two at 25d7a14, two at
+8a52d2d), on all seven unless values are given per run. The step details and test times are
+those of each run's `summary.json`, all read again for this list; the `Get-VMSnapshot`
+reading and `latest` are as stated in their bullets:
+
+- **Check.** The setup checks gave the two warnings above and the run went on, which it does
+  only when every other check is ok.
+- **Restore.** The VM was `Running` before each restore; `Stop-VM -TurnOff` followed by
+  `Restore-VMCheckpoint` worked. The Standard checkpoint taken of the running VM restored to
+  state `Saved`.
+- **Start.** `Start-VM` resumed the VM from `Saved` to `Running`, with automatic checkpoints
+  off. The harness does not observe whether the start created a checkpoint; what was seen is
+  that a read-only `Get-VMSnapshot` after the runs at 25d7a14 listed only `clean` and the older
+  automatic checkpoint, so no checkpoint was added by then; no such reading is recorded after
+  the runs at 8a52d2d, though their `check` step read the same ID for `clean` as the runs at
+  25d7a14 (`4f1290ae-...`), so `clean` itself had not been replaced.
+- **PowerShell Direct** answered after the start, from an elevated session.
+- **Guest clock.** -7 ms and 2 ms from the host's on the first two runs, at most 19 ms and
+  14 ms counting the round trip of the call; -7 ms, at most 19 ms, on the third; -1 ms (at
+  most 13 ms) and 4 ms (at most 17 ms) on the two at 25d7a14; -10 ms (at most 23 ms) and 4 ms
+  (at most 17 ms) on the two at 8a52d2d: far inside the 2 s tolerance on the readings the
+  `clock` step reports.
+- **Copy in.** 2 files copied to `C:\badwire-test\bin`, SHA-256 equal on both sides.
+- **Firewall.** The guest rule `badwire-test-probe-from-host` admitted the host: `connect`
+  succeeded 10 of 10 times from 192.168.77.1 to 192.168.77.2, so no block rule took precedence
+  over it. Both of the guest's network profiles were Public.
+- **Detached run.** `badwire-vmtests` started detached in the guest, ran to the end and exited
+  with 0. The harness starts it in one PowerShell Direct call and polls it in later ones, and
+  reads the exit code from the file the `cmd.exe` wrapper writes; so the process outlived the
+  call that started it and the wrapper wrote that file.
+- **T-SMOKE-1** passed, in about 52.5 s on the first two runs, 60.8 s on the third,
+  52.6 s and 52.5 s on the two at 25d7a14 and 52.6 s on each of the two at 8a52d2d. A pass
+  needs both parts: loopback in the VM, and `connect` and `tcp` from the host across the
+  internal switch.
+- **Collection.** 19 files copied to `vm/`, and 11 Event Log entries since the restore. A
+  passing test is read from `vm/results.json`, so `Copy-Item -FromSession` put the guest's
+  results folder at `vm/` and not at `vm/results/`.
+- **`latest`** was created as a junction on the first three runs, as they reported; after the
+  last run at 25d7a14 it was a junction to `2026-12-14T22-35-15Z` (read afterwards with
+  `Get-Item`). After the tenth run it was a junction to `2026-12-14T23-53-40Z`, and
+  after the twelfth, the last so far, to `2026-12-15T00-22-08Z`, that run's folder (read with
+  `dir /AL` each time). Whether the runs in between made a junction or a copy is not recorded on disk.
+
+### Still unverified after the real runs
+
+Not observed on those runs:
+
+- **Any failure path against the real VM:** a restore that fails or times out, a timeout of
+  any call, the watchdog (a VM that stops answering is restored and the run fails), and the
+  collection after a quick error.
+- **Ctrl-C** during a run (see "The timeout and the process tree").
+- How long PowerShell Direct takes to answer after the start, and how long time
+  synchronisation takes after a resume: the runs recorded offsets, not these durations.
+- That the host's `connect` and `tcp` raise no prompt on the host. None was reported, and none
+  is expected for outbound connections, but nobody watched for one.
+- Whether `Restore-VMCheckpoint` puts back `AutomaticCheckpointsEnabled` as it was at the
+  checkpoint. The runs show only that it was off after the restore. The instruction says to
+  take the checkpoint again after turning them off, so either way the setting holds.
+- The Event Log excerpt when the guest wakes with a clock far behind the host's: on these runs
+  the two clocks were milliseconds apart at the first reading.
+- The kill script's error output in `powershell.log`: no call has timed out on a real run.
+
+### Open questions for the owner
+
+1. **The password is read in every guest script** (decision 6), the 10 s poll included: once
+   per guest call, so hundreds of times in a long suite. Is this the intended reading of "never
+   read the credential's password", or should a run read it once and keep one session?
+2. **The watchdog leaves a hung VM alone when the checkpoint was replaced** during the run
+   (decision 7). Should it rather restore the new checkpoint of that name, or turn the VM off?
+3. **A stale `latest` still exits 0.** When `latest` can be neither removed at the start nor
+   made or removed at the end, the run says "latest is STALE" (in `harness.log`, under
+   `warnings` and as the last line of its output) but its result and exit code stay what the
+   tests gave, so a passing run exits 0 while `latest/summary.json` is an older run's. §12 does
+   not say whether such a run should fail; failing it would mean changing a `summary.json`
+   that is already written, or an exit code that disagrees with it.
+4. **No lock against two runs, and no Ctrl-C handling.** A second run on the same VM would
+   restore it under the first (decision 22). Ctrl-C leaves PowerShell and cargo children
+   running (see "The timeout and the process tree"); handling it needs `unsafe`, a new
+   dependency or a Job Object.
+5. **Hosted CI and T-SMOKE-1 conflict.** §12 (Hosted CI) says that if WinDivert loads on a
+   hosted runner, "the smoke suite also runs there". The smoke suite is now T-SMOKE-1, which
+   needs the Hyper-V VM and the internal switch, so it cannot run on a hosted runner as it is.
+   M0-10 must resolve it (for example the loopback part alone, or the driver tests when they
+   exist); this branch does not change that sentence.
+6. **No automatic retry.** §12's flake policy says a VM test may retry once and every retry is
+   logged; the harness never retries, and AGENTS.md now points to that policy. Should
+   `vm-test` retry a failed test once itself, and how should the retry appear in
+   `summary.json`?
+7. **T-SAFE-2 and OpenSSH Server's firewall rule.** `--check` checks that `sshd` runs but not
+   that the guest's firewall admits SSH from the host, which T-SAFE-2 needs.
+8. **The new schemas and the catalog in code, which agents will rely on.** `summary.json`
+   (`schema_version` 1, keys in §12 and AGENTS.md), `results.json` (`schema_version` 1, now
+   with `elevated`), the §12 catalog as `badwire_vmtests::catalog` (IDs, suites,
+   `implemented`, and the public `Entry::loads_driver` and `Entry::parts`), `badwire-vmtests`'s
+   command line (now with `--vm-id <guid>`, which the harness always passes), the driver
+   guard's public items (`guest::InTestVm`, `guest::Admitted`, `guest::test_vm`,
+   `guest::admit`, `guest::VmId`, `guest::VM_ID_VALUE`, `guest::DATA_EXCHANGE_KEYS`,
+   `dispatch::report_for`, decision 25)
+   and the extra `harness` test case of `junit.xml` (decision 18) are interfaces that later
+   tasks and agents will read. They are not on AGENTS.md's list of interfaces to freeze, so
+   they are listed here for review.
+9. **AGENTS.md was edited on this branch**, in its "VM suite" section only: the lines on
+   `vm-test` and the setup check, the `summary.json` keys, where the settings come from (now
+   also the file `--config` names), what `latest` shows (none during a run or after an
+   interrupted one; a STALE warning means it shows another run), and the retry line, which is
+   back to main's "Retries follow §12's flake policy." AGENTS.md is outside this task's files,
+   so under its scope rule these edits need the owner's approval.
+10. **The watchdog's 60 s and the 5-minute calls.** The task prompt says "if the VM does not
+    answer for 60 seconds, restore the checkpoint" (`docs/tasks/m0-agent-tasks.md`, M0-08,
+    item 4), and §12 says the same. The short guest calls keep a 60 s limit, but the copy of
+    the binaries into the VM and the collection of the results now get 300 s each (decision
+    13; both move files over PowerShell Direct, which can take longer than 60 s). So
+    during those two steps a VM that has stopped answering is noticed only after up to 5
+    minutes, not 60 s. Is that acceptable, or should the copies be split into calls that each
+    answer within 60 s?
+11. **The driver guard is a safety mechanism; please review it** (decision 25). It is what
+    keeps `badwire-vmtests`, started on the host by mistake, from loading a driver there once
+    the driver tests exist. It checks that the Data Exchange key
+    `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters` (or `...\Parameter`) holds a
+    `VirtualMachineId` equal to the `--vm-id` the harness passes (the VM it restored), read
+    from the registry without starting a program or trusting the environment; anything else
+    refuses every driver test, which fails the run. Two things need the owner: the ID check was
+    **verified on the real VM** on the runs at 972425b (the VM's `VirtualMachineId` matched
+    `--vm-id`), but no driver test exists yet to be admitted; and every
+    planned test **defaults to `loads_driver` true**, so whoever implements one decides whether
+    to clear it, and a wrong `false` would let that test run anywhere. The guard also does not
+    stop a caller who passes its own machine's ID on purpose. Two more points: `winreg` brings
+    unsafe FFI into the dependency graph (the calls into the registry API), though not into
+    `badwire-vmtests`, which keeps `forbid(unsafe_code)`; and the rule that every driver test
+    function takes `&InTestVm` is a documented convention of `dispatch::run`, which nothing
+    enforces, so M0-09's review must check it for each driver test it adds.
+
+Smaller points:
+
+- `latest` is made through a second recorder, so the junction call appears in
+  `powershell.log` numbered from 1 again.
+- `badwire-vmtests` exits with 1 both for a failed test and for results it could not write.
+  The harness tells the two apart from `results.json` (decision 15); a separate exit code for
+  "could not write the results" would say it directly.
+- The guest's firewall may hold a block rule for `badwire-probe.exe` if anyone ever ran it
+  interactively in the VM before the checkpoint; block rules win over allow rules.
+- The wildcard question of the first part ("Still unverified from the first part") is still
+  open.
