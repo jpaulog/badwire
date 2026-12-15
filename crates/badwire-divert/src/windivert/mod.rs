@@ -50,12 +50,24 @@
 //! revocation mode or which retrieval mode "verify the Authenticode signature" means; the
 //! choices here are recorded as an open question in `docs/findings/vm-harness.md`.
 //!
+//! # The files stay open from the check to the load
+//!
+//! `verify` opens each of the two files once, for reading and sharing only read access,
+//! hashes it through that handle, and keeps the handles in the `Verified`; a loaded
+//! `WinDivert` keeps them too. Until the last of these is dropped, Windows refuses every
+//! other open of the files for writing or deleting, under any of their names, so they cannot
+//! be changed, deleted, renamed or replaced: the file the loader maps, and the file the
+//! driver service starts from, is the file that was hashed. A file that is a link is refused,
+//! because the handle would hold the link's target while the path could be pointed elsewhere.
+//!
 //! # What is not covered
 //!
-//! - The files are opened again by path after they were checked. Whoever can replace a file in
-//!   the folder between the check and the load defeats both checks; the folder must be one
-//!   that only Administrators can write to. Closing that window is an open question for the
-//!   service (`docs/findings/vm-harness.md`).
+//! - The loader and `WinVerifyTrust` open the files again by path. The held handles keep the
+//!   files as they were, and not the path: whoever can replace a folder on the path by a link
+//!   to another folder leads the load to another file. The hold also does not undo a writable
+//!   mapping of a file that was made before `verify` opened it. So the folders on the path
+//!   must be ones that only Administrators can write to. Whether `verify` should refuse a
+//!   path with a link in it is an open question (`docs/findings/vm-harness.md`).
 //! - The library's own dependencies are resolved from its folder first and then from
 //!   `System32` (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`). A DLL that someone puts beside
 //!   `WinDivert.dll` under the name of one of its imports is loaded unchecked, which is one

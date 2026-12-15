@@ -2,14 +2,59 @@
 //! The checks that come before `WinDivert.dll` is loaded: the folder, the SHA-256 pin and the
 //! Authenticode signatures.
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Arc;
 
 use super::MAX_FOLDER_UTF16;
 use super::error::{DriverFile, FolderError, VerifyError, Win32Error};
-use super::hash::{FileDigest, sha256_file};
+use super::hash::{FileDigest, sha256_reader};
 use super::pin::{DEFAULT_PINS, PinPolicy};
 use super::sys;
+
+/// `FILE_SHARE_READ`: while the file is open, others may open it for reading, and not for
+/// writing or deleting.
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open a link itself, not what it points at.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: the file is a symbolic link or another reparse point.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// The two WinDivert files, open for as long as a [`Verified`], or a library loaded from
+/// one, lives. Each was opened once, for reading, sharing only read access: until the handle
+/// is closed, Windows refuses every open of the file for writing or deleting, by this name or
+/// by another hard link, and so every change, deletion, rename and replacement of it.
+#[derive(Debug)]
+pub(super) struct Held {
+    _dll: File,
+    _sys: File,
+}
+
+/// Opens the file at `path` as [`Held`] keeps it, and hashes it through that handle, so the
+/// digest is of the very file the handle holds.
+///
+/// A link is refused: the handle would hold what the link points at, while the path, which is
+/// what the loader opens, could be pointed elsewhere.
+fn open_and_hold(path: &Path) -> io::Result<(File, FileDigest)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the file is a symbolic link or another reparse point; it must be a file",
+        ));
+    }
+    let digest = sha256_reader(&file)?;
+    Ok((file, digest))
+}
 
 /// Checks that WinDivert can be loaded from `folder` and returns it in its plain form: with
 /// backslashes, without `.` components and without a separator at its end (a drive root keeps
@@ -78,9 +123,12 @@ pub fn authenticode(path: &Path) -> Result<(), Win32Error> {
 /// It also holds what `verify` found: the digests, the pinned release, and what
 /// `WinVerifyTrust` said of the library, which a pinned library may pass without.
 ///
-/// The proof is about the files as they were when `verify` read them: see "What is not
-/// covered" in the documentation of the [`windivert`](super) module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The proof keeps both files open, sharing only read access, until it and every clone of it
+/// are dropped, and a library loaded from it keeps them open for as long as it lives. In that
+/// time the files cannot be written, deleted, renamed or replaced, so what is loaded from
+/// them is what was hashed. What this does not cover is in "What is not covered" in the
+/// documentation of the [`windivert`](super) module.
+#[derive(Debug, Clone)]
 pub struct Verified {
     folder: PathBuf,
     dll_path: PathBuf,
@@ -89,9 +137,15 @@ pub struct Verified {
     sys: FileDigest,
     release: Option<&'static str>,
     dll_signature: Result<(), Win32Error>,
+    held: Arc<Held>,
 }
 
 impl Verified {
+    /// The open files, for a library loaded from this proof to keep.
+    pub(super) fn held(&self) -> Arc<Held> {
+        Arc::clone(&self.held)
+    }
+
     /// The folder, in the plain form [`driver_folder`] returns.
     pub fn folder(&self) -> &Path {
         &self.folder
@@ -155,6 +209,11 @@ impl Verified {
 /// The checks run in that order, the library before the driver, and the first failure is
 /// returned; the error says which check failed and for which file. Nothing is loaded,
 /// installed or changed: the two files are only read.
+///
+/// Each file is opened once, sharing only read access, and hashed through that handle; the
+/// handles stay open in the returned [`Verified`]. So a file that another program has open
+/// for writing is a read error (a sharing violation), and so is a file that is a link. While
+/// the proof lives, nobody else can write, delete or replace the two files.
 pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyError> {
     let plain = driver_folder(folder)
         .map_err(|problem| VerifyError::Folder { folder: folder.to_path_buf(), problem })?;
@@ -166,14 +225,15 @@ pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyErr
     };
 
     let hash = |file| {
-        sha256_file(&path_of(file)).map_err(|source| VerifyError::Read {
+        open_and_hold(&path_of(file)).map_err(|source| VerifyError::Read {
             file,
             path: path_of(file),
             source,
         })
     };
-    let dll = hash(DriverFile::Dll)?;
-    let sys = hash(DriverFile::Sys)?;
+    let (dll_file, dll) = hash(DriverFile::Dll)?;
+    let (sys_file, sys) = hash(DriverFile::Sys)?;
+    let held = Arc::new(Held { _dll: dll_file, _sys: sys_file });
 
     let release = match pins.check(&dll.sha256, &sys.sha256) {
         Ok(release) => release.map(|pins| pins.name),
@@ -196,7 +256,7 @@ pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyErr
     }
     authenticode(&sys_path).map_err(|status| untrusted(DriverFile::Sys, status))?;
 
-    Ok(Verified { folder: plain, dll_path, sys_path, dll, sys, release, dll_signature })
+    Ok(Verified { folder: plain, dll_path, sys_path, dll, sys, release, dll_signature, held })
 }
 
 #[cfg(test)]
@@ -429,7 +489,8 @@ mod tests {
         assert_eq!(verified.dll_signature(), Err(Win32Error::NO_SIGNATURE));
         assert_eq!(authenticode(verified.dll_path()), Err(Win32Error::NO_SIGNATURE));
 
-        // A signed library says so.
+        // A signed library says so. The first proof holds the files until it is dropped.
+        drop(verified);
         folder.write(DriverFile::Dll, &signed);
         let pins = [pins_of(&signed, &signed)];
         let verified = verify(&folder.0, &PinPolicy::Pinned(&pins)).unwrap();
@@ -457,7 +518,13 @@ mod tests {
         }
 
         // A proof whose library has the hash of the pinned release passes the gate. No such
-        // file is on this machine: the proof is written by hand and names no real file.
+        // file is on this machine: the proof is written by hand and names no real file. The
+        // files it holds open are two stand-ins.
+        let held = TempFolder::new("gate-held");
+        held.write(DriverFile::Dll, b"a stand-in");
+        held.write(DriverFile::Sys, b"a stand-in");
+        let (dll_file, _) = open_and_hold(&held.0.join("WinDivert.dll")).unwrap();
+        let (sys_file, _) = open_and_hold(&held.0.join("WinDivert64.sys")).unwrap();
         let known = Verified {
             folder: PathBuf::from(r"C:\no-such-folder"),
             dll_path: PathBuf::from(r"C:\no-such-folder\WinDivert.dll"),
@@ -466,6 +533,7 @@ mod tests {
             sys: FileDigest { len: 94_144, sha256: WINDIVERT_2_2_2_A.sys },
             release: Some(WINDIVERT_2_2_2_A.name),
             dll_signature: Err(Win32Error::NO_SIGNATURE),
+            held: Arc::new(Held { _dll: dll_file, _sys: sys_file }),
         };
         assert!(known.library_is_known());
         assert_eq!(sys::refuse_unknown_library(&known), Ok(()));
@@ -474,6 +542,114 @@ mod tests {
         assert!(renamed.library_is_known());
         let other = Verified { dll: known.sys, ..known };
         assert!(!other.library_is_known());
+    }
+
+    /// `ERROR_SHARING_VIOLATION`.
+    const SHARING_VIOLATION: i32 = 32;
+
+    /// `ERROR_ACCESS_DENIED`.
+    const ACCESS_DENIED: i32 = 5;
+
+    #[test]
+    fn the_verified_files_cannot_be_changed_or_replaced_while_the_proof_lives() {
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("held");
+        folder.write(DriverFile::Dll, &signed);
+        folder.write(DriverFile::Sys, &signed);
+        // Another name of the same file, as a hard link gives it.
+        let other_name = folder.0.join("another-name.dll");
+        std::fs::hard_link(folder.0.join("WinDivert.dll"), &other_name).unwrap();
+
+        let verified = verify(&folder.0, &PinPolicy::Unpinned).unwrap();
+        let clone = verified.clone();
+        // Each is refused with a sharing violation, but putting another file in its place,
+        // which Windows refuses with "access denied".
+        let refused = |what: &str, result: std::io::Result<()>, code: i32| {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code), "{what}");
+        };
+        for path in [verified.dll_path(), verified.sys_path()] {
+            // No writer, by this name or by another of the same file.
+            let opened = OpenOptions::new().write(true).open(path).map(drop);
+            refused("open for writing", opened, SHARING_VIOLATION);
+            let opened = OpenOptions::new().append(true).open(path).map(drop);
+            refused("open for appending", opened, SHARING_VIOLATION);
+            refused("write", std::fs::write(path, b"other bytes"), SHARING_VIOLATION);
+            // No deletion, and neither the file moved away nor another moved into its place.
+            refused("remove", std::fs::remove_file(path), SHARING_VIOLATION);
+            let moved = std::fs::rename(path, folder.0.join("moved-away"));
+            refused("move away", moved, SHARING_VIOLATION);
+            let other = folder.0.join("other-file");
+            std::fs::write(&other, b"other bytes").unwrap();
+            refused("replace", std::fs::rename(&other, path), ACCESS_DENIED);
+        }
+        let opened = OpenOptions::new().write(true).open(&other_name).map(drop);
+        refused("open the other name for writing", opened, SHARING_VIOLATION);
+        assert_eq!(std::fs::read(verified.dll_path()).unwrap(), signed);
+
+        // What the load path still needs works while the files are held: an ordinary read,
+        // WinVerifyTrust (which `verify` itself ran with the files held), and an open as the
+        // loader makes it for an image, with execute access and sharing read and delete.
+        // Nothing is loaded here.
+        const FILE_EXECUTE: u32 = 0x0020;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_SHARE_DELETE: u32 = 0x0004;
+        for path in [verified.dll_path(), verified.sys_path()] {
+            assert!(File::open(path).is_ok());
+            assert_eq!(authenticode(path), Ok(()));
+            let as_the_loader = OpenOptions::new()
+                .access_mode(FILE_EXECUTE | SYNCHRONIZE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(path);
+            assert!(as_the_loader.is_ok(), "{as_the_loader:?}");
+            // A second verification of the same files, as another process would run it.
+            assert!(verify(&folder.0, &PinPolicy::Unpinned).is_ok());
+        }
+
+        // A clone holds them as well: they are free only when the last proof is gone.
+        drop(verified);
+        refused("write", std::fs::write(clone.dll_path(), b"other bytes"), SHARING_VIOLATION);
+        let dll_path = clone.dll_path().to_path_buf();
+        drop(clone);
+        std::fs::write(&dll_path, b"other bytes").unwrap();
+        std::fs::remove_file(&dll_path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_another_program_has_open_for_writing_is_a_read_error() {
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("writer");
+        folder.write(DriverFile::Dll, &signed);
+        folder.write(DriverFile::Sys, &signed);
+        let writer = OpenOptions::new().write(true).open(folder.0.join("WinDivert64.sys")).unwrap();
+        let error = verify(&folder.0, &PinPolicy::Unpinned).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Read, Some(DriverFile::Sys)));
+        let VerifyError::Read { source, .. } = error else { panic!("not a read error") };
+        assert_eq!(source.raw_os_error(), Some(SHARING_VIOLATION));
+        drop(writer);
+        assert!(verify(&folder.0, &PinPolicy::Unpinned).is_ok());
+    }
+
+    #[test]
+    fn a_file_that_is_a_link_is_refused() {
+        // A symbolic link can be pointed at another file while its target is held, so the two
+        // files must be files. Making a link needs a privilege or developer mode: without it
+        // this test checks nothing, and says so.
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("link");
+        let target = folder.0.join("the-real-library.dll");
+        std::fs::write(&target, &signed).unwrap();
+        folder.write(DriverFile::Sys, &signed);
+        let link = folder.0.join("WinDivert.dll");
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+            eprintln!("no symbolic link could be made here ({error}); nothing was checked");
+            return;
+        }
+        // Through the link the file reads and verifies as the signed one.
+        assert_eq!(authenticode(&link), Ok(()));
+        let error = verify(&folder.0, &PinPolicy::Unpinned).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Read, Some(DriverFile::Dll)));
+        let VerifyError::Read { source, .. } = error else { panic!("not a read error") };
+        assert!(source.to_string().contains("link"), "{source}");
     }
 
     #[test]

@@ -1061,7 +1061,8 @@ LOAD_LIBRARY_SEARCH_SYSTEM32` loads the real `WinDivert.dll`; that `WinVerifyTru
    write to the folder in between defeats the pin and the signature check. The service's
    folder must be writable by Administrators only; whether the service should also hold the
    files open without write sharing from the check until the driver has started is for the
-   task that builds the service's start.
+   task that builds the service's start. **Since the review of the first slice the binding
+   itself holds them open** (fifth part, below); what is left of this question is there.
 3. **A library the binding does not know is loaded only through `unsafe`.** Nothing but the
    hash of a release pinned in code shows that a library's exports have the WinDivert 2.2
    signatures the binding calls them with: a signed DLL of another kind with exports of the
@@ -1509,3 +1510,67 @@ local copy is inside the guest.
    folder.
 5. The evidence of T-DRV-1 has `schema_version` 2. Nothing reads version 1 files, and none is
    committed.
+
+## Fifth part: what the Rust review of the first slice changed (commits `e9ae4c2..a40afef`)
+
+Six points, each its own commit. Nothing here has run in the VM.
+
+### The verified files stay open until the library and the driver are loaded
+
+The review's point: the safe `WinDivert::load` relies on the SHA-256 that `verify` computed,
+and that digest described the bytes `verify` read, not the bytes `LoadLibraryExW` maps when
+it opens the path again.
+
+The fix is the one the review preferred. `verify` opens each of the two files once with
+`OpenOptions::share_mode(FILE_SHARE_READ)`, which is safe code, hashes through that handle,
+and keeps both handles in the `Verified` (shared by its clones). A loaded `WinDivert` keeps
+them too, so they are still open when `WinDivertOpen` has the Service Control Manager start
+the driver from `WinDivert64.sys`. No `unsafe` block was added; the `SAFETY` comment of
+`load` and the `# Safety` section of `load_unpinned` were rewritten.
+
+What that changes on the load path, which is why T-DRV-1 has to run again:
+
+- `verify` now opens the files with a sharing mode. A file that any program has open for
+  writing makes it fail with a sharing violation, where it used to read the file.
+- The files are opened with `FILE_FLAG_OPEN_REPARSE_POINT` and refused when they are a link
+  or another reparse point. A handle on a link's target would hold the target, while the
+  path, which is what the loader opens, could be pointed at another file.
+- While the test, or doctor, holds a `Verified` or the library, nothing can write, delete,
+  rename or replace the two files. In the guest nothing does, as far as is known.
+- `Verified` no longer implements `PartialEq` and `Eq`: it holds two open files. Nothing
+  compared two of them.
+
+Checked on this host, on copies of a signed Windows file in a temporary folder, with
+nothing loaded: while a `Verified` lives, opening either file for writing or appending,
+writing it, removing it and moving it away fail with error 32, moving another file into its
+place fails with error 5, and writing through a second hard link fails with error 32; an
+ordinary read, `WinVerifyTrust`, a second `verify`, and an open as the loader makes it for an
+image (`FILE_EXECUTE | SYNCHRONIZE`, sharing read and delete) all succeed; the files are free
+again when the last clone is dropped. A symbolic link in the place of `WinDivert.dll` is
+refused (this host could make one; where it cannot, that test checks nothing and says so).
+
+Unverified until the VM run: that `LoadLibraryExW` really loads the library, and that the
+kernel really starts the driver from `WinDivert64.sys`, while the handles are held. Both
+open the file for execute access and share reading, which the held handles allow, and the
+test above made that open by hand; neither has done it for real.
+
+What is still not covered, and is now written as the precondition of the safe `load`:
+
+- **The path above the files.** The handles hold the two files. A folder on the path that
+  is replaced by a link to another folder leads the loader to another file. On NTFS a folder
+  cannot be renamed while a file below it is open (seen on this host: renaming the parent
+  and the grandparent of an open file was refused), a folder that is not empty cannot be
+  deleted, and one that is not empty cannot be made a link, so this needs a link that was
+  already on the path when `verify` ran, or a drive letter that is redefined. **Open question:** should `verify` refuse a path
+  whose real form (`GetFinalPathNameByHandle`) differs from the plain path, which would
+  refuse every link and every `subst` or mapped drive? It would also refuse an install
+  directory that is reached through a junction on purpose, so it is the owner's decision.
+- **A writable mapping made before `verify`.** The sharing mode refuses new opens for
+  writing. A program that mapped the file for writing and closed its handle before `verify`
+  ran is taken to keep its view; no test here shows either way.
+- **Imports.** A DLL placed beside `WinDivert.dll` under the name of one of its imports is
+  still loaded with no check ("Open for the service, found in review", above). The hold does
+  not stop new files in the folder.
+- **An earlier `load_unpinned` of the same path.** The loader returns the module that is
+  already loaded for a path, whatever file is there now. That is part of the safety contract
+  of `load_unpinned`, since the safe `load` cannot see it.

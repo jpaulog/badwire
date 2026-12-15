@@ -17,6 +17,7 @@ use std::ffi::{CStr, c_char, c_int};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::WinTrust::{
@@ -30,7 +31,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::core::BOOL;
 
 use super::error::{DriverFile, LoadError, Win32Error};
-use super::verify::Verified;
+use super::verify::{Held, Verified};
 
 /// `HANDLE WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority,
 /// UINT64 flags)`. `windivert.h` names no calling convention, so it is the C default, which is
@@ -186,11 +187,16 @@ impl Param {
 
 /// The WinDivert exports this crate calls, from a `WinDivert.dll` that stays loaded until the
 /// process exits.
+///
+/// It keeps the two verified files open, as the [`Verified`] it was loaded from does, for as
+/// long as it lives: `WinDivertOpen` starts the driver from `WinDivert64.sys`, and that file
+/// must still be the one that was verified.
 #[derive(Debug)]
 pub struct WinDivert {
     open: WinDivertOpenFn,
     close: WinDivertCloseFn,
     get_param: WinDivertGetParamFn,
+    _held: Arc<Held>,
 }
 
 /// Looks up one export of `module`.
@@ -244,9 +250,24 @@ impl WinDivert {
     )]
     pub fn load(verified: &Verified) -> Result<Self, LoadError> {
         refuse_unknown_library(verified)?;
-        // SAFETY: the library's SHA-256 is that of a release in `DEFAULT_PINS`, checked just
-        // above, and the three exports of those releases have exactly the signatures of
-        // `WinDivertOpenFn`, `WinDivertCloseFn` and `WinDivertGetParamFn` (windivert.h, 2.2.2).
+        // SAFETY: the SHA-256 that `verify` computed is that of a release in `DEFAULT_PINS`,
+        // checked just above, and the three exports of those releases have exactly the
+        // signatures of `WinDivertOpenFn`, `WinDivertCloseFn` and `WinDivertGetParamFn`
+        // (windivert.h, 2.2.2). That digest is of the file the loader maps: `verify` hashed
+        // the file through a handle that `verified` still holds and that denies every other
+        // open for writing or deleting, so since it was hashed the file could not be
+        // changed, deleted, renamed or replaced, and it was not a link.
+        //
+        // This rests on three things the call cannot check, which are the preconditions of
+        // the safe `load` (module documentation, "What is not covered"):
+        // - No folder on the path is turned into a link to another folder between `verify`
+        //   and the load, so the path still leads to the held file. The folders on the path
+        //   must be writable by Administrators only.
+        // - Nobody mapped the file for writing before `verify` opened it; the sharing mode
+        //   refuses new writers and does not undo such a mapping.
+        // - No library of another build was loaded from this path earlier in the process by
+        //   `load_unpinned`: the loader would return that module again. Its caller answers
+        //   for that (`load_unpinned`, Safety).
         unsafe { Self::load_unpinned(verified) }
     }
 
@@ -265,6 +286,24 @@ impl WinDivert {
     /// call through the returned value undefined behaviour. A signature on the file does not
     /// show this, and neither does a pin the caller made: the caller must know what the build
     /// is.
+    ///
+    /// The caller also answers for what loading does besides:
+    ///
+    /// - **The file that is loaded.** The loader opens `verified`'s path again. `verified`
+    ///   holds the file it hashed open against writers and deleters, so that file is
+    ///   unchanged; but the path leads to it only while no folder on the path is replaced by
+    ///   a link, and the hold does not undo a writable mapping made before `verify`. The
+    ///   folders on the path must be writable by Administrators only.
+    /// - **Code that runs during the load.** Loading runs the library's `DllMain`, and that
+    ///   of every import the loader resolves for it, first from the library's own folder and
+    ///   then from `System32`. A DLL placed in that folder under the name of an import is
+    ///   loaded and run with no check at all.
+    /// - **The module stays for good.** It is never freed. A later load of the same path in
+    ///   this process, the safe [`WinDivert::load`] included, gets this module again from
+    ///   the loader, whatever file is at the path by then. So after this call the process
+    ///   must not load another build from the same path and expect to get it: the caller
+    ///   must see to it that the safe `load` is never given a path this function has loaded
+    ///   another build from.
     pub unsafe fn load_unpinned(verified: &Verified) -> Result<Self, LoadError> {
         let path = verified.dll_path();
         let library = |error| LoadError::Library { path: path.to_path_buf(), error };
@@ -297,7 +336,7 @@ impl WinDivert {
         let close = unsafe { std::mem::transmute::<RawProc, WinDivertCloseFn>(close) };
         // SAFETY: as above, for WinDivertGetParam and `WinDivertGetParamFn`.
         let get_param = unsafe { std::mem::transmute::<RawProc, WinDivertGetParamFn>(get_param) };
-        Ok(Self { open, close, get_param })
+        Ok(Self { open, close, get_param, _held: verified.held() })
     }
 
     /// Opens a handle on `layer` with the WinDivert filter `filter`, `priority` (WinDivert
