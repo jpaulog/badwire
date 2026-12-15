@@ -65,7 +65,7 @@ fn doctor_report(loaded: Value, events: Status) -> String {
             CODE_INTEGRITY_EVENTS,
             events,
             "1 audited load names WinDivert",
-            json!({ "events": [] }),
+            json!({ "audited": 1, "blocked": 0, "events": [] }),
         ),
     ]);
     report.json().unwrap()

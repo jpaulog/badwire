@@ -903,6 +903,8 @@ fn a_read_that_hit_its_limit_and_found_nothing_is_a_warning() {
     assert_eq!(check.details["events_read"], EVENT_LIMIT);
     assert_eq!(check.details["limit"], EVENT_LIMIT);
     assert_eq!(check.details["events"], json!([]));
+    // The count a reader of the warning goes by: nothing that was read is a blocked load.
+    assert_eq!((&check.details["audited"], &check.details["blocked"]), (&json!(0), &json!(0)));
     assert_eq!(report.verdict, Verdict::Warning);
     assert_eq!(report.verdict.exit_code(), 0);
 
@@ -927,6 +929,9 @@ fn a_read_that_hit_its_limit_says_so_whatever_it_found() {
         let check = report.check(CODE_INTEGRITY_EVENTS).unwrap();
         assert_eq!(check.status, status, "{}", check.message);
         assert_eq!(check.details["truncated"], true);
+        // A warning of this check always holds a blocked count of zero, a failure one above.
+        assert_eq!(check.details["blocked"], u64::from(id == EVENT_BLOCKED));
+        assert_eq!(check.details["audited"], u64::from(id == EVENT_AUDITED));
         assert!(
             check.message.ends_with(&format!(
                 "; the read stopped at its limit of {EVENT_LIMIT} events, and older events \

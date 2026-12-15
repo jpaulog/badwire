@@ -51,7 +51,7 @@ fn doctor_output(driver: Option<(Option<u64>, Option<u64>)>, events: Status) -> 
             doctor_report::CODE_INTEGRITY_EVENTS,
             events,
             "Code Integrity events",
-            json!({ "events": [] }),
+            json!({ "audited": 0, "blocked": 0, "events": [] }),
         ),
     ])
     .json()
@@ -957,6 +957,86 @@ fn an_open_with_no_install_that_opens_a_handle_fails_and_the_driver_is_removed()
 }
 
 #[test]
+fn a_handle_from_the_open_with_no_install_that_cannot_be_closed_is_a_reason_of_its_own() {
+    let fake = Fake::with(|state| {
+        state.no_install = NoInstall::Opens;
+        state.close = Err(Win32Error::new(6));
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 3, "{:?}", evidence.reasons);
+    // The first reason does not say the handle was closed: it was not.
+    assert!(
+        evidence.reasons[0].starts_with(
+            "WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL opened a handle although no WinDivert \
+             driver was loaded"
+        ),
+        "{}",
+        evidence.reasons[0]
+    );
+    assert!(!evidence.reasons[0].contains("was closed"), "{}", evidence.reasons[0]);
+    assert!(
+        evidence.reasons[0].ends_with("the test's own open was not made"),
+        "{}",
+        evidence.reasons[0]
+    );
+    assert!(
+        evidence.reasons[1].starts_with(
+            "WinDivertClose failed on the handle that WinDivertOpen with \
+             WINDIVERT_FLAG_NO_INSTALL returned: 6 "
+        ),
+        "{}",
+        evidence.reasons[1]
+    );
+    assert!(evidence.reasons[2].contains("a service named WinDivert exists"));
+    assert_eq!((fake.count("no-install"), fake.count("close"), fake.count("open")), (1, 1, 0));
+    let refusal = serde_json::to_value(evidence.no_install.as_ref().unwrap()).unwrap();
+    assert_eq!(refusal["close"]["ok"], false);
+    assert_eq!(refusal["close"]["error"]["code"], 6);
+    // The cleanup still removes the driver.
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+}
+
+#[test]
+fn a_state_that_cannot_be_read_after_a_handle_was_returned_does_not_say_no_driver_was_loaded() {
+    let fake = Fake::with(|state| {
+        state.no_install = NoInstall::Opens;
+        state.sc_problem_at_refusal = Some(String::from("sc.exe timed out"));
+        state.key_at_refusal = Some(KeyState {
+            exists: None,
+            delete_flag: None,
+            problem: Some(String::from("access denied")),
+        });
+    });
+    let evidence = fake.run();
+    // The handle fails the test, and the state that could not be read is an error.
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.reasons.len(), 2, "{:?}", evidence.reasons);
+    assert!(evidence.reasons[0].contains("opened a handle"), "{}", evidence.reasons[0]);
+    let reason = &evidence.reasons[1];
+    assert!(
+        reason.starts_with(
+            "whether WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL left a service named WinDivert \
+             could not be told (sc.exe timed out; registry key: access denied)"
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with(
+            ": the call returned a handle, so a WinDivert driver was running then; the test's \
+             own open was not made"
+        ),
+        "{reason}"
+    );
+    assert!(!reason.contains("was not loaded"), "{reason}");
+    assert_eq!((fake.count("no-install"), fake.count("close"), fake.count("open")), (1, 1, 0));
+    // The cleanup looks again, and removes what the call started.
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert!(cleanup.stop_sent);
+}
+
+#[test]
 fn an_open_with_no_install_that_fails_with_another_error_fails() {
     let fake = Fake::with(|state| state.no_install = NoInstall::Fails(Win32Error::DRIVER_BLOCKED));
     let evidence = fake.run();
@@ -1034,7 +1114,12 @@ fn a_state_that_cannot_be_read_after_the_refusal_is_an_error_and_nothing_is_open
         ),
         "{reason}"
     );
-    assert!(reason.ends_with("the driver was not loaded"), "{reason}");
+    // Only what is known is said: whether a driver was loaded is what could not be told.
+    assert!(
+        reason.ends_with(": the call returned no handle; the test's own open was not made"),
+        "{reason}"
+    );
+    assert!(!reason.contains("was not loaded"), "{reason}");
     assert_eq!((fake.count("no-install"), fake.count("open")), (1, 0));
     assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
 

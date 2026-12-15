@@ -745,9 +745,10 @@ fn before<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict: &mut Ve
 /// the look at the service right after it must find none. Returns whether that is what
 /// happened, so that the test may go on to the open that installs.
 ///
-/// A handle, another error and a service that exists afterwards each fail the test; a state
-/// that could not be read is an error, as in steps 1 and 5. In each of these cases the steps
-/// end here, and step 5 removes whatever was left.
+/// A handle, a close of that handle that fails, another error and a service that exists
+/// afterwards each fail the test; a state that could not be read is an error, as in steps 1
+/// and 5, and its reason says only whether the call returned a handle. In each of these cases
+/// the steps end here, and step 5 removes whatever was left.
 fn refused_without_install<M: Machine>(
     machine: &mut M,
     library: &M::Library,
@@ -759,16 +760,28 @@ fn refused_without_install<M: Machine>(
     let elapsed_ms = machine.elapsed_ms();
     let (call, close) = match opened {
         Ok(handle) => {
+            // Closed before anything is said of it: the reason says what happened.
+            let closed = handle.close();
             verdict.add(
                 TestResult::Failed,
                 format!(
                     "WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL opened a handle although no \
-                     WinDivert driver was loaded: it must fail with {}; the handle was closed \
-                     and the test's own open was not made",
-                    expected.describe()
+                     WinDivert driver was loaded: it must fail with {}; {}the test's own open \
+                     was not made",
+                    expected.describe(),
+                    if closed.is_ok() { "the handle was closed and " } else { "" }
                 ),
             );
-            let closed = handle.close();
+            if let Err(error) = closed {
+                verdict.add(
+                    TestResult::Failed,
+                    format!(
+                        "WinDivertClose failed on the handle that WinDivertOpen with \
+                         WINDIVERT_FLAG_NO_INSTALL returned: {}",
+                        error.describe()
+                    ),
+                );
+            }
             (Call::of(Ok(()), elapsed_ms), Some(Call::of(closed, machine.elapsed_ms())))
         }
         Err(error) => {
@@ -802,11 +815,18 @@ fn refused_without_install<M: Machine>(
             ),
         );
     } else if !service_absent {
+        // Only what the call's own answer shows is said: the look that would show the rest
+        // is the one that failed.
+        let known = if call.ok {
+            "the call returned a handle, so a WinDivert driver was running then"
+        } else {
+            "the call returned no handle"
+        };
         verdict.add(
             TestResult::Error,
             format!(
                 "whether WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL left a service named \
-                 {SERVICE} could not be told ({}): the driver was not loaded",
+                 {SERVICE} could not be told ({}): {known}; the test's own open was not made",
                 look.untold()
             ),
         );

@@ -2318,3 +2318,63 @@ stopped when it was left alone; it did not mention the second read before.
 **Unverified until a VM run in which the stop runs:** the new list crossing PowerShell
 Direct. An empty list crosses as the two other lists do; the local test sends the answer
 through PowerShell's serializer and back.
+
+### T-DRV-1 says only what it knows after the open that must be refused
+
+The review's two points, both in step 3 of T-DRV-1 (`refused_without_install`):
+
+- When the look at the service after the call could not tell whether one exists, the reason
+  ended with "the driver was not loaded". That was said even when the call had returned a
+  handle, which is when a driver was loaded. The reason now ends with what the call's own
+  answer shows and nothing else about the driver: "the call returned a handle, so a
+  WinDivert driver was running then", or "the call returned no handle", each followed by
+  "the test's own open was not made".
+- A handle that the call returned is closed, and the result of that close was recorded in
+  the evidence only. A close that fails is now a reason of its own and fails the test
+  ("WinDivertClose failed on the handle that WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL
+  returned: ..."), and the first reason says "the handle was closed" only when it was.
+
+Nothing else in the step changed: the order of the calls, the evidence under `no_install`,
+and step 5, which still removes whatever was left. Tests with the fake machine: a handle
+whose close fails gives three reasons; a handle followed by a state that cannot be read is
+an error whose reason does not say that no driver was loaded; the refusal followed by such a
+state says "the call returned no handle". Spec section 12, step 3, names the failed close
+and what the reason of an unreadable state says.
+
+### A warning of the events check is clean only with no blocked load
+
+The review's point: the rule for a clean report accepted any `warning` of
+`code_integrity_events`, by its status alone. Doctor gives that warning only when no event
+it read is a blocked load, but the rule judges a document, and a document can say otherwise.
+
+The change, in `badwire_vmtests::doctor::judge`: the warning is accepted only when the
+check's details hold `blocked` as the number 0. A count above zero, a missing count, and a
+value that is no whole number from zero up (a string, a negative number, a fraction, null)
+make the report not clean, with a problem that shows the value. The other statuses of the
+check are judged as before: `ok` is clean without a look at the count, and `fail`, `error`
+and `skipped` are not clean.
+
+Tests: the rule on each of these values at each of the three moments; in `badwire-doctor`,
+that both warnings of the check (an audited load, and a read that stopped at its limit and
+found nothing) write `blocked` as 0 and a failure writes it above zero. The fixtures of the
+harness's tests that hold such a warning now hold the count. Spec section 12 states the
+rule, and section 7 now says that the details hold `audited` and `blocked`, which doctor
+already wrote and no text named.
+
+### For the owner after this part
+
+Needs human review, besides what the seventh part lists:
+
+- **Comments on unsafe code.** No `unsafe` block changed. In
+  `crates/badwire-divert/src/windivert/sys.rs` the `// SAFETY:` comment of `load` and the
+  `# Safety` section of `load_unpinned` changed again, to name the second check of the path.
+- **Interfaces.** `VerifyError::LinkOnPath` (a new variant of a public enum), and `verify`
+  refusing a path it accepted before; `checks::Host::resolved_folder`,
+  `badwire_doctor::host::folder` and `FileError::Resolve`; in the doctor report, `folder` of
+  `driver_files` being the resolved path and the new key `launch_folder`, with
+  `schema_version` still 1; the third list `skipped` in the answer of the guest's `stop`
+  script; the clean rule reading `blocked` from the details of `code_integrity_events`, which
+  makes that key part of what the harness expects of doctor.
+- **Open questions.** Whether a skipped process should also be a warning of the run; whether
+  the new key and the resolved `folder` call for another `schema_version`; the race of the
+  two path checks, which needs an `unsafe` call to close (seventh part).

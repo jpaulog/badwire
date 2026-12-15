@@ -13,8 +13,10 @@
 //! - only `code_integrity_events` is a `warning`, which it is for an audited load (event 3076)
 //!   that names WinDivert, and for a read that stopped at its limit of events without finding
 //!   one that names WinDivert: the driver loaded, or nothing was found in what was read, so
-//!   the test does not fail for it, and the warning is passed on. A blocked load (event 3077)
-//!   is `fail`, and so not clean;
+//!   the test does not fail for it, and the warning is passed on. The warning is accepted
+//!   only when the check's details hold `blocked` as the number 0; with a count above zero,
+//!   or none that can be read, the report is not clean. A blocked load (event 3077) is
+//!   `fail`, and so not clean;
 //! - the loaded driver is what the moment asks. Before and after: no service named
 //!   `WinDivert` exists (`state` is `not_installed`) and nothing was opened. During: the
 //!   service runs, a handle was opened and closed, and the driver reports version 2.2.
@@ -150,8 +152,19 @@ pub fn judge(text: &str, moment: Moment) -> Result<Clean, NotClean> {
     for check in &report.checks {
         match check.status {
             Status::Ok => {}
+            // The one warning that is accepted, and only for what its details show: no load
+            // that was read was blocked. The status alone is not taken for that.
             Status::Warning if check.id == CODE_INTEGRITY_EVENTS => {
-                warnings.push(format!("doctor {}: {}", moment.name(), check.message));
+                let blocked = &check.details["blocked"];
+                if blocked.as_u64() == Some(0) {
+                    warnings.push(format!("doctor {}: {}", moment.name(), check.message));
+                } else {
+                    problems.push(format!(
+                        "{} is warning, and its details do not show that no load was blocked \
+                         (blocked: {blocked}): {}",
+                        check.id, check.message
+                    ));
+                }
             }
             status => {
                 problems.push(format!("{} is {}: {}", check.id, status.name(), check.message));
@@ -269,7 +282,12 @@ mod tests {
             Check::new(DRIVER_FILES, Status::Ok, "pinned", json!({ "verified": true })),
             Check::new(LOADED_DRIVER, Status::Ok, "driver", loaded),
             Check::new(DRIVER_POLICY, Status::Ok, "mode", json!({ "mode": "evaluation" })),
-            Check::new(CODE_INTEGRITY_EVENTS, Status::Ok, "none", json!({ "events": [] })),
+            Check::new(
+                CODE_INTEGRITY_EVENTS,
+                Status::Ok,
+                "none",
+                json!({ "audited": 0, "blocked": 0, "events": [] }),
+            ),
         ])
     }
 
@@ -344,6 +362,50 @@ mod tests {
             let report = with(report(not_installed()), id, Status::Warning, "w");
             let problems = judge(&text(&report), Moment::Before).unwrap_err().problems;
             assert!(problems.contains(&format!("{id} is warning: w")), "{problems:?}");
+        }
+    }
+
+    /// The warning is accepted for what its details show, not for its status alone: a report
+    /// whose warning does not show that no load was blocked has not shown the machine clean.
+    #[test]
+    fn a_warning_of_the_events_check_is_clean_only_when_its_details_show_no_blocked_load() {
+        let warning = |details: Value| {
+            let mut report =
+                with(report(not_installed()), CODE_INTEGRITY_EVENTS, Status::Warning, "3076");
+            let check =
+                report.checks.iter_mut().find(|check| check.id == CODE_INTEGRITY_EVENTS).unwrap();
+            check.details = details;
+            text(&report)
+        };
+        // Zero blocked loads, whatever else the details hold.
+        for clean in [json!({ "blocked": 0 }), json!({ "audited": 2, "blocked": 0, "events": [] })]
+        {
+            let judged = judge(&warning(clean), Moment::After).unwrap();
+            assert_eq!(judged.warnings, ["doctor after: 3076"]);
+        }
+        // A blocked load, and a count that cannot be read as one.
+        for (details, shown) in [
+            (json!({ "audited": 1, "blocked": 1 }), "1"),
+            (json!({ "blocked": 3 }), "3"),
+            (json!({ "audited": 1, "events": [] }), "null"),
+            (json!({ "blocked": null }), "null"),
+            (json!({ "blocked": "0" }), "\"0\""),
+            (json!({ "blocked": -1 }), "-1"),
+            (json!({ "blocked": 0.5 }), "0.5"),
+            (json!({ "blocked": false }), "false"),
+            (json!({ "blocked": [] }), "[]"),
+            (json!([]), "null"),
+            (json!("blocked"), "null"),
+            (Value::Null, "null"),
+        ] {
+            for moment in [Moment::Before, Moment::During, Moment::After] {
+                let not_clean = judge(&warning(details.clone()), moment).unwrap_err();
+                let expected = format!(
+                    "code_integrity_events is warning, and its details do not show that no \
+                     load was blocked (blocked: {shown}): 3076"
+                );
+                assert!(not_clean.problems.contains(&expected), "{:?}", not_clean.problems);
+            }
         }
     }
 
