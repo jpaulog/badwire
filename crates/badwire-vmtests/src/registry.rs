@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Reads one `REG_SZ` value under `HKEY_LOCAL_MACHINE`, through the `winreg` crate, in the
+//! 64-bit view, without starting a program and without reading the environment. This crate
+//! keeps `forbid(unsafe_code)`; the unsafe calls into the registry API are `winreg`'s.
+
+/// What reading one value gave. Outside Windows only [`Read::Failed`] is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum Read {
+    /// The key does not exist.
+    NoKey,
+    /// The key exists, without the value.
+    NoValue,
+    /// The value's text, a `REG_SZ` without its trailing NULs.
+    Text(String),
+    /// The value is of another type, or the key or value could not be read: why.
+    Failed(String),
+}
+
+/// Reads the `REG_SZ` value `value` of `HKLM\<key>`. Only `REG_SZ` is taken: a `REG_EXPAND_SZ`
+/// would name the environment, which this module does not trust.
+#[cfg(windows)]
+pub(crate) fn hklm_sz(key: &str, value: &str) -> Read {
+    use std::io::ErrorKind;
+
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY, RegType};
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let opened = match hklm.open_subkey_with_flags(key, KEY_QUERY_VALUE | KEY_WOW64_64KEY) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Read::NoKey,
+        Err(error) => return Read::Failed(format!("HKLM\\{key} could not be opened: {error}")),
+    };
+    match opened.get_raw_value(value) {
+        Ok(raw) if raw.vtype == RegType::REG_SZ => Read::Text(utf16_text(&raw.bytes)),
+        Ok(raw) => {
+            Read::Failed(format!("HKLM\\{key} holds {value} as {:?}, not REG_SZ", raw.vtype))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Read::NoValue,
+        Err(error) => Read::Failed(format!("{value} in HKLM\\{key} could not be read: {error}")),
+    }
+}
+
+/// Outside Windows there is no registry.
+#[cfg(not(windows))]
+pub(crate) fn hklm_sz(_key: &str, _value: &str) -> Read {
+    Read::Failed(String::from("the registry exists on Windows only"))
+}
+
+/// The text of `REG_SZ` data: UTF-16 little-endian, read without `unsafe`, with its trailing
+/// NULs removed. A stray odd byte is dropped; a lone surrogate becomes U+FFFD.
+#[cfg(any(windows, test))]
+fn utf16_text(bytes: &[u8]) -> String {
+    let words: Vec<u16> =
+        bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    String::from_utf16_lossy(&words).trim_end_matches('\0').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reg_sz_data_is_read_as_utf16_without_its_nuls() {
+        let bytes: Vec<u8> = "C:\\Windows\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(utf16_text(&bytes), "C:\\Windows");
+        assert_eq!(utf16_text(&[]), "");
+        assert_eq!(utf16_text(&[b'A', 0, b'B']), "A");
+    }
+
+    /// Reads a value every Windows has, whose data holds spaces ("Windows 10 Pro", say), and
+    /// one it does not have. It only reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_registry_answers() {
+        let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+        match hklm_sz(key, "ProductName") {
+            Read::Text(name) => assert!(name.starts_with("Windows "), "{name}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(hklm_sz(key, "NoSuchValueOfBadwire"), Read::NoValue);
+        assert_eq!(hklm_sz("SOFTWARE\\NoSuchKeyOfBadwire", "x"), Read::NoKey);
+        // A REG_DWORD is not taken.
+        assert!(matches!(hklm_sz(key, "CurrentMajorVersionNumber"), Read::Failed(_)));
+    }
+}

@@ -71,6 +71,8 @@ pub(crate) struct VmInfo {
     pub(crate) dynamic_memory: bool,
     /// The type of checkpoint the VM takes next: `Standard`, `Production`, ...
     pub(crate) checkpoint_type: String,
+    /// Hyper-V takes a checkpoint by itself each time the VM starts.
+    pub(crate) automatic_checkpoints: bool,
     /// `On` or `Off`; `None` for a Generation 1 VM, which has no Secure Boot.
     pub(crate) secure_boot: Option<String>,
     /// The Secure Boot template, such as `MicrosoftWindows`.
@@ -116,6 +118,8 @@ pub(crate) struct AdapterInfo {
     pub(crate) name: String,
     /// The switch it is connected to, if any.
     pub(crate) switch_name: Option<String>,
+    /// The ID of that switch, a GUID, if any.
+    pub(crate) switch_id: Option<String>,
     /// Its MAC address, twelve hex digits.
     pub(crate) mac: Option<String>,
 }
@@ -185,8 +189,23 @@ pub(crate) struct DirectReport {
     pub(crate) computer: String,
     /// The Windows build number inside the VM.
     pub(crate) build: String,
+    /// The account the session runs as, as `COMPUTER\user`.
+    pub(crate) user: String,
+    /// The session's token holds the Administrators group enabled, so it runs elevated.
+    pub(crate) elevated: bool,
+    /// The OpenSSH Server service (`sshd`), or `None` if it is not installed.
+    pub(crate) sshd: Option<ServiceInfo>,
     /// The VM's IPv4 addresses.
     pub(crate) addresses: Vec<AddressInfo>,
+}
+
+/// A Windows service inside the VM.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ServiceInfo {
+    /// `Running`, `Stopped`, ...
+    pub(crate) status: String,
+    /// `Automatic`, `Manual`, `Disabled`, ...
+    pub(crate) start_type: String,
 }
 
 /// Whether Hyper-V's module is present and this logon may use it.
@@ -271,9 +290,12 @@ $vms = @(foreach ($vm in $found) {{
     $adapters = @(foreach ($adapter in @(Get-VMNetworkAdapter -VM $vm)) {{
         $switchName = $null
         if ($null -ne $adapter.SwitchName) {{ $switchName = [string]$adapter.SwitchName }}
+        $switchId = $null
+        if ($null -ne $adapter.SwitchId) {{ $switchId = [string]$adapter.SwitchId }}
         [pscustomobject]@{{
             name = [string]$adapter.Name
             switch_name = $switchName
+            switch_id = $switchId
             mac = [string]$adapter.MacAddress
         }}
     }})
@@ -286,6 +308,7 @@ $vms = @(foreach ($vm in $found) {{
         memory_startup = [uint64]$vm.MemoryStartup
         dynamic_memory = [bool]$vm.DynamicMemoryEnabled
         checkpoint_type = [string]$vm.CheckpointType
+        automatic_checkpoints = [bool]$vm.AutomaticCheckpointsEnabled
         secure_boot = $secureBoot
         secure_boot_template = $template
         checkpoints = $checkpoints
@@ -452,15 +475,15 @@ $code = [BadwireCredential]::Describe($target, [ref]$userName, [ref]$hasPassword
 /// its name, Windows build and IPv4 addresses. Reads only, on both sides.
 pub(crate) fn direct(vm_id: &str, target: &str) -> Script {
     let body = format!(
-        r#"{CREDENTIAL_TYPE}$target = {target}
-$userName = $null
-$hasPassword = $false
-$code = [BadwireCredential]::Describe($target, [ref]$userName, [ref]$hasPassword)
-if ($code -ne 0) {{ throw "The credential could not be read (Win32 error $code)." }}
-$credential = New-Object System.Management.Automation.PSCredential -ArgumentList $userName, ([BadwireCredential]::Password($target))
-$answer = Invoke-Command -VMId ([guid]{vm_id}) -Credential $credential -ErrorAction Stop -ScriptBlock {{
+        r#"{credential}$answer = Invoke-Command -VMId ([guid]{vm_id}) -Credential $credential -ErrorAction Stop -ScriptBlock {{
     $ErrorActionPreference = 'Stop'
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal $identity
+    $elevated = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sshd = $null
+    $service = Get-Service -Name 'sshd' -ErrorAction SilentlyContinue
+    if ($null -ne $service) {{ $sshd = [pscustomobject]@{{ status = [string]$service.Status; start_type = [string]$service.StartType }} }}
     $macs = @{{}}
     foreach ($adapter in @(Get-NetAdapter)) {{ $macs[[int]$adapter.ifIndex] = [string]$adapter.MacAddress }}
     $addresses = @(foreach ($ip in @(Get-NetIPAddress -AddressFamily IPv4)) {{
@@ -472,12 +495,26 @@ $answer = Invoke-Command -VMId ([guid]{vm_id}) -Credential $credential -ErrorAct
             mac = $macs[[int]$ip.InterfaceIndex]
         }}
     }})
-    [pscustomobject]@{{ computer = [string]$env:COMPUTERNAME; build = [string]$os.BuildNumber; addresses = $addresses }}
+    [pscustomobject]@{{
+        computer = [string]$env:COMPUTERNAME
+        build = [string]$os.BuildNumber
+        user = [string]$identity.Name
+        elevated = [bool]$elevated
+        sshd = $sshd
+        addresses = $addresses
+    }}
 }}
 $credential = $null
+$sshd = $null
+if ($null -ne $answer.sshd) {{
+    $sshd = [pscustomobject]@{{ status = [string]$answer.sshd.status; start_type = [string]$answer.sshd.start_type }}
+}}
 [pscustomobject]@{{
     computer = [string]$answer.computer
     build = [string]$answer.build
+    user = [string]$answer.user
+    elevated = [bool]$answer.elevated
+    sshd = $sshd
     addresses = @(foreach ($ip in @($answer.addresses)) {{
         $mac = $null
         if ($null -ne $ip.mac) {{ $mac = [string]$ip.mac }}
@@ -490,8 +527,25 @@ $credential = $null
         }}
     }})
 }}"#,
-        target = quote(target),
+        credential = guest_credential(target),
         vm_id = quote(vm_id)
     );
     Script { name: "direct", body, timeout: DIRECT_TIMEOUT }
+}
+
+/// Script text that leaves in `$credential` the `PSCredential` for PowerShell Direct, built from
+/// the generic credential named `target`. Every script that talks to the guest starts with it,
+/// and no other script reads the password. The password goes from Credential Manager into a
+/// read-only `SecureString` in this `powershell.exe` and is never printed, logged or stored.
+pub(crate) fn guest_credential(target: &str) -> String {
+    format!(
+        r#"{CREDENTIAL_TYPE}$target = {target}
+$userName = $null
+$hasPassword = $false
+$code = [BadwireCredential]::Describe($target, [ref]$userName, [ref]$hasPassword)
+if ($code -ne 0) {{ throw "The credential could not be read (Win32 error $code)." }}
+$credential = New-Object System.Management.Automation.PSCredential -ArgumentList $userName, ([BadwireCredential]::Password($target))
+"#,
+        target = quote(target)
+    )
 }
