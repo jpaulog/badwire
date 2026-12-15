@@ -412,7 +412,10 @@ impl Bench {
                 Answer::Json(json!({ "exists": true, "text": echo })),
             ],
         );
-        runner.json("stop", json!({ "stopped": ["badwire-vmtests.exe (100)"], "alive": [] }));
+        runner.json(
+            "stop",
+            json!({ "stopped": ["badwire-vmtests.exe (100)"], "alive": [], "skipped": [] }),
+        );
         runner.json("collect", json!({ "events": 12, "files": ["results.json"] }));
         runner.writes("collect", dir.join("vm").join("results.json"), guest_results("passed"));
         let host = FakeHost {
@@ -941,6 +944,7 @@ fn a_process_that_survives_the_stop_is_named_and_the_evidence_called_partial() {
         json!({
             "stopped": ["badwire-vmtests.exe (100)"],
             "alive": ["badwire-probe.exe (104)"],
+            "skipped": [],
         }),
     );
     let summary = bench.smoke();
@@ -962,20 +966,72 @@ fn a_process_that_survives_the_stop_is_named_and_the_evidence_called_partial() {
 #[test]
 fn the_stop_says_what_it_found() {
     let process = |id: u32, name: &str| format!("{name} ({id})");
-    let nothing = Stopped { stopped: vec![], alive: vec![] };
+    let nothing = Stopped { stopped: vec![], alive: vec![], skipped: vec![] };
     assert_eq!(nothing.message(), "none of its processes ran in the VM any more");
     assert_eq!(nothing.survivors(), None);
-    let both = Stopped { stopped: vec![process(1, "a.exe"), process(2, "b.exe")], alive: vec![] };
+    let both = Stopped {
+        stopped: vec![process(1, "a.exe"), process(2, "b.exe")],
+        alive: vec![],
+        skipped: vec![],
+    };
     assert_eq!(both.message(), "2 of its processes in the VM were stopped: a.exe (1), b.exe (2)");
     assert_eq!(both.survivors(), None);
-    let neither =
-        Stopped { stopped: vec![], alive: vec![process(1, "a.exe"), String::from("process 2")] };
+    let neither = Stopped {
+        stopped: vec![],
+        alive: vec![process(1, "a.exe"), String::from("process 2")],
+        skipped: vec![],
+    };
     assert_eq!(
         neither.message(),
         "2 of its processes in the VM still run after they were told to stop: a.exe (1), \
          process 2; none is gone; what is collected from the VM may be partial"
     );
     assert_eq!(neither.survivors().as_deref(), Some("a.exe (1), process 2"));
+}
+
+/// A process that was not told to stop, because its ID named another process by then, is not
+/// said to be stopped, and is no survivor: nothing says the listed process still runs.
+#[test]
+fn the_stop_says_which_processes_it_left_alone() {
+    let process = |id: u32, name: &str| format!("{name} ({id})");
+    let why = "just before the stop the process with that ID did not have the creation time \
+               and program path listed";
+    let only = Stopped { stopped: vec![], alive: vec![], skipped: vec![process(7, "c.exe")] };
+    assert_eq!(
+        only.message(),
+        format!(
+            "none of its processes in the VM was stopped; 1 was not told to stop, because \
+             {why}: c.exe (7)"
+        )
+    );
+    assert_eq!(only.survivors(), None);
+    let gone = Stopped {
+        stopped: vec![process(1, "a.exe")],
+        alive: vec![],
+        skipped: vec![process(7, "c.exe"), process(8, "d.exe")],
+    };
+    assert_eq!(
+        gone.message(),
+        format!(
+            "1 of its processes in the VM was stopped: a.exe (1); 2 were not told to stop, \
+             because {why}: c.exe (7), d.exe (8)"
+        )
+    );
+    assert_eq!(gone.survivors(), None);
+    let all = Stopped {
+        stopped: vec![process(1, "a.exe")],
+        alive: vec![process(2, "b.exe")],
+        skipped: vec![process(7, "c.exe")],
+    };
+    assert_eq!(
+        all.message(),
+        format!(
+            "1 of its processes in the VM still runs after it was told to stop: b.exe (2); 1 \
+             is gone: a.exe (1); 1 was not told to stop, because {why}: c.exe (7); what is \
+             collected from the VM may be partial"
+        )
+    );
+    assert_eq!(all.survivors().as_deref(), Some("b.exe (2)"));
 }
 
 #[test]
@@ -1064,7 +1120,10 @@ fn a_failing_switch_part_fails_the_test() {
     *bench.host.probes.borrow_mut() =
         vec![ProbeRun { code: Some(0), stdout: probe_document("connect", refused), error: None }]
             .into();
-    bench.runner.json("stop", json!({ "stopped": [], "alive": ["badwire-probe.exe (104)"] }));
+    bench.runner.json(
+        "stop",
+        json!({ "stopped": [], "alive": ["badwire-probe.exe (104)"], "skipped": [] }),
+    );
     let summary = bench.smoke();
     assert_eq!(step(&summary, "switch").result, StepResult::Failed);
     assert_eq!(

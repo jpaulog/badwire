@@ -2197,7 +2197,7 @@ Needs human review (`AGENTS.md`), added in this round:
   T-DRV-1's evidence, the new step and criterion of T-DRV-1, and its step 1 order; a
   `doctor-before` that fails ending the run; the guest's `stop` script, which reads each
   process again before it stops it and refuses a folder argument that is no folder (its
-  answer has the same fields as before).
+  answer had the same fields as before then; the eighth part adds one).
 - **Section 10** was not touched.
 
 ## Eighth part: what the Rust review of `9c53fc8..2a85293` changed
@@ -2284,3 +2284,37 @@ junction (made with `mklink /J`; this host could make one), on Windows.
 
 **Unverified until the next VM run:** `canonicalize` on `C:\badwire-test\bin` in the guest,
 elevated and started detached. It is expected to return the same path.
+
+### The stop says which processes it left alone
+
+The review's point: the guest's stop script reads each listed process again by its ID before
+it stops it, and leaves it when the creation time or the program's path is no longer the one
+listed. Such a process then appeared in the answer's `stopped`, and the run's reason said it
+"was stopped", although nothing was stopped.
+
+The change: the answer has a third list, `skipped`, each entry `name (id)` like the others.
+
+- A process that the second read no longer finds is gone, and stays in `stopped`. The
+  message still words that as "was stopped" although the process ended by itself between
+  the listing and the stop; the answer does not tell the two apart.
+- A process whose ID names another creation time or program path at that read is in
+  `skipped` only. It is not told to stop and is not looked for again.
+- `Stopped::message` adds "N was not told to stop, because just before the stop the process
+  with that ID did not have the creation time and program path listed: ...", and says "none
+  of its processes in the VM was stopped" when that is all there was.
+- A skipped process is no survivor: it adds no warning that what is collected may be
+  partial. The usual cause is that the listed process ended and its ID was given out again,
+  and then nothing of the harness holds a file open. The other reading, a listed process
+  whose program path can no longer be read while it ends, is not told from it; the run's
+  reason names the process either way. The owner may want a warning here too.
+- An answer without `skipped` is a malformed answer, as one without the other lists is.
+
+The local test stops only a process it started, from a folder it made. It now expects the
+skipped process in `skipped` for the three differences it fakes, and has one more case: a
+second read that finds nothing leaves the process in `stopped`. Spec section 12 ("Running
+the tests") gained the sentence that says a process is read again and is never reported as
+stopped when it was left alone; it did not mention the second read before.
+
+**Unverified until a VM run in which the stop runs:** the new list crossing PowerShell
+Direct. An empty list crosses as the two other lists do; the local test sends the answer
+through PowerShell's serializer and back.

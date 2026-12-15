@@ -197,25 +197,45 @@ pub(crate) struct FileText {
 /// in a list as they are, as it does for the answers of `collect` and `payload`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Stopped {
-    /// The processes that are gone.
+    /// The processes that are gone: told to stop and gone afterwards, or no longer there
+    /// when the guest was about to stop them.
     pub(crate) stopped: Vec<String>,
     /// The processes that still ran [`STOP_WAIT_S`] seconds after they were told to stop.
     pub(crate) alive: Vec<String>,
+    /// The processes that were not told to stop: just before the stop, the process that had
+    /// the listed ID did not have the listed creation time and program path. Nothing was done
+    /// to that process, and the guest did not look for it again.
+    pub(crate) skipped: Vec<String>,
 }
 
 impl Stopped {
     /// What happened, for a step's detail or a run's reason.
     pub(crate) fn message(&self) -> String {
         let gone = self.stopped.len();
+        // Said last of what the guest did: a process it left alone is not one it stopped.
+        let why = "just before the stop the process with that ID did not have the creation time \
+                   and program path listed";
+        let skipped = match self.skipped.len() {
+            0 => String::new(),
+            1 => format!("; 1 was not told to stop, because {why}: {}", self.skipped[0]),
+            count => format!(
+                "; {count} were not told to stop, because {why}: {}",
+                self.skipped.join(", ")
+            ),
+        };
         if self.alive.is_empty() {
-            return match gone {
-                0 => String::from("none of its processes ran in the VM any more"),
+            let stopped = match gone {
+                0 if self.skipped.is_empty() => {
+                    String::from("none of its processes ran in the VM any more")
+                }
+                0 => String::from("none of its processes in the VM was stopped"),
                 1 => format!("1 of its processes in the VM was stopped: {}", self.stopped[0]),
                 _ => format!(
                     "{gone} of its processes in the VM were stopped: {}",
                     self.stopped.join(", ")
                 ),
             };
+            return format!("{stopped}{skipped}");
         }
         let still = match self.alive.len() {
             1 => String::from("1 of its processes in the VM still runs after it was told to stop"),
@@ -228,10 +248,12 @@ impl Stopped {
             1 => format!("1 is gone: {}", self.stopped[0]),
             _ => format!("{gone} are gone: {}", self.stopped.join(", ")),
         };
-        format!("{still}: {}; {rest}; {PARTIAL}", self.alive.join(", "))
+        format!("{still}: {}; {rest}{skipped}; {PARTIAL}", self.alive.join(", "))
     }
 
-    /// The processes that survived, listed; `None` when none did.
+    /// The processes that survived, listed; `None` when none did. A process that was not told
+    /// to stop is none of them: the process with its ID was another one by then, so nothing
+    /// says that the listed one still runs. [`Stopped::message`] names it.
     pub(crate) fn survivors(&self) -> Option<String> {
         (!self.alive.is_empty()).then(|| self.alive.join(", "))
     }
@@ -695,9 +717,12 @@ pub(crate) const STOP_WAIT_S: u32 = 5;
 ///
 /// Between the listing and the stop a listed process can end and its ID go to another one. So
 /// each process is read again by its ID just before `Stop-Process -Id`, and stopped only if
-/// its creation time and its program's path are the ones listed; one that is no longer the
-/// same counts as gone. The time between that read and the stop is not closed: PowerShell
-/// stops by ID, not through a handle.
+/// its creation time and its program's path are the ones listed. When that read finds no
+/// process with the ID, the listed one is gone, and the answer says so. When it finds one
+/// with another creation time or program path, nothing is stopped and the answer lists the
+/// process as `skipped`, in neither of the other lists: it was not stopped, and it is not
+/// looked for again. The time between that read and the stop is not closed: PowerShell stops
+/// by ID, not through a handle.
 ///
 /// Processes are selected by the start of their program's path, so the first statement
 /// refuses a `$bin` that is not a drive path with at least one folder and a backslash at its
@@ -714,15 +739,18 @@ $found = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
         [pscustomobject]@{ id = $id; label = $label; created = $process.CreationDate; path = $path }
     }
 })
-foreach ($one in $found) {
+$skippedIds = @(foreach ($one in $found) {
     $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
-    if ($null -ne $now -and $now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) {
-        Stop-Process -Id $one.id -Force -ErrorAction SilentlyContinue
+    if ($null -ne $now) {
+        if ($now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) {
+            $null = Stop-Process -Id $one.id -Force -ErrorAction SilentlyContinue
+        } else { $one.id }
     }
-}
+})
+$told = @(foreach ($one in $found) { if ($skippedIds -notcontains $one.id) { $one } })
 $deadline = [DateTime]::UtcNow.AddSeconds([int]$wait)
 while ($true) {
-    $alive = @(foreach ($one in $found) {
+    $alive = @(foreach ($one in $told) {
         $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
         if ($null -ne $now -and $now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) { $one }
     })
@@ -731,8 +759,9 @@ while ($true) {
 }
 $aliveIds = @(foreach ($one in $alive) { $one.id })
 [pscustomobject]@{
-    stopped = @(foreach ($one in $found) { if ($aliveIds -notcontains $one.id) { [string]$one.label } })
+    stopped = @(foreach ($one in $told) { if ($aliveIds -notcontains $one.id) { [string]$one.label } })
     alive = @(foreach ($one in $alive) { [string]$one.label })
+    skipped = @(foreach ($one in $found) { if ($skippedIds -contains $one.id) { [string]$one.label } })
 }"#;
 
 /// Stops every guest process that runs a program from the harness's bin folder, and reports
@@ -1743,6 +1772,12 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
             }
         }
 
+        /// An answer of the stop script with these processes in its three lists.
+        fn stopped(gone: &[&str], alive: &[&str], skipped: &[&str]) -> Stopped {
+            let list = |names: &[&str]| names.iter().map(|name| String::from(*name)).collect();
+            Stopped { stopped: list(gone), alive: list(alive), skipped: list(skipped) }
+        }
+
         /// Runs the guest's part of the stop script on this machine, for the programs under
         /// `bin`, after the PowerShell text `before`. The answer goes through PowerShell's
         /// serializer and back, as an answer from the guest does, before it is read.
@@ -1803,22 +1838,23 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
             // A stop that does nothing, as when Stop-Process fails and its error is silenced:
             // the process is looked for again and reported as still running.
             let answer = stop_here(&bin, "function Stop-Process { }", 1);
-            assert_eq!(answer, Stopped { stopped: vec![], alive: vec![it.clone()] });
+            assert_eq!(answer, stopped(&[], &[&it], &[]));
             assert!(sleeper.child.try_wait().unwrap().is_none(), "the process was not stopped");
 
             // The real stop: the process is gone, and reported as gone.
             let answer = stop_here(&bin, "", STOP_WAIT_S);
-            assert_eq!(answer, Stopped { stopped: vec![it], alive: vec![] });
+            assert_eq!(answer, stopped(&[&it], &[], &[]));
             assert!(!sleeper.child.wait().unwrap().success());
 
             // Nothing is left to stop.
             let answer = stop_here(&bin, "", STOP_WAIT_S);
-            assert_eq!(answer, Stopped { stopped: vec![], alive: vec![] });
+            assert_eq!(answer, stopped(&[], &[], &[]));
         }
 
         /// Between the listing and the stop a listed process can end and its ID go to another
         /// process. So each one is read again by its ID just before it is stopped, and stopped
-        /// only if it is still the process that was listed.
+        /// only if it is still the process that was listed. One that is not is reported as
+        /// skipped, not as stopped: nothing was stopped.
         #[test]
         fn the_stop_leaves_a_process_that_is_no_longer_the_one_listed() {
             // The listing is the real one. Each later look by ID is changed as `change` says,
@@ -1848,15 +1884,23 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
                     sleeper.child.try_wait().unwrap().is_none(),
                     "{what}: the process was stopped although it was no longer the one listed"
                 );
-                // The listed process counts as gone: what holds its ID now is not it.
-                assert_eq!(answer, Stopped { stopped: vec![it], alive: vec![] }, "{what}");
+                // It is neither stopped nor still running after a stop: it was left alone.
+                assert_eq!(answer, stopped(&[], &[], &[&it]), "{what}");
             }
+
+            // A listed process that is no longer there at that read is gone, not skipped. Here
+            // every look by ID finds nothing, so the process itself is not told to stop either.
+            let mut sleeper = Sleeper::start();
+            let it = format!("sleeper.exe ({})", sleeper.child.id());
+            let answer = stop_here(&sleeper.bin(), &reused("return $null"), 1);
+            assert!(sleeper.child.try_wait().unwrap().is_none(), "nothing was stopped");
+            assert_eq!(answer, stopped(&[&it], &[], &[]));
 
             // Unchanged, the same looks let the process be stopped: the test's functions work.
             let mut sleeper = Sleeper::start();
             let it = format!("sleeper.exe ({})", sleeper.child.id());
             let answer = stop_here(&sleeper.bin(), &reused(""), STOP_WAIT_S);
-            assert_eq!(answer, Stopped { stopped: vec![it], alive: vec![] });
+            assert_eq!(answer, stopped(&[&it], &[], &[]));
             assert!(!sleeper.child.wait().unwrap().success());
         }
 
