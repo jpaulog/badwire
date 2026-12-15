@@ -691,7 +691,13 @@ pub(crate) const STOP_WAIT_S: u32 = 5;
 /// with its errors silenced, says nothing when it could not end one. So each process is looked
 /// for again, by its ID and its creation time, for at most `$wait` seconds, and the answer
 /// says which are gone and which still run, each as the string `name (id)`.
+///
+/// Processes are selected by the start of their program's path, so the first statement
+/// refuses a `$bin` that is not a drive path with at least one folder and a backslash at its
+/// end: an empty one would select every process of the machine, a drive root every one of
+/// that drive. Nothing is listed or stopped before that check.
 const STOP_INNER: &str = r#"param($bin, $wait)
+if (-not ($bin -is [string]) -or $bin -notmatch '^[A-Za-z]:\\[^\\].*\\$') { throw 'the folder whose processes are to be stopped is not a folder below a drive root, written with a backslash at its end: nothing was listed or stopped' }
 $found = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
     $path = [string]$process.ExecutablePath
     if ($path.StartsWith($bin, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -1731,15 +1737,50 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
         /// `bin`, after the PowerShell text `before`. The answer goes through PowerShell's
         /// serializer and back, as an answer from the guest does, before it is read.
         fn stop_here(bin: &str, before: &str, wait: u32) -> Stopped {
+            try_stop_here(&quote(bin), before, wait).unwrap()
+        }
+
+        /// [`stop_here`] with the folder as a PowerShell expression, and with what failed.
+        fn try_stop_here(bin: &str, before: &str, wait: u32) -> Result<Stopped, String> {
             let (params, rest) = STOP_INNER.split_once('\n').unwrap();
             let body = format!(
-                "{before}\n$answer = & {{\n{params}\n$ErrorActionPreference = 'Stop'\n{rest}\n}} {} \
-                 {wait}\n[System.Management.Automation.PSSerializer]::Deserialize(\
-                 [System.Management.Automation.PSSerializer]::Serialize($answer, 1))",
-                quote(bin)
+                "{before}\n$answer = & {{\n{params}\n$ErrorActionPreference = 'Stop'\n{rest}\n}} \
+                 {bin} {wait}\n[System.Management.Automation.PSSerializer]::Deserialize(\
+                 [System.Management.Automation.PSSerializer]::Serialize($answer, 1))"
             );
             let script = Script { name: "stop-here", body, timeout: Duration::from_secs(60) };
-            call(&WindowsPowerShell::new(), &script).unwrap()
+            call(&WindowsPowerShell::new(), &script).map_err(|error| error.to_string())
+        }
+
+        /// The script selects processes by the start of their program's path. A folder that is
+        /// empty, or a drive root, would select every process, or every one of a drive.
+        #[test]
+        fn the_stop_refuses_a_folder_that_is_none_before_it_lists_or_stops_anything() {
+            let mut sleeper = Sleeper::start();
+            // On this machine neither command may run for such a folder, whatever the script
+            // does: both are replaced. The listing fails with a word of its own, so a script
+            // that lists before it checks is told from one that refuses.
+            let harmless =
+                "function Stop-Process { }\nfunction Get-CimInstance { throw 'the listing ran' }";
+            for bad in [
+                r"''",
+                r"'C:\'",
+                r"'C:'",
+                r"'\'",
+                r"'C:\\'",
+                r"'bin\'",
+                r"'C:\bin'",
+                r"$null",
+                r"42",
+            ] {
+                let error = try_stop_here(bad, harmless, 1).unwrap_err();
+                assert!(error.contains("is not a folder below a drive root"), "{bad}: {error}");
+                assert!(!error.contains("the listing ran"), "{bad}: {error}");
+            }
+            assert!(sleeper.child.try_wait().unwrap().is_none(), "the process still runs");
+            // A real folder passes the check and comes to the listing.
+            let error = try_stop_here(&quote(&sleeper.bin()), harmless, 1).unwrap_err();
+            assert!(error.contains("the listing ran"), "{error}");
         }
 
         #[test]

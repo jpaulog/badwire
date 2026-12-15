@@ -1783,3 +1783,22 @@ Not changed, and for the owner:
 - **Spec section 2.** "Only the service opens WinDivert handles" now makes an exception for
   the one read-only handle of `badwire doctor`.
 - **Section 10.** Not touched; the install-directory control still points at section 3.
+
+## Seventh part: five corrections asked by the owner's coordinator
+
+### The stop script refuses a folder that cannot be one
+
+The guest's part of the `stop` script selects processes by the start of their program's
+path. With an empty folder argument that is every process of the machine, and since the
+review fixes the script also runs on the host, in a gate test. Its first statement now
+throws unless the argument is a string of the form `X:\folder\...\`, a drive path with at
+least one folder and a backslash at its end; nothing is listed or stopped before that. The
+harness always passes `C:\badwire-test\bin\`, so no run changes.
+
+A test runs the script on the host with an empty string, `C:\`, `C:`, `\`, `C:\\`, a
+relative folder, a folder without the backslash, `$null` and a number, and expects the
+refusal each time. In that test `Stop-Process` and `Get-CimInstance` are both replaced by
+functions, the first by one that does nothing and the second by one that throws a word of
+its own, so that neither can run for such an argument on the host whatever the script does,
+and so that a script which lists before it checks fails the test. The test's own process
+still runs afterwards.
