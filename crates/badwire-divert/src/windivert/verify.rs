@@ -804,21 +804,51 @@ mod tests {
         Symbolic,
     }
 
-    /// Makes `link` lead to the folder `target`, and says whether that worked.
-    fn link_folder(kind: FolderLink, target: &Path, link: &Path) -> bool {
+    /// Runs `command` to its end. An error names the command, how it ended and what it printed.
+    fn ran(command: &mut std::process::Command) -> Result<(), String> {
+        let shown = format!("{command:?}");
+        match command.output() {
+            Err(error) => Err(format!("{shown} could not be started: {error}")),
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(format!(
+                "{shown} ended with {}; its output: {} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        }
+    }
+
+    /// The program `name` under `System32` of the folder that `SystemRoot` names.
+    fn system32(name: &str) -> Result<PathBuf, String> {
+        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        Ok(PathBuf::from(root).join("System32").join(name))
+    }
+
+    /// Makes `link` lead to the folder `target`, or says which command failed and how.
+    fn link_folder(kind: FolderLink, target: &Path, link: &Path) -> Result<(), String> {
         match kind {
-            FolderLink::Symbolic => std::os::windows::fs::symlink_dir(target, link).is_ok(),
+            FolderLink::Symbolic => std::os::windows::fs::symlink_dir(target, link)
+                .map_err(|error| format!("symlink_dir failed: {error}")),
             FolderLink::Junction => {
-                let Some(root) = std::env::var_os("SystemRoot") else { return false };
-                let cmd = PathBuf::from(root).join("System32").join("cmd.exe");
-                let made = std::process::Command::new(cmd)
-                    .args(["/d", "/c", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .output();
-                made.is_ok_and(|made| made.status.success()) && link.is_dir()
+                let mut mklink = std::process::Command::new(system32("cmd.exe")?);
+                mklink.args(["/d", "/c", "mklink", "/J"]).arg(link).arg(target);
+                ran(&mut mklink)?;
+                if link.is_dir() { Ok(()) } else { Err(format!("{mklink:?} made no folder")) }
             }
         }
+    }
+
+    /// What a test does when it could not make what it checks with (`what`), for the reason
+    /// `why`. On a developer's machine it says so, and the test then checks nothing more.
+    /// Where the variable `CI` is set it fails: nobody reads a skip there, and with one the
+    /// gate stays green when the code the test is for is taken out.
+    fn skip_unless_ci(what: &str, why: &str) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{what}, and the variable CI is set, where this test may not be skipped: {why}"
+        );
+        eprintln!("{what}; it was not checked: {why}");
     }
 
     #[test]
@@ -844,8 +874,17 @@ mod tests {
             // The link is a folder above the files' folder, and the files' folder itself.
             let above = folder.0.join(format!("above-{kind:?}"));
             let itself = folder.0.join(format!("itself-{kind:?}"));
-            if !link_folder(kind, &real, &above) || !link_folder(kind, &x64, &itself) {
-                eprintln!("no {kind:?} link to a folder could be made here; it was not checked");
+            let made =
+                link_folder(kind, &real, &above).and_then(|()| link_folder(kind, &x64, &itself));
+            if let Err(why) = made {
+                match kind {
+                    // A junction needs no privilege: where it cannot be made, something is
+                    // wrong with the machine or with this test.
+                    FolderLink::Junction => skip_unless_ci("no junction could be made here", &why),
+                    FolderLink::Symbolic => eprintln!(
+                        "no symbolic link to a folder could be made here; it was not checked: {why}"
+                    ),
+                }
                 continue;
             }
             for given in [above.join("x64"), itself] {
@@ -893,10 +932,13 @@ mod tests {
 
         let above = folder.0.join("above");
         let itself = folder.0.join("itself");
-        if !link_folder(FolderLink::Junction, &real, &above)
-            || !link_folder(FolderLink::Junction, &x64, &itself)
-        {
-            eprintln!("no junction could be made here; only real folders were checked");
+        let made = link_folder(FolderLink::Junction, &real, &above)
+            .and_then(|()| link_folder(FolderLink::Junction, &x64, &itself));
+        if let Err(why) = made {
+            skip_unless_ci(
+                "no junction could be made here, so only real folders were looked at",
+                &why,
+            );
             return;
         }
         for (given, link) in [(above.join("x64"), &above), (itself.clone(), &itself)] {
@@ -909,17 +951,12 @@ mod tests {
     }
 
     /// Makes names in the folder `folder` case-sensitive, with `fsutil.exe` from `System32`,
-    /// and says whether that worked. It changes one attribute of that folder, which the test
+    /// or says how that failed. It changes one attribute of that folder, which the test
     /// made; Windows refuses it where the feature is not installed.
-    fn make_case_sensitive(folder: &Path) -> bool {
-        let Some(root) = std::env::var_os("SystemRoot") else { return false };
-        let fsutil = PathBuf::from(root).join("System32").join("fsutil.exe");
-        let set = std::process::Command::new(fsutil)
-            .args(["file", "setCaseSensitiveInfo"])
-            .arg(folder)
-            .arg("enable")
-            .output();
-        set.is_ok_and(|set| set.status.success())
+    fn make_case_sensitive(folder: &Path) -> Result<(), String> {
+        let mut fsutil = std::process::Command::new(system32("fsutil.exe")?);
+        fsutil.args(["file", "setCaseSensitiveInfo"]).arg(folder).arg("enable");
+        ran(&mut fsutil)
     }
 
     #[test]
@@ -927,14 +964,17 @@ mod tests {
         // Where names are case-sensitive, `wd` can be a junction to `WD` beside it. The system
         // resolves a path through it to one that differs only in the case of a letter, which
         // the comparison of the two paths lets through; the look at each folder does not.
-        // Where such a folder or a junction cannot be made, this test checks nothing, and
-        // says so.
+        //
+        // This is the only test that reaches that look through `verify`: every other link a
+        // test can make is refused by the comparison before it. So where such a folder or a
+        // junction cannot be made, the test fails if the variable `CI` is set, with the
+        // command that failed and its output; elsewhere it checks nothing, and says so.
         let signed = std::fs::read(signed_windows_file()).unwrap();
         let folder = TempFolder::new("case-junction");
         let sensitive = folder.0.join("cs");
         std::fs::create_dir(&sensitive).unwrap();
-        if !make_case_sensitive(&sensitive) {
-            eprintln!("no case-sensitive folder could be made here; nothing was checked");
+        if let Err(why) = make_case_sensitive(&sensitive) {
+            skip_unless_ci("no case-sensitive folder could be made here", &why);
             return;
         }
         let real = sensitive.join("WD");
@@ -943,8 +983,8 @@ mod tests {
             std::fs::write(real.join(file.file_name()), &signed).unwrap();
         }
         let link = sensitive.join("wd");
-        if !link_folder(FolderLink::Junction, &real, &link) {
-            eprintln!("no junction could be made here; nothing was checked");
+        if let Err(why) = link_folder(FolderLink::Junction, &real, &link) {
+            skip_unless_ci("no junction could be made in a case-sensitive folder here", &why);
             return;
         }
         // The comparison alone accepts the path: this is what it cannot see.

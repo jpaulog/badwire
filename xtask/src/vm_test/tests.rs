@@ -1109,6 +1109,13 @@ fn a_failing_switch_part_fails_the_test() {
     assert_eq!(bench.runner.count("stop"), 1, "the echo server is stopped");
     assert_eq!(step(&summary, "switch").result, StepResult::Failed);
     assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    // What the stop found is part of the step's detail, after what the part found.
+    let detail = &step(&summary, "switch").detail;
+    assert!(detail.starts_with("switch: connect: 0 of 10 attempts succeeded"), "{detail}");
+    assert!(
+        detail.ends_with("; 1 of its processes in the VM was stopped: badwire-vmtests.exe (100)"),
+        "{detail}"
+    );
 
     // An echo server that survives the stop holds its files open: the summary warns.
     let bench = Bench::healthy();
@@ -1131,6 +1138,65 @@ fn a_failing_switch_part_fails_the_test() {
         ["badwire-probe.exe (104) still runs in the VM after it was told to stop: what is \
           collected from the VM may be partial"]
     );
+    let detail = &step(&summary, "switch").detail;
+    assert!(detail.contains("; 1 of its processes in the VM still runs after it was"), "{detail}");
+}
+
+/// The stop after a switch part that did not pass says what it found in the step's detail: a
+/// process it left alone, and a stop whose answer was an error, are named nowhere else.
+#[test]
+fn the_stop_after_a_failing_switch_part_says_what_it_found() {
+    let failing = || {
+        let bench = Bench::healthy();
+        let refused = json!({
+            "counts": { "success": 0, "refused": 0, "timed_out": 10, "reset": 0, "error": 0 },
+            "success_duration_ms": null,
+        });
+        *bench.host.probes.borrow_mut() = vec![ProbeRun {
+            code: Some(0),
+            stdout: probe_document("connect", refused),
+            error: None,
+        }]
+        .into();
+        bench
+    };
+
+    // A process the stop left alone, because its ID named another process by then.
+    let bench = failing();
+    bench.runner.json(
+        "stop",
+        json!({ "stopped": [], "alive": [], "skipped": ["badwire-probe.exe (104)"] }),
+    );
+    let summary = bench.smoke();
+    let switch = step(&summary, "switch");
+    assert_eq!(switch.result, StepResult::Failed);
+    assert!(switch.detail.starts_with("switch: connect: 0 of 10 attempts"), "{}", switch.detail);
+    assert!(
+        switch.detail.ends_with(
+            "; none of its processes in the VM was stopped; 1 was not told to stop, because \
+             just before the stop the process with that ID did not have the creation time and \
+             program path listed: badwire-probe.exe (104)"
+        ),
+        "{}",
+        switch.detail
+    );
+    // The test's own message is the part's, without the stop.
+    let message = smoke_test(&summary).message.as_deref().unwrap();
+    assert!(!message.contains("told to stop"), "{message}");
+
+    // A stop whose answer is an error: the run goes on, and the step says so.
+    let bench = failing();
+    bench.runner.set("stop", vec![Answer::Throw("Access is denied.")]);
+    let summary = bench.smoke();
+    let switch = step(&summary, "switch");
+    assert_eq!(switch.result, StepResult::Failed);
+    assert!(
+        switch.detail.contains("; stopping the processes in the VM failed: "),
+        "{}",
+        switch.detail
+    );
+    assert!(switch.detail.contains("Access is denied."), "{}", switch.detail);
+    assert!(step(&summary, "collect").result == StepResult::Ok, "the run went on");
 }
 
 #[test]

@@ -462,13 +462,25 @@ mod tests {
     /// PowerShell started with that path fails, and then that the runner's child does not:
     /// since a process cannot change its own environment in safe code, the runner is run in a
     /// second process of this test program, started with the path in its environment.
+    ///
+    /// The two programs it starts are started with `Command::output`, without a limit of their
+    /// own: [`run`] cannot start them, since it takes the variable out of the environment that
+    /// both need it in. The limit the test runner sets for a test is what bounds them.
     #[cfg(windows)]
     #[test]
     fn a_module_path_that_breaks_windows_powershell_does_not_reach_it() {
+        /// Removes the folder when the test ends, also when an assertion fails.
+        struct Removed(PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let folder =
             std::env::temp_dir().join(format!("badwire-doctor-modules-{}", std::process::id()));
-        let module = folder.join("Microsoft.PowerShell.Security");
         let _ = std::fs::remove_dir_all(&folder);
+        let _removed = Removed(folder.clone());
+        let module = folder.join("Microsoft.PowerShell.Security");
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(
             module.join("Microsoft.PowerShell.Security.psd1"),
@@ -506,7 +518,6 @@ mod tests {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        let _ = std::fs::remove_dir_all(&folder);
         let printed = String::from_utf8_lossy(&again.stdout);
         let complained = String::from_utf8_lossy(&again.stderr);
         assert!(again.status.success(), "{printed}\n{complained}");

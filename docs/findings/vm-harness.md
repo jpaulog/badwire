@@ -2485,3 +2485,55 @@ runner, with the module path in that process's environment. It needs no PowerShe
 the folder made by the test breaks Windows PowerShell there as it does here (the test fails
 and says so if it does not), and that no folder above the runner's temporary folder is a
 reparse point, which the tests of `verify` added in the eighth part assume.
+
+### What the closing review changed, and open points for the owner
+
+Tests, one message and these notes. What `verify`, `load`, doctor and T-DRV-1 do did not
+change.
+
+- **A skip of the walk's test cannot hide on CI.** The look at every folder on the path is
+  reached through `verify` in one test only, the junction that differs from its target in
+  letter case: every other link a test can make is refused by the comparison first. That
+  test returned early, and passed, where `fsutil.exe file setCaseSensitiveInfo` or
+  `mklink /J` failed; there the gate stayed green with the call to the walk taken out. Now,
+  where the variable `CI` is set, the test fails instead, with the command that failed, how
+  it ended and what it printed; without `CI` it prints that and checks nothing, as before.
+  The same holds for the junctions of the two other tests of the path checks; a symbolic
+  link, which needs a privilege, stays optional everywhere. No other way to reach the walk
+  through `verify` was found that stays inside the test's folder: a path that resolves to
+  itself and still leads through a link needs names that differ only in case.
+  **Not known:** whether the Windows runner of CI can make a case-sensitive folder. If it
+  cannot, this test fails there from now on, and the walk has no end-to-end test on CI until
+  the owner decides how to give it one.
+- **The module-path test removes its folder.** The folder it makes under the temporary
+  folder is removed by a guard when the test ends, also when an assertion fails. Its two
+  programs are still started without a limit of their own: the crate's runner cannot start
+  them, because it removes the variable that both need in their environment. The test
+  runner's limit for a test bounds them.
+- **The stop after a failing switch part says what it found.** The harness stops its
+  processes in the guest when the switch part of T-SMOKE-1 did not pass, and threw away what
+  the stop answered, so a process the stop left alone, and a stop that failed, were named
+  nowhere. The answer's message is now appended to the detail of the `switch` step, as the
+  other caller appends it to its reason. A process that still runs was, and is, a warning of
+  the run as well.
+
+Open points:
+
+- **A reparse point that is no link is refused too.** `verify` refuses every folder on the
+  path that has the reparse-point attribute, whatever its tag. That probably includes
+  folders kept by a cloud provider, such as OneDrive with Files On-Demand, so badwire
+  installed under such a folder would not load WinDivert. It fails closed. It is
+  unconfirmed in both directions: no such folder was tried, and Windows can hide a
+  placeholder's attribute from a program that has not asked to see it.
+- **`is_drive_path` looks at three characters.** The rule for `--badwire` in
+  `badwire-vmtests` checks the drive letter, the colon and the backslash and nothing after
+  them. It accepts `C:\..\x`, a device name and the syntax of a named stream. That is
+  harmless here: the harness passes one fixed path, and the rule only keeps a relative path
+  from being looked for in the current directory or on `PATH`. It is no check of a path
+  that comes from elsewhere.
+- **A stop whose answer cannot be read gives no warning.** When the guest's stop script
+  fails, or its answer is partial or malformed (a missing list, for one), the harness
+  reports "stopping the processes in the VM failed" in the step's detail or the run's
+  reason and goes on to the collection. Processes may still run then, and no warning says
+  that what is collected may be partial: that warning is made only from an answer that
+  could be read.

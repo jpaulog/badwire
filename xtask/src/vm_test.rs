@@ -1446,15 +1446,19 @@ impl Run<'_> {
     fn switch_part(&mut self) -> Result<(), Halt> {
         let since = self.host.now();
         let part = self.switch_part_inner(since)?;
+        let mut detail = part.message.clone();
         if part.result != TestResult::Passed {
             // The echo server may still run and hold its files open; collect needs them closed.
-            if let Err(reason) = self.stop_guest_processes() {
-                return Err(self.fail("switch", since, reason, Halt::Unresponsive));
+            // What the stop found goes into the step's detail: a process it left alone, or a
+            // stop that failed, is named nowhere else.
+            match self.stop_guest_processes() {
+                Ok(stopped) => detail = format!("{detail}; {stopped}"),
+                Err(reason) => return Err(self.fail("switch", since, reason, Halt::Unresponsive)),
             }
         }
         let result =
             if part.result == TestResult::Passed { StepResult::Ok } else { StepResult::Failed };
-        self.step("switch", since, result, part.message.clone());
+        self.step("switch", since, result, detail);
         self.switch =
             Some(Part { duration_s: self.host.now().saturating_sub(since).as_secs_f64(), ..part });
         Ok(())
