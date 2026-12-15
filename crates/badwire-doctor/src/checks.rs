@@ -431,6 +431,22 @@ fn loaded_driver<H: Host>(
                 ),
             )
         }
+        VersionRead::OpenFailed(error) if error == Win32Error::DRIVER_FAILED_PRIOR_UNLOAD => {
+            Check::new(
+                LOADED_DRIVER,
+                Status::Warning,
+                format!(
+                    "a WinDivert driver is loaded that WinDivert {expected} cannot use, so its \
+                     version could not be read (WinDivertOpen: {error}): another tool loaded a \
+                     different driver, older than 2.0 or not WinDivert's"
+                ),
+                details(
+                    "running",
+                    false,
+                    json!({ "incompatible": true, "open_error": error_info(error) }),
+                ),
+            )
+        }
         VersionRead::OpenFailed(error) => Check::new(
             LOADED_DRIVER,
             Status::Error,

@@ -17,7 +17,12 @@ allow-unwrap-in-tests = true
 # means a renamed function would no longer be found, silently; the three `#[expect]`s are what
 # then fail the gate on Windows, since an expectation that nothing fulfils is a warning.
 # A new function that loads the library must be added to this list, under both paths.
+#
+# `badwire_doctor::run` runs doctor's checks on the real machine: elevated it runs CiTool, and
+# when a WinDivert driver already runs it loads the library. Its one caller is `badwire doctor`
+# (`crates/badwire-cli/src/main.rs`); a test or a tool of the gate must not become a second.
 disallowed-methods = [
+    { path = "badwire_doctor::run", reason = "it runs doctor's checks on the real machine, which loads WinDivert.dll when a driver already runs: only `badwire doctor` calls it (AGENTS.md, Safety rules)", allow-invalid = true },
     { path = "badwire_divert::windivert::WinDivert::load", reason = "it loads WinDivert.dll, the step before a kernel driver load: only inside the test VM or in the service (AGENTS.md, Safety rules)", allow-invalid = true },
     { path = "badwire_divert::windivert::sys::WinDivert::load", reason = "it loads WinDivert.dll, the step before a kernel driver load: only inside the test VM or in the service (AGENTS.md, Safety rules)", allow-invalid = true },
     { path = "badwire_divert::windivert::WinDivert::load_unpinned", reason = "it loads a WinDivert.dll, the step before a kernel driver load: only inside the test VM or in the service (AGENTS.md, Safety rules)", allow-invalid = true },

@@ -78,6 +78,11 @@ impl Win32Error {
     /// security software refuses the driver.
     pub const DRIVER_BLOCKED: Self = Self(1275);
 
+    /// `ERROR_DRIVER_FAILED_PRIOR_UNLOAD` (654): what `WinDivertOpen` of WinDivert 2.2 reports
+    /// when the driver that is loaded is not one it can use: its answer to the first control
+    /// call does not carry the driver's mark, or names a major version below 2.
+    pub const DRIVER_FAILED_PRIOR_UNLOAD: Self = Self(654);
+
     /// `ERROR_SERVICE_DOES_NOT_EXIST` (1060): what `WinDivertOpen` reports with
     /// `WINDIVERT_FLAG_NO_INSTALL` when no WinDivert driver is loaded.
     pub const SERVICE_DOES_NOT_EXIST: Self = Self(1060);

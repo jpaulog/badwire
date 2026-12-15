@@ -63,6 +63,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
 
 /// Runs the checks, prints them and returns the exit code of the verdict.
 #[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is `badwire doctor` itself, the one caller of the checks on the real machine; \
+              they read, and reach WinDivert only when its driver already runs (clippy.toml)"
+)]
 fn doctor(json: bool) -> ExitCode {
     let report = badwire_doctor::run();
     if json {

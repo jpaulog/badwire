@@ -461,6 +461,29 @@ fn a_driver_that_stops_between_the_look_and_the_open_is_reported_gone_and_not_in
 }
 
 #[test]
+fn a_loaded_driver_that_the_library_cannot_use_is_the_warning_for_another_version() {
+    // WinDivertOpen of 2.2 refuses a driver whose version it cannot use (older than 2.0, or
+    // not WinDivert's) with error 654, so its version is never read.
+    let version = VersionRead::OpenFailed(Win32Error::DRIVER_FAILED_PRIOR_UNLOAD);
+    let mut host = Fake { service: sc_state(4, "RUNNING"), version, ..Fake::healthy() };
+    let report = run(&mut host);
+    let loaded = report.check(LOADED_DRIVER).unwrap();
+    assert_eq!(loaded.status, Status::Warning, "{}", loaded.message);
+    assert!(
+        loaded.message.contains("another tool loaded a different driver"),
+        "{}",
+        loaded.message
+    );
+    assert!(loaded.message.contains("ERROR_DRIVER_FAILED_PRIOR_UNLOAD"), "{}", loaded.message);
+    assert_eq!(loaded.details["state"], "running");
+    assert_eq!(loaded.details["opened"], false);
+    assert_eq!(loaded.details["incompatible"], true);
+    assert_eq!(loaded.details["open_error"]["code"], 654);
+    assert_eq!(loaded.details["version"], Value::Null);
+    assert_eq!(report.verdict, Verdict::Warning);
+}
+
+#[test]
 fn a_failed_load_open_read_or_close_is_an_error_with_its_code() {
     let cases = [
         (VersionRead::NotLoaded(String::from("refused")), "could not be loaded", false),

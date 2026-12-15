@@ -131,10 +131,13 @@ pub fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<(ExitStatus,
 }
 
 /// The output of a program as text. Output that starts with the UTF-16 byte order mark (FF FE)
-/// is read as UTF-16; anything else as UTF-8, where a byte that is not UTF-8 becomes U+FFFD.
-/// A byte order mark is left out.
+/// is read as UTF-16, and so is output whose second byte is zero while its first is not, which
+/// is UTF-16 without the mark that starts with a character below U+0100. Anything else is read
+/// as UTF-8, where a byte that is not UTF-8 becomes U+FFFD. A byte order mark is left out.
 pub fn text(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+    let unmarked = matches!(bytes, [first, 0, ..] if *first != 0);
+    let utf16 = bytes.strip_prefix(&[0xFF, 0xFE]).or(if unmarked { Some(bytes) } else { None });
+    if let Some(rest) = utf16 {
         let units: Vec<u16> =
             rest.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         return String::from_utf16_lossy(&units);
@@ -256,6 +259,10 @@ mod tests {
         assert_eq!(text(b"{\"a\":1}"), "{\"a\":1}");
         assert_eq!(text(b"\xEF\xBB\xBF{}"), "{}");
         assert_eq!(text(b"\xFF\xFE{\x00}\x00"), "{}");
+        // UTF-16 without its mark is told by the zero byte after a first character below
+        // U+0100, which UTF-8 text of a program never has there.
+        assert_eq!(text(b"{\x00\"\x00a\x00\"\x00}\x00"), "{\"a\"}");
+        assert_eq!(text(b"\x00{"), "\u{0}{", "a zero byte first is not that");
         // An odd last byte of UTF-16 is dropped, and a byte that is not UTF-8 is replaced.
         assert_eq!(text(b"\xFF\xFEa\x00b"), "a");
         assert_eq!(text(b"a\xFFb"), "a\u{fffd}b");

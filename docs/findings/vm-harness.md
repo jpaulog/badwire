@@ -1341,7 +1341,10 @@ says what was built, how, and what is unverified; it holds no result of a run.
   that does not exist, and the Event Log query on
   `Microsoft-Windows-CodeIntegrity/Operational` and on a log name that does not exist.
 - **`badwire-cli`** parses `doctor`, `--json` and `--help`, and refuses everything else with
-  exit code 2. It stays a stub outside Windows.
+  exit code 2. It stays a stub outside Windows. Its call of `badwire_doctor::run` is the only
+  one: the function is in clippy's `disallowed-methods`, like the loader, so a test or tool
+  of the gate that called it would fail clippy. On an elevated CI runner it would run CiTool,
+  and beside a running driver it would load the library.
 - **`badwire-divert`**: `OpenFlags::NO_INSTALL` (0x0010), `OpenFlags::with` and `contains`,
   `WinDivert::open_existing`, which is `open` with that flag always set, and
   `Win32Error::SERVICE_DOES_NOT_EXIST` (1060). No `unsafe` block was added or changed:
@@ -1394,6 +1397,16 @@ What remains:
   ("other WinDivert users") is the later check that would see it.
 - **A service that is registered and stopped** is a warning, and nothing is opened: an open
   without the flag would start it, and with the flag it would fail.
+- **"Another tool loaded a different one"** (section 3) has two forms. A 2.x driver of
+  another minor version answers the open, and doctor reads and reports its version. A driver
+  that the 2.2 library cannot use (its first control call returns no WinDivert mark, or a
+  major version below 2) makes `WinDivertOpen` fail with error 654,
+  `ERROR_DRIVER_FAILED_PRIOR_UNLOAD` (read in the same source file); doctor reports that as
+  the same warning, without a version. Neither form has run.
+- **CiTool's output is read as bytes.** `policy-report.ps1`, which read it in the VM, let
+  .NET decode it. Doctor takes UTF-16 by its byte order mark or by a zero second byte, and
+  anything else as UTF-8, so plain ASCII JSON in any code page reads the same. Output in
+  another form would be the error "could not be read", never a guessed mode.
 - **`badwire.exe` now holds the code that loads `WinDivert.dll`.** It runs only when a
   service named `WinDivert` is RUNNING, the process is elevated and the two pinned files lie
   beside the executable. On a development host none of the three holds as a rule, and the
