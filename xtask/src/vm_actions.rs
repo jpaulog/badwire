@@ -818,8 +818,9 @@ mod tests {
         /// `-InformationVariable` (any prefix, their aliases, a leading `+`), or of `-Variable`
         /// of `Tee-Object` (`tee`, any prefix). A name that is not a constant there, any
         /// `Set-Variable` or `New-Variable` (`sv`, `nv`, `set`), or any string in the script
-        /// that starts with `Variable:` (a path on the Variable: drive, which `New-Item`,
-        /// `Set-Item`, `Copy-Item` or `Set-Location` could use to set any variable) makes no
+        /// that contains `Variable:` (a path on the Variable: drive, plain or
+        /// provider-qualified, which `New-Item`, `Set-Item`, `Copy-Item` or `Set-Location`
+        /// could use to set any variable) makes no
         /// variable a VM session. The automatic variables `$_`, `$PSItem` and `$input` are
         /// never VM sessions. Anything else, such as `Invoke-Command` with no target or a
         /// session from `Get-PSSession`, runs on the host.
@@ -898,10 +899,11 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
 foreach ($command in $commands) {{
     if (@('New-Alias', 'Set-Alias', 'Import-Alias', 'nal', 'sal', 'ipal') -contains $command.GetCommandName()) {{ $shadows.Add($command.Extent.Text) }}
 }}
-# A path on the Variable: drive, given to any cmdlet, can set any variable.
+# A path on the Variable: drive, given to any cmdlet, can set any variable; so can a
+# provider-qualified one (`Microsoft.PowerShell.Core\Variable::s`).
 $stringTypes = @([System.Management.Automation.Language.StringConstantExpressionAst], [System.Management.Automation.Language.ExpandableStringExpressionAst])
 foreach ($node in @($ast.FindAll({{ param($n) $n -is $stringTypes[0] -or $n -is $stringTypes[1] }}, $true))) {{
-    if ($node.Value.TrimStart().StartsWith('variable:', [System.StringComparison]::OrdinalIgnoreCase)) {{ $state.unknown = $true }}
+    if ($node.Value.IndexOf('variable:', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{ $state.unknown = $true }}
 }}
 $bind = {{
     param($name, $good)
@@ -1064,6 +1066,7 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "$t = Get-PSSession; Copy-Item Variable:\\t Variable:\\s",
                 "Set-Item 'Variable:/s' (Get-PSSession)",
                 "Set-Location Variable:; Set-Item s (Get-PSSession)",
+                "Set-Item Microsoft.PowerShell.Core\\Variable::s (Get-PSSession)",
                 // `set` is an alias of Set-Variable.
                 "set s (Get-PSSession)",
                 // Tee-Object sets the variable its -Variable names.

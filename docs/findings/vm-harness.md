@@ -420,8 +420,8 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     `S-1-16-16384` (System), counts as elevated; `S-1-16-8192` (Medium) does not. The SID is
     matched, not the label's name, which Windows translates; and membership of Administrators
     is not used, since a filtered administrator token lists that group too (deny-only). Output
-    with no label, or with two, is an error, and so is a `whoami` that does not answer within
-    30 s; then `elevated` is `null` and the reason is on `badwire-vmtests`'s stderr
+    with no label, or with two, is an error, and so is a `whoami` that does not exit within
+    30 s, or whose output does not end 5 s after that (decision 25); then `elevated` is `null` and the reason is on `badwire-vmtests`'s stderr
     (`vm/vmtests.stderr.txt`). Adding the field keeps `results.json` at `schema_version` 1
     (adding a field does not raise it); a document without it reads as `null`. Tier 1 tests
     cover the parser (an elevated, a filtered, a System and a Medium Plus token, and malformed
@@ -634,8 +634,9 @@ Firewall design (the spec is silent):
   value of `-OutVariable`, `-PipelineVariable`, `-ErrorVariable`, `-WarningVariable` or
   `-InformationVariable` (any prefix, the aliases `ov`, `pv`, `ev`, `wv`, `iv`, a leading
   `+`), or of `Tee-Object -Variable` (`tee`, any prefix); a name there that is not a
-  constant, any `Set-Variable`/`New-Variable` (`sv`, `nv`, `set`), or any string that starts
-  with `Variable:` (a path on the Variable: drive, as `New-Item -Path Variable:\s`,
+  constant, any `Set-Variable`/`New-Variable` (`sv`, `nv`, `set`), or any string that
+  contains `Variable:` (a path on the Variable: drive, plain or provider-qualified as
+  `Microsoft.PowerShell.Core\Variable::s`, as `New-Item -Path Variable:\s`,
   `Copy-Item Variable:\t Variable:\s`, `Set-Item Variable:\s` or `Set-Location Variable:`
   would use) makes no variable a VM session. The automatic variables `$_`, `$PSItem` and
   `$input` are never VM sessions. A redirection to a file (`>`, `>>`, `2>`, `*>`) outside such
@@ -655,7 +656,9 @@ Firewall design (the spec is silent):
   session used as `$global:s`, and a host-level redirection. The controls added after 972425b
   (the `Variable:` paths, `set`, `Tee-Object -Variable`, the automatic variables, and the
   functions and aliases named like a checked command) were each seen to pass the earlier
-  version, all 25 of them, before the fix. What it does not check: .NET method calls such as
+  version, all 25 of them, before the fix; the provider-qualified path, added last, passed
+  the first form of the new rule (a string that starts with `Variable:`) before it became
+  "contains". What it does not check: .NET method calls such as
   `[IO.File]::Delete(...)` or `$process.Kill()`, which are not cmdlets; a variable set by
   other means (`$ExecutionContext.SessionState.PSVariable`, `Invoke-Expression`, a splatted
   `-OutVariable` or `-Variable`, a `Variable:` path built at run time); a function or alias
