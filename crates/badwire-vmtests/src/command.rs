@@ -115,7 +115,7 @@ pub(crate) fn run_system32(
 
 /// How long the output may still take to end after the program exited, beyond its time limit.
 /// Without it, a program that exits just before the limit could be reported as giving no output.
-const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const OUTPUT_GRACE: Duration = Duration::from_secs(5);
 
 /// Until when the output is waited for, once the program exited by `deadline`.
 fn output_deadline(deadline: Instant) -> Instant {

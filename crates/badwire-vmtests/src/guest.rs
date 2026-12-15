@@ -285,6 +285,7 @@ mod tests {
         implemented: true,
         parts: Parts::Guest,
         loads_driver: true,
+        time_limit: catalog::PLANNED_TIME_LIMIT,
     };
 
     #[test]

@@ -13,7 +13,8 @@
 //!    Authenticode). Unless it passes, nothing is loaded. The driver file needs a valid
 //!    signature; the official library carries none and passes on its pin, which the evidence
 //!    records. The signer of both files is recorded from `Get-AuthenticodeSignature`, as
-//!    evidence only.
+//!    evidence only, before the verification: nothing slow sits between the verification and
+//!    the load.
 //! 3. **Open.** The library is loaded and a handle opened on the NETWORK layer with the filter
 //!    `false`, priority 0 and the SNIFF flag, which diverts nothing. A failure is recorded with
 //!    its Win32 code and text; 1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
@@ -22,7 +23,8 @@
 //! 5. **Afterwards.** The driver service is stopped and removed with `sc.exe` (`query`, `stop`,
 //!    `delete`), never by opening WinDivert again, which would install it again. A start that
 //!    failed leaves the service registered, so it is removed then too. Every state seen is
-//!    recorded, and the wait for the service to go has a bound.
+//!    recorded. The service, and after it its registry key, are looked at every 500 ms until
+//!    they are gone or 30 s have passed on the clock.
 //!
 //! The test passes only if the files are the pinned ones and the driver file's signature is
 //! valid, the handle opened, both version numbers were read, the handle closed, and the service is gone
@@ -50,7 +52,7 @@ use badwire_divert::windivert::{
 };
 use serde::Serialize;
 
-use crate::command::run_system32;
+use crate::command::{OUTPUT_GRACE, run_system32};
 use crate::guest::InTestVm;
 use crate::registry::Presence;
 use crate::report::{TestReport, TestResult};
@@ -79,18 +81,37 @@ const SERVICE_DOES_NOT_EXIST: i32 = 1060;
 /// `ERROR_SERVICE_MARKED_FOR_DELETE`: what `sc.exe delete` exits with when it already is.
 const SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 
-/// The pause between two looks at the service while it goes.
+/// The pause between two looks at the service, or at its registry key, while it goes.
 const POLL: Duration = Duration::from_millis(500);
 
-/// How many times the service is looked at before the test gives up: 30 s in all.
-const POLLS: u32 = 60;
+/// How long the service and its registry key are waited for, on the clock, before the test
+/// gives up. The look and the command that are under way when it passes still finish.
+const GONE_WAIT: Duration = Duration::from_secs(30);
 
-/// How long one `sc.exe` call may take.
-const SC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one `sc.exe` call may take. It answers in well under a second.
+const SC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long `Get-AuthenticodeSignature` may take for the two files. It may build a certificate
 /// chain over the network.
-const SIGNERS_TIMEOUT: Duration = Duration::from_secs(90);
+const SIGNERS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// An allowance for what has no limit of its own and is quick: reading and hashing two small
+/// files, `WinVerifyTrust` without the network, the registry, writing the evidence.
+const LOCAL_WORK: Duration = Duration::from_secs(30);
+
+/// The longest the test can take outside `WinDivert.dll`: two `sc.exe` calls before, the
+/// signers, the wait for the service with the look and the command under way when it ends,
+/// and [`LOCAL_WORK`]. Each program gets [`OUTPUT_GRACE`] after its own limit. The load, the
+/// open and the close have no limit of their own: the harness stops the test when the time
+/// limit in the catalog passes, which is this and some minutes more.
+pub const WORST_CASE_OUTSIDE_THE_DRIVER: Duration = Duration::from_secs(
+    2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
+        + SIGNERS_TIMEOUT.as_secs()
+        + OUTPUT_GRACE.as_secs()
+        + GONE_WAIT.as_secs()
+        + 2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
+        + LOCAL_WORK.as_secs(),
+);
 
 /// Windows PowerShell, under `System32`.
 const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
@@ -334,8 +355,11 @@ pub(crate) struct Cleanup {
     stop_sent: bool,
     delete_sent: bool,
     registry_key_after: Option<KeyState>,
+    /// How many times the registry key was looked at: more than once when it outlived the
+    /// service.
+    registry_key_looks: u32,
     outcome: Outcome,
-    /// How long the service was waited for, in milliseconds.
+    /// How long the service and its registry key were waited for, in milliseconds.
     waited_ms: u64,
 }
 
@@ -606,6 +630,18 @@ fn load_and_open<M: Machine>(
     }
     save(machine, evidence);
 
+    // The signers, as evidence: nothing below depends on them. They come before the
+    // verification, because PowerShell takes seconds and nothing slow may sit between the
+    // verification and the load.
+    evidence.signers = Some(match machine.signers(folder) {
+        Ok(files) => Signers { collected: true, files: Some(files), problem: None },
+        Err(problem) => {
+            evidence.warnings.push(format!("the signers were not collected: {problem}"));
+            Signers { collected: false, files: None, problem: Some(problem) }
+        }
+    });
+    save(machine, evidence);
+
     let verified = machine.verify(folder);
     let elapsed_ms = machine.elapsed_ms();
     evidence.verification = Some(match &verified {
@@ -629,16 +665,6 @@ fn load_and_open<M: Machine>(
             detail: Some(error.to_string()),
             elapsed_ms,
         },
-    });
-    save(machine, evidence);
-
-    // The signers, as evidence: nothing below depends on them.
-    evidence.signers = Some(match machine.signers(folder) {
-        Ok(files) => Signers { collected: true, files: Some(files), problem: None },
-        Err(problem) => {
-            evidence.warnings.push(format!("the signers were not collected: {problem}"));
-            Signers { collected: false, files: None, problem: Some(problem) }
-        }
     });
     save(machine, evidence);
 
@@ -736,34 +762,39 @@ fn load_and_open<M: Machine>(
     evidence.close = Some(Call::of(closed, machine.elapsed_ms()));
 }
 
-/// Step 5: stops and deletes the service with `sc.exe` and waits, with a bound, until it is
-/// gone. WinDivert is never opened here: that would install the service again.
+/// Step 5: stops and deletes the service with `sc.exe` and waits until it is gone, and its
+/// registry key with it, for at most [`GONE_WAIT`] on the clock. WinDivert is never opened
+/// here: that would install the service again.
 fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict: &mut Verdict) {
     let started_ms = machine.elapsed_ms();
+    let deadline_ms =
+        started_ms.saturating_add(u64::try_from(GONE_WAIT.as_millis()).unwrap_or(u64::MAX));
     let mut cleanup = Cleanup {
         commands: Vec::new(),
         stop_sent: false,
         delete_sent: false,
         registry_key_after: None,
+        registry_key_looks: 0,
         outcome: Outcome::Unknown,
         waited_ms: 0,
     };
     let mut marked = false;
-    let mut last: Option<ScCall> = None;
     let mut unreadable: Option<String> = None;
-    for attempt in 0..=POLLS {
+    let last = loop {
         let query = sc(machine, "query");
-        let same = last.as_ref().is_some_and(|earlier| {
-            (earlier.exit_code, earlier.state_code, &earlier.problem)
-                == (query.exit_code, query.state_code, &query.problem)
-        });
         match cleanup.commands.last_mut() {
-            Some(previous) if same && previous.command == query.command => previous.repeated += 1,
+            // The same answer to the same command as the entry before: counted, not listed.
+            Some(previous)
+                if previous.command == query.command
+                    && (previous.exit_code, previous.state_code, &previous.problem)
+                        == (query.exit_code, query.state_code, &query.problem) =>
+            {
+                previous.repeated += 1;
+            }
             _ => cleanup.commands.push(query.clone()),
         }
-        last = Some(query.clone());
         match (query.exit_code, query.state_code) {
-            (Some(SERVICE_DOES_NOT_EXIST), _) => break,
+            (Some(SERVICE_DOES_NOT_EXIST), _) => break query,
             // Stopped: delete it, once. A start that failed leaves it like this.
             (Some(0), Some(1)) if !cleanup.delete_sent => {
                 cleanup.delete_sent = true;
@@ -788,17 +819,26 @@ fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict:
                         exit_text(query.exit_code)
                     )
                 }));
-                break;
+                break query;
             }
         }
-        if attempt < POLLS {
-            machine.sleep(POLL);
+        // The bound is time on the clock, whatever the calls above took.
+        if machine.elapsed_ms() >= deadline_ms {
+            break query;
         }
+        machine.sleep(POLL);
+    };
+    let gone = last.exit_code == Some(SERVICE_DOES_NOT_EXIST);
+    // The registry key of a service that is gone may take a moment longer: it is waited for
+    // within the same bound.
+    let mut key = machine.service_key();
+    cleanup.registry_key_looks = 1;
+    while gone && key.exists != Some(false) && machine.elapsed_ms() < deadline_ms {
+        machine.sleep(POLL);
+        key = machine.service_key();
+        cleanup.registry_key_looks += 1;
     }
     cleanup.waited_ms = machine.elapsed_ms().saturating_sub(started_ms);
-    let key = machine.service_key();
-    let last = last.unwrap_or_else(|| sc(machine, "query"));
-    let gone = last.exit_code == Some(SERVICE_DOES_NOT_EXIST);
     cleanup.outcome = match (&unreadable, gone, key.exists) {
         (Some(_), _, _) => Outcome::Unknown,
         (None, true, Some(false)) => Outcome::Gone,
@@ -825,8 +865,8 @@ fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict:
             format!(
                 "sc.exe no longer lists the service {SERVICE}, but its registry key {}",
                 match &key.problem {
-                    Some(problem) => format!("could not be read: {problem}"),
-                    None => String::from("is still there"),
+                    Some(problem) => format!("could not be read after {waited} s: {problem}"),
+                    None => format!("is still there after {waited} s"),
                 }
             ),
         ),

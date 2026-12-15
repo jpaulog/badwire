@@ -20,6 +20,7 @@ static DRIVER_TEST: Entry = Entry {
     implemented: true,
     parts: Parts::Guest,
     loads_driver: true,
+    time_limit: Duration::from_secs(5 * 60),
 };
 
 fn driver_plan() -> Plan {
@@ -271,6 +272,61 @@ fn a_failure_reported_for_a_test_that_is_not_built_fails_the_run() {
     );
     // The VM is restored at the end all the same.
     assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+}
+
+#[test]
+fn the_tests_may_run_for_the_sum_of_their_limits_and_no_longer_than_their_suite() {
+    let plan = |suite: Option<Suite>, filter: Option<&str>| Plan {
+        suite,
+        filter: filter.map(str::to_owned),
+        selection: catalog::select(suite, filter).unwrap(),
+    };
+    let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+    // The smoke suite keeps its 15 minutes: its one test has 15, and the suite caps the sum.
+    assert_eq!(tests_timeout(&plan(Some(Suite::Smoke), None)), minutes(15));
+    // T-DRV-1 alone: its 6 minutes and the minute for badwire-vmtests itself, not the 4 hours
+    // a run with only --filter had.
+    assert_eq!(tests_timeout(&plan(None, Some("T-DRV-1"))), minutes(6 + 1));
+    assert_eq!(tests_timeout(&plan(None, Some("T-SMOKE-1"))), minutes(15 + 1));
+    // The full suite: the two built tests, not the 4 hours of the suite. Tests that are not
+    // built do not run and add nothing.
+    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 6 + 1));
+    assert_eq!(tests_timeout(&driver_plan()), minutes(5 + 1));
+    // A suite's limit still caps a sum that is longer.
+    let mut long = driver_plan();
+    long.suite = Some(Suite::Smoke);
+    long.selection.run = vec![&DRIVER_TEST; 4];
+    assert_eq!(tests_timeout(&long), suite_timeout(Some(Suite::Smoke)));
+}
+
+#[test]
+fn a_driver_test_that_hangs_is_stopped_at_its_limit_and_the_vm_is_restored() {
+    // The test never ends, as a WinDivertOpen that does not return would have it, and so
+    // `badwire-vmtests` writes no results.
+    let bench = driver_bench();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.set("poll", vec![Answer::Json(json!({ "alive": true, "exit_code": null }))]);
+    let summary = run_driver(&bench);
+    assert!(!summary.passed());
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(
+            "the process did not finish within 360 s; 1 of its processes in the VM were stopped"
+        ),
+        "{reason}"
+    );
+    assert_eq!(step(&summary, "run").result, StepResult::Failed);
+    assert!(step(&summary, "run").duration_s >= 360.0);
+    assert!(step(&summary, "run").duration_s < 400.0, "{}", step(&summary, "run").duration_s);
+    // The guest still answers: its processes are stopped, the second policy report is taken
+    // and the evidence is collected, and then the VM is restored as after every driver run.
+    assert_eq!(bench.runner.count("stop"), 1);
+    assert_eq!(step(&summary, "policy-after").result, StepResult::Ok);
+    assert_eq!(bench.runner.count("collect"), 1);
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+    assert_eq!(bench.runner.count("restore"), 2);
+    let test = driver_test(&summary);
+    assert_eq!(test.result, TestResult::Error, "{:?}", test.message);
 }
 
 #[test]

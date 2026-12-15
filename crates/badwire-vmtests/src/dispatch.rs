@@ -98,6 +98,7 @@ mod tests {
         implemented: false,
         parts: Parts::Guest,
         loads_driver: true,
+        time_limit: catalog::PLANNED_TIME_LIMIT,
     };
 
     /// A command line whose paths lead nowhere.

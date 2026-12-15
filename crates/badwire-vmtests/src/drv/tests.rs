@@ -36,6 +36,11 @@ struct State {
     stop_refused: bool,
     /// The driver unloads and its service goes when the handle is closed.
     unloads_on_close: bool,
+    /// How long each `sc.exe` call takes, on the fake's clock.
+    sc_takes_ms: u64,
+    /// How many looks at the registry after the load still find the key of a service that is
+    /// gone.
+    key_lingers: u32,
     /// `sc.exe` cannot be run, before the load and after it.
     sc_problem_before: Option<String>,
     sc_problem_after: Option<String>,
@@ -77,6 +82,8 @@ impl State {
             pending: 0,
             stop_refused: false,
             unloads_on_close: false,
+            sc_takes_ms: 0,
+            key_lingers: 0,
             sc_problem_before: None,
             sc_problem_after: None,
             query_exit: None,
@@ -263,6 +270,7 @@ impl<'m> Machine for &'m Fake {
     fn sc(&mut self, args: &[&str]) -> Result<Tool, String> {
         let mut state = self.0.borrow_mut();
         state.log.push(format!("sc {}", args.join(" ")));
+        state.clock_ms += state.sc_takes_ms;
         assert_eq!(args.len(), 2, "{args:?}");
         assert_eq!(args[1], SERVICE);
         let problem = if state.loaded { &state.sc_problem_after } else { &state.sc_problem_before };
@@ -280,6 +288,10 @@ impl<'m> Machine for &'m Fake {
             return told.clone();
         }
         match state.service {
+            None if state.loaded && state.key_lingers > 0 => {
+                state.key_lingers -= 1;
+                KeyState { exists: Some(true), delete_flag: Some(true), problem: None }
+            }
             None => KeyState { exists: Some(false), delete_flag: None, problem: None },
             Some(_) => {
                 KeyState { exists: Some(true), delete_flag: Some(state.marked), problem: None }
@@ -442,9 +454,11 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
             "digest WinDivert64.sys",
             "authenticode WinDivert64.sys",
             "save",
-            "verify",
-            "save",
+            // The signers come before the verification: PowerShell takes seconds, and
+            // nothing slow may sit between the verification and the load.
             "signers",
+            "save",
+            "verify",
             "save",
             // 3. Load and open.
             "load",
@@ -520,6 +534,7 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     );
     assert_eq!(cleanup.waited_ms, 1000);
     assert_eq!(cleanup.registry_key_after.as_ref().unwrap().exists, Some(false));
+    assert_eq!(cleanup.registry_key_looks, 1);
 
     // What was saved last is what was returned, and the first save already says what the test
     // is and that it has not finished.
@@ -975,9 +990,16 @@ fn a_registry_key_that_outlives_the_service_fails() {
     assert_eq!(evidence.result, Some(TestResult::Failed));
     assert_eq!(
         evidence.reasons,
-        ["sc.exe no longer lists the service WinDivert, but its registry key is still there"]
+        ["sc.exe no longer lists the service WinDivert, but its registry key is still there \
+          after 30 s"]
     );
-    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::GoneButKeyRemains);
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::GoneButKeyRemains);
+    // The service was gone after 1 s; the key was looked at every 500 ms until the 30 s were
+    // over.
+    assert_eq!(cleanup.waited_ms, 30_000);
+    assert_eq!(cleanup.registry_key_looks, 1 + 58);
+    assert_eq!(fake.count("sleep"), 2 + 58);
 
     let fake = Fake::with(|state| {
         state.key_after = Some(KeyState {
@@ -988,8 +1010,72 @@ fn a_registry_key_that_outlives_the_service_fails() {
     });
     let evidence = fake.run();
     assert_eq!(evidence.result, Some(TestResult::Failed));
-    assert!(evidence.reasons[0].ends_with("its registry key could not be read: access denied"));
+    assert!(
+        evidence.reasons[0]
+            .ends_with("its registry key could not be read after 30 s: access denied"),
+        "{}",
+        evidence.reasons[0]
+    );
     assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::GoneButKeyRemains);
+}
+
+#[test]
+fn a_registry_key_that_goes_a_little_after_the_service_is_waited_for() {
+    let fake = Fake::with(|state| state.key_lingers = 3);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    // Three looks found the key, the fourth did not; each wait is 500 ms, after the 1 s the
+    // service took.
+    assert_eq!(cleanup.registry_key_looks, 4);
+    assert_eq!(cleanup.waited_ms, 1000 + 3 * 500);
+    assert_eq!(cleanup.registry_key_after.as_ref().unwrap().exists, Some(false));
+}
+
+#[test]
+fn the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it() {
+    // Every sc.exe call takes its whole 10 s, and the service never goes. Counting 60 looks
+    // would take more than ten minutes; the bound is 30 s on the clock, plus the look and
+    // the command that were under way when it passed.
+    let fake = Fake::with(|state| {
+        state.held = true;
+        state.stop_polls = 0;
+        state.sc_takes_ms = 10_000;
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::StoppedAndMarkedForDeletion);
+    assert_eq!(
+        seen(cleanup),
+        ["query: RUNNING", "stop: STOP_PENDING", "query: STOPPED", "delete: 1072"]
+    );
+    assert!(cleanup.waited_ms >= 30_000, "{}", cleanup.waited_ms);
+    assert!(cleanup.waited_ms <= 30_000 + 2 * 10_000 + 500, "{}", cleanup.waited_ms);
+    assert_eq!(fake.count("sc query"), 1 + 2);
+    assert_eq!(evidence.reasons.len(), 1);
+    assert!(evidence.reasons[0].contains("still listed after 40 s"), "{}", evidence.reasons[0]);
+}
+
+#[test]
+fn the_worst_case_outside_the_driver_adds_up_from_the_limits() {
+    // What bounds the test outside WinDivert.dll, with the 5 s that the command runner gives
+    // a program's output after its own limit: two sc.exe calls before, the signers, the wait
+    // for the service with the look and the command under way when it ends, and half a
+    // minute for reading and hashing two small files and writing the evidence.
+    let grace = Duration::from_secs(5);
+    assert_eq!(crate::command::OUTPUT_GRACE, grace);
+    let sc = SC_TIMEOUT + grace;
+    let expected = 2 * sc + (SIGNERS_TIMEOUT + grace) + GONE_WAIT + 2 * sc + LOCAL_WORK;
+    assert_eq!(WORST_CASE_OUTSIDE_THE_DRIVER, expected);
+    assert_eq!(
+        (SC_TIMEOUT, GONE_WAIT, POLL),
+        (Duration::from_secs(10), Duration::from_secs(30), Duration::from_millis(500))
+    );
+    // The catalog's limit leaves at least two minutes for the load, the open and the close.
+    let limit = crate::catalog::find(ID).unwrap().time_limit;
+    assert!(limit >= WORST_CASE_OUTSIDE_THE_DRIVER + Duration::from_secs(120), "{limit:?}");
 }
 
 #[test]

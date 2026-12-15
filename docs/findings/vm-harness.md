@@ -1119,6 +1119,8 @@ What was added:
   guest with `complete: false`. That file reaches the host only if the guest still answers:
   when the guest hangs, or bug-checks and takes longer than the watchdog's 60 s to come
   back, the watchdog restores the checkpoint and nothing is collected, as for every test.
+  A test that hangs in a guest that still answers is stopped at its time limit, and then the
+  file is collected.
   What the host then has is `policy-before.json`, `harness.log` and the step that stopped
   answering. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
   query, the registry key, `absent`, and `sc.exe qc` if a service exists), `files` (length,
@@ -1138,7 +1140,27 @@ What was added:
   `HKLM\SYSTEM\CurrentControlSet\Services\WinDivert` and its `DeleteFlag` value are read
   as a second witness.
 - **Signers.** One `powershell.exe -NoProfile -NonInteractive -Command` call from `System32`
-  with a 90 s limit, `Get-AuthenticodeSignature -LiteralPath` on both files. No new `unsafe`.
+  with a 60 s limit, `Get-AuthenticodeSignature -LiteralPath` on both files. No new `unsafe`.
+  It runs before the verification, so that only the writing of the evidence sits between the
+  verification and the load.
+- **Waits and limits (changed after review).** The cleanup's wait is 30 s on the clock, not
+  a number of looks: the service, and once it is gone its registry key, are looked at every
+  500 ms until both are gone or the 30 s are over. One `sc.exe` call may take 10 s (it was
+  30 s), plus the 5 s the command runner gives a program's output. Outside `WinDivert.dll`
+  the test is bounded at 185 s (`drv::WORST_CASE_OUTSIDE_THE_DRIVER`, with a test that adds
+  it up from the constants).
+- **A time limit per test in the catalog** (`Entry::time_limit`; T-SMOKE-1 15 minutes,
+  T-DRV-1 6 minutes, 10 minutes as a placeholder for tests not built). The harness waits for
+  one process, `badwire-vmtests`, and cannot tell which test is running, so it applies the
+  limits as a limit on the run: the sum for the selected, built tests plus one minute, never
+  more than the suite's limit. `--filter T-DRV-1` therefore stops after 7 minutes instead of
+  4 hours, and `--suite full` after 22 minutes while it holds these two tests. When the limit
+  passes, the path that already existed for a suite's limit runs: the guest's processes are
+  stopped, the run fails, the second policy report and the collection still happen (so
+  `evidence.json` with `complete: false` is kept), and the final restore follows. The
+  watchdog restores only if the guest no longer answers. A limit on each test by itself would
+  need `badwire-vmtests` to report which test it is in, or to run each test as a process of
+  its own; that was not built.
 
 Unverified until the first real run:
 
@@ -1155,11 +1177,14 @@ Unverified until the first real run:
   (already gone; running, so `stop`; stopped and registered, so `delete`; marked for
   deletion and going), and which one happens is not known.
 - Whether `sc.exe stop WinDivert` works right after the handle closed, and how long the
-  service takes to go. The 30 s bound is a guess.
+  service takes to go. The 30 s bound is a guess, and so is the 6 minute limit of the test.
+- Whether stopping `badwire-vmtests` works while it is inside `WinDivertOpen`. If the process
+  cannot be ended, the stop gets no answer or changes nothing; the collection is still tried
+  and the final restore ends it.
 - `Get-AuthenticodeSignature` in the guest: it ran on this host against copies of a signed
   Windows file and against unsigned files, not against WinDivert's files, and not in the VM.
   It may try to reach the network to build the chain, which the VM may not be able to;
-  the call has a 90 s limit, and its failure is a warning.
+  the call has a 60 s limit, and its failure is a warning.
 - That the registry key of a service that is gone is absent at once.
 
 Open questions for the owner:
@@ -1176,9 +1201,10 @@ Open questions for the owner:
    test's function takes `&InTestVm`, which is the stronger of the two: `Admitted` also
    exists for tests that load no driver. The function takes `&InTestVm`, and it is reached
    only through an `Admitted`.
-3. **The signers are collected after the verification, also when it failed.** They are
-   evidence for exactly the case in which the gate refuses the files. The cost is one
-   PowerShell start (seconds) before the load.
+3. **The signers are collected before the verification, whatever it then says.** They are
+   evidence for exactly the case in which the gate refuses the files. (They first ran after
+   the verification; the review moved them, so that nothing slow sits between the
+   verification and the load.)
 4. **A service that exists before the test is never removed**, not even one that is stopped
    and plainly left over. After a restore of `clean` none should exist; if one does, the
    checkpoint is not clean, and the run says so instead of repairing it.

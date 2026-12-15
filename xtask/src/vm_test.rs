@@ -133,13 +133,27 @@ const WINDIVERT_URL: &str =
 /// The policy report the harness runs in the guest, relative to the repository root.
 const POLICY_SCRIPT: [&str; 3] = ["spikes", "driver-probe", "policy-report.ps1"];
 
-/// How long `badwire-vmtests` may run in each suite before it is stopped.
+/// The most `badwire-vmtests` may run in each suite before it is stopped, whatever its tests'
+/// own limits add up to ([`tests_timeout`]).
 pub(crate) fn suite_timeout(suite: Option<Suite>) -> Duration {
     match suite {
         Some(Suite::Smoke) => Duration::from_secs(15 * 60),
         Some(Suite::Soak) => Duration::from_secs(3 * 3600),
         Some(Suite::Full) | None => Duration::from_secs(4 * 3600),
     }
+}
+
+/// What `badwire-vmtests` itself may take besides its tests: starting, reading whether it runs
+/// elevated and inside the test VM, writing its results.
+pub(crate) const VMTESTS_OVERHEAD: Duration = Duration::from_secs(60);
+
+/// How long `badwire-vmtests` may run for `plan` before it is stopped: the time limits of the
+/// selected, built tests (in the catalog) added up, plus [`VMTESTS_OVERHEAD`], and never more
+/// than the suite's limit. So a test that hangs, such as a driver test inside `WinDivertOpen`,
+/// is stopped after minutes, not after the hours of a suite.
+pub(crate) fn tests_timeout(plan: &Plan) -> Duration {
+    let tests: Duration = plan.selection.run.iter().map(|entry| entry.time_limit).sum();
+    suite_timeout(plan.suite).min(tests.saturating_add(VMTESTS_OVERHEAD))
 }
 
 /// What the host does besides PowerShell: time, the build, host processes and the `latest`
@@ -1235,7 +1249,7 @@ impl Run<'_> {
         };
         self.tests_started = true;
         self.say("running badwire-vmtests in the VM");
-        let code = self.launch_and_wait("run", since, &launch, suite_timeout(plan.suite))?;
+        let code = self.launch_and_wait("run", since, &launch, tests_timeout(plan))?;
         self.vmtests_exit = Some(code);
         match code {
             // 1 means that a test failed. The results, read after the collection, must agree:
