@@ -1645,7 +1645,8 @@ wait:
 The bound grew by that pause and that look: the wait ends within 75.5 s at worst (it was
 60 s), and `drv::WORST_CASE_OUTSIDE_THE_DRIVER` is 405.5 s (it was 390 s; the seventh part
 adds one `sc.exe` call, which makes it 420.5 s). The catalog's
-10 minutes still leave more than three minutes for the load, the open and the close, so the
+10 minutes then left more than three minutes for the load, the open and the close (just
+under three since the seventh part; a test asks for at least two), so the
 limit did not change. The test that locked the old count in
 (`the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it`) now expects the extra
 look, and five new tests cover a late `stop`, a late `delete`, a service still stopping, an
@@ -2061,7 +2062,7 @@ Open points, for the owner:
    or replace a folder while a file below it is open. A new test sees that refusal on the
    machine it runs on (the folder of the held files and its parent cannot be renamed, and
    the folder cannot be removed; after the proof is dropped the rename works). That is this
-   host and the CI runners, on NTFS. It is not shown for every Windows version or file
+   host, on NTFS; CI has not run it yet. It is not shown for every Windows version or file
    system, and Windows has relaxed related rules before (POSIX delete and rename semantics
    for files). If the test fails on some machine, the precondition of the safe `load` does
    not hold there.

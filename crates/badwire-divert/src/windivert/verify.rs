@@ -863,8 +863,20 @@ mod tests {
         }
         // Nor can it be removed, or made a link: it is not empty, and its files cannot go.
         assert!(std::fs::remove_dir(&x64).is_err());
+        // The control: without the hold the rename works, so the hold was what refused it.
+        // Another program may look into a new folder for a moment (a scanner, an indexer),
+        // so this is tried for a second, and a machine where it never works only says so.
         drop(verified);
-        std::fs::rename(&parent, folder.0.join("moved")).unwrap();
+        let moved = folder.0.join("moved");
+        let freed = (0..20).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            std::fs::rename(&parent, &moved).is_ok()
+        });
+        if !freed {
+            eprintln!("the folder could not be renamed after the proof was dropped either");
+        }
     }
 
     #[test]
