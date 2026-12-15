@@ -306,7 +306,9 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     each of these; none has happened on the real VM.
 14. **Suite limits.** `badwire-vmtests` gets 15 minutes for `smoke`, 4 hours for `full` or a
     filter, and 3 hours for `soak`. Past the limit the harness stops every process in the VM
-    whose path is under `C:\badwire-test\bin` and fails the run.
+    whose path is under `C:\badwire-test\bin` and fails the run. (Since task M0-09 these are
+    upper bounds: the limit of a run is the sum of its tests' own limits, if that is less.
+    See the third part.)
 15. **Exit codes of `badwire-vmtests`.** 0 and 1 are normal (1 means a test failed; the results
     say which). Anything else, such as `-1073741819` (an access violation), is a crash; no exit
     code at all means it or its `cmd.exe` was killed. Both fail the `run` step, and every test
@@ -991,9 +993,12 @@ whose FFI was reviewed and never executed.
 - All `unsafe` code is in `windivert/sys.rs`; the crate root denies `unsafe_code` and that
   module allows it. The calls are `WinVerifyTrust` (verify, then close its state),
   `LoadLibraryExW`, `GetProcAddress`, three function-pointer casts and the three WinDivert
-  functions.
-- `WinDivert::load` takes only a `Verified`, which only `verify` makes. The Authenticode check
-  runs whatever the pin policy is.
+  functions. Since the review there is also one `unsafe fn`, `WinDivert::load_unpinned`, and
+  the safe `load`'s call to it (open question 3 below).
+- `WinDivert::load` takes only a `Verified`, which only `verify` makes, and loads only a
+  library whose hash is pinned in this crate. The Authenticode check runs whatever the pin
+  policy is; what it must say of each file is in open question 1 below (the driver file must
+  verify; the pinned library may be unsigned, as the official one is).
 - The spike's reading of the signer chain (`WTHelperProvDataFromStateData`,
   `CryptQueryObject`) and of the service's registry key was **not** moved: the gate needs only
   `WinVerifyTrust`'s verdict, and less `unsafe` code is better. The first driver test records
@@ -1013,8 +1018,9 @@ whose FFI was reviewed and never executed.
 Unverified until the first run in the VM: that the declared signatures of the three WinDivert
 functions are right in practice (they were written from `windivert.h` 2.2.2 and reviewed, not
 executed); that `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-LOAD_LIBRARY_SEARCH_SYSTEM32` loads the real `WinDivert.dll`; and that the real files pass the
-Authenticode check as it is configured (next question).
+LOAD_LIBRARY_SEARCH_SYSTEM32` loads the real `WinDivert.dll`; that `WinVerifyTrust` says
+`TRUST_E_NOSIGNATURE` of the real library and nothing else; and that the real
+`WinDivert64.sys` passes the Authenticode check as it is configured (next question).
 
 ### Open questions from the binding
 
@@ -1161,16 +1167,21 @@ What was added:
   What the host then has is `policy-before.json`, `harness.log` and the step that stopped
   answering. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
   query, the registry key, `absent`, and `sc.exe qc` if a service exists), `files` (length,
-  SHA-256, pin, `WinVerifyTrust` result of each), `verification` (the decision of
-  `badwire-divert`), `signers`, `load`, `open` (layer, filter, priority, flags, `ok`, the
-  error with code, hex, name and text), `version`, `close`, `cleanup` (every `sc.exe` call
-  with exit code, state and output; `stop_sent`, `delete_sent`, the registry key afterwards,
-  `outcome`, `waited_ms`), `warnings`, `complete`, `result`, `reasons`.
+  SHA-256, pin, `WinVerifyTrust` result of each), `signers`, `verification` (the decision of
+  `badwire-divert`; when the files passed, `library_signed` says whether the library has a
+  valid signature and `library_signature_error` holds the status if it has none; when they
+  did not, `failed_check` and `failed_file`), `load`, `open` (layer, filter, priority, flags,
+  `ok`, the error with code, hex, name and text), `version`, `close`, `cleanup` (every
+  `sc.exe` call with exit code, state and output; `stop_sent`, `delete_sent`, the registry
+  key afterwards and how often it was looked at (`registry_key_looks`), `outcome`,
+  `waited_ms`), `warnings`, `complete`, `result`, `reasons`.
 - **Result classes.** An error (the harness or the machine needs attention): a `WinDivert`
   service already there or not readable, no `--windivert`, a folder or file that cannot be
   read, an `sc.exe` answer after the load that names no state, evidence that cannot be
-  written. A failure (a finding): a pin mismatch, an Authenticode failure, a library that
-  does not load, a failed open, an unreadable version, a failed close, a service not gone.
+  written. A failure (a finding): a pin mismatch, a driver file without a valid signature (or
+  a library whose signature is there and does not verify), a library that does not load or
+  that the binding does not know, a failed open, an unreadable version, a failed close, a
+  service or a registry key not gone.
 - **Service state.** Read from the exit code of `sc.exe` (a Win32 error: 1060 is "no such
   service") and from the output line whose value is a state code followed by that state's
   name (`4  RUNNING`), so translated labels do not matter. The registry key
@@ -1207,8 +1218,13 @@ Unverified until the first real run:
   ends that way, the next step is to look at the VM by hand before anything restores it, or
   to change the harness so that it tries a collection after a reboot.
 - Everything `badwire-divert` does with the real files: whether `WinVerifyTrust` accepts
-  them in the VM (open question 1 of the binding), whether the library loads, whether the
-  three function signatures are right. None of that FFI has ever executed against WinDivert.
+  `WinDivert64.sys` in the VM (open question 1 of the binding), whether the library loads,
+  whether the three function signatures are right. None of that FFI has ever executed against
+  WinDivert. The signature check uses no network: a VM whose root store lacks the signer's
+  root refuses the driver file, and the run then stops before `WinDivertOpen`. The evidence
+  would show it as `verification.failed_check` "Authenticode" with `failed_file`
+  `WinDivert64.sys`, the status in `files[1].authenticode_error`, and whatever
+  `Get-AuthenticodeSignature` said in `signers`.
 - What `WinDivertOpen` returns on build 26300: success, 1275, or something else.
 - What the service looks like after the close. The cleanup handles each case it could be
   (already gone; running, so `stop`; stopped and registered, so `delete`; marked for
