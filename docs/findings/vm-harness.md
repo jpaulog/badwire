@@ -1428,8 +1428,10 @@ What remains:
   without the driver: the three doctor runs of a T-DRV-1 run never reach that path (before
   and after, the query already says "no service"; during, the driver runs). A VM test that
   calls `open_existing` on a clean checkpoint and expects error 1060, then checks that no
-  service appeared, would prove it. It is not written: it needs a new catalog ID, which is
-  the owner's to add.
+  service appeared, would prove it. It was not written in this part, for want of a catalog
+  ID. The seventh part adds it as a step of T-DRV-1 instead ("T-DRV-1 proves the refusal of
+  `NO_INSTALL`", below); until that step has run in the VM, the claim still rests on the
+  source.
 - **A driver under another service name** is not found by the query. Doctor then reports
   "not loaded" although a WinDivert driver may be loaded; it opens nothing, so nothing is
   installed, and the report is wrong only in what it says. The Reflect handle of section 3
@@ -1541,6 +1543,8 @@ local copy is inside the guest.
 
 1. The ten decisions above, 3, 4, 6 and 8 first: each changes what fails.
 2. Whether to add the VM test that proves the `NO_INSTALL` refusal (a new catalog ID).
+   Answered in the seventh part: it is a step of T-DRV-1, and a criterion added to its
+   catalog row, for the owner's review.
 3. Whether AGENTS.md should say when `badwire doctor` may be run on the host.
 4. The folder `C:\badwire-test\bin` in the guest inherits its access rights from `C:\`, like
    the payload folder ("Open for the service, found in review", above). Doctor's loaded
@@ -1951,3 +1955,52 @@ process-tree code does; in the guest the script stops by ID.
 In `badwire-cli`, `#[expect(clippy::disallowed_methods)]` sat on the whole function
 `doctor`. It now sits on the one statement that calls `badwire_doctor::run`, so a call of
 another guarded function added to that function is a lint error.
+
+### T-DRV-1 asks for `--badwire` before it looks at the service: the spec decided
+
+Section 12, step 1 of T-DRV-1, checks `--badwire` first and the service second. The code
+looked at the service first, and so ran `sc.exe query` and read the registry in a run that
+could not go on, and then looked for the service again at the end. It now follows the spec:
+without `--badwire`, or with a relative path, the test is an error at once, the service is
+not looked at, and step 5 does not run, since nothing was loaded. The evidence then holds
+neither `before` nor `cleanup`. A missing `--windivert` is still found after step 1, as
+before; step 5 then still looks for a service and finds none.
+
+### T-DRV-1 proves the refusal of `NO_INSTALL`: a criterion added by this task, for the owner's review
+
+`badwire doctor` relies on `WINDIVERT_FLAG_NO_INSTALL` to install nothing when no driver is
+loaded, and that rested on reading WinDivert's source ("How doctor keeps from installing the
+driver", fourth part). T-DRV-1 now tests it, in step 3, after the library is loaded and
+before its own open:
+
+- `Library::open_existing` (the real one is `WinDivert::open_existing`: NETWORK, filter
+  `false`, priority 0, SNIFF, and `NO_INSTALL` added by `badwire-divert`). No driver is
+  loaded then, because step 1 found no service. The call must fail with 1060.
+- Right after it, one look at the service, the same as in step 1: `sc.exe query` must exit
+  with 1060 and the registry key must be absent.
+- A handle (closed again at once), another error, and a service or a key that exists
+  afterwards each **fail** the test. A look that cannot tell (no answer of `sc.exe`, a
+  registry that cannot be read) is an **error**, as the same look is in steps 1 and 5. The
+  coordinator's wording was "any other outcome fails the test"; the error for a state that
+  cannot be read is this implementation's reading of it, and the owner may want `failed`
+  there too. In all of these cases the test's own open is not made, and step 5 removes what
+  was left, as it does after any other failure.
+- The evidence has a new key, `no_install`: the call's layer, filter, priority and flags,
+  `expected_error` (1060), `ok`, `error` and `elapsed_ms` of the call, `refused`, `close`
+  (only for a handle that should not exist), `query`, `registry_key` and `service_absent`.
+  It is `null` when the library was not loaded. No existing key changed its meaning, so
+  `schema_version` stays 2.
+- The test's bound outside `WinDivert.dll` grows by one `sc.exe` call, from 405.5 s to
+  420.5 s; the catalog's limit of 10 minutes still leaves two minutes and more for the load,
+  the opens and the close, which a test checks.
+
+Section 12 says this in step 3, in the pass rule and in T-DRV-1's catalog row. The catalog
+row is the owner's list of criteria; the sentence added there is marked here for review.
+
+Tested with the fake machine: the refusal as expected (the clean run), an open that gives a
+handle, another error, a refusal that leaves a service, a refusal that leaves only the
+registry key, and a state that cannot be read. **Unverified until the VM run:** that the
+pinned `WinDivert.dll` answers 1060 on a machine without the driver, and that it leaves no
+service. If it does not, T-DRV-1 fails in step 3 and says which of the two it was; that
+would also mean that doctor's second safeguard does not hold, and that only the query
+before the open keeps doctor from installing the driver.

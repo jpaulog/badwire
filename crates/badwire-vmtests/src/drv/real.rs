@@ -104,6 +104,11 @@ impl Machine for Windows {
 impl Library for WinDivert {
     type Handle<'a> = Handle<'a>;
 
+    fn open_existing(&self) -> Result<Handle<'_>, Win32Error> {
+        // The same call as `open` below with NO_INSTALL added, which `open_existing` does.
+        WinDivert::open_existing(self, c"false", Layer::Network, 0, OpenFlags::SNIFF)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "T-DRV-1 is the test that installs and starts the driver: a library exists \

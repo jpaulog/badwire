@@ -5,9 +5,11 @@
 //! VM ([`InTestVm`]); see [`crate::dispatch`]. Its steps, each written to
 //! `T-DRV-1/evidence.json` as soon as it is done:
 //!
-//! 1. **Before.** The state of a service named `WinDivert`, from `sc.exe query` and from its
-//!    registry key. It must not exist. If it does, or if that cannot be told, nothing is
-//!    loaded and nothing is removed: the service is not the test's.
+//! 1. **Before.** The test must have been given the absolute path of `badwire.exe`; without
+//!    it the test ends there, and the service is not looked at. Then the state of a service
+//!    named `WinDivert`, from `sc.exe query` and from its registry key. It must not exist. If
+//!    it does, or if that cannot be told, nothing is loaded and nothing is removed: the
+//!    service is not the test's.
 //! 2. **Verification.** The length, SHA-256 and `WinVerifyTrust` result of `WinDivert.dll` and
 //!    `WinDivert64.sys`, then the verification of `badwire-divert` (folder, pins,
 //!    Authenticode). Unless it passes, nothing is loaded. The driver file needs a valid
@@ -15,9 +17,14 @@
 //!    records what `WinVerifyTrust` said of it. The signer of both files is recorded from
 //!    `Get-AuthenticodeSignature`, as evidence only, before the verification: nothing slow
 //!    sits between the verification and the load.
-//! 3. **Open.** The library is loaded and a handle opened on the NETWORK layer with the filter
-//!    `false`, priority 0 and the SNIFF flag, which diverts nothing. A failure is recorded with
-//!    its Win32 code and text; 1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
+//! 3. **Open.** The library is loaded. First the open that must be refused: the same call as
+//!    the one below with `WINDIVERT_FLAG_NO_INSTALL` added, which is how `badwire doctor`
+//!    opens. No driver is loaded, so it must fail with 1060 (`ERROR_SERVICE_DOES_NOT_EXIST`),
+//!    and right after it `sc.exe query` must still exit with 1060 and the registry key must
+//!    still be absent. Anything else ends the steps there, and step 5 removes what was left.
+//!    Then a handle is opened on the NETWORK layer with the filter `false`, priority 0 and the
+//!    SNIFF flag, which diverts nothing. A failure is recorded with its Win32 code and text;
+//!    1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
 //! 4. **Version, doctor and close.** `WINDIVERT_PARAM_VERSION_MAJOR` and `MINOR`; then
 //!    `badwire doctor --json` runs while the handle is still open, its output is saved as
 //!    `T-DRV-1/doctor-during.json` and judged ([`crate::doctor`]): it must be clean and report
@@ -29,7 +36,8 @@
 //!    they are gone or 30 s have passed on the clock.
 //!
 //! The test passes only if the files are the pinned ones and the driver file's signature is
-//! valid, the handle opened, both version numbers were read, doctor was clean while the handle
+//! valid, the open with `WINDIVERT_FLAG_NO_INSTALL` was refused with 1060 and left no service,
+//! the handle opened, both version numbers were read, doctor was clean while the handle
 //! was open, the handle closed, and the service is gone afterwards. The catalog's criterion
 //! also asks that `badwire doctor` is clean before and after: the harness runs doctor before
 //! and after `badwire-vmtests` and adds what it finds to this test's verdict, since a test
@@ -108,14 +116,17 @@ const DOCTOR_TIMEOUT: Duration = Duration::from_secs(200);
 const LOCAL_WORK: Duration = Duration::from_secs(30);
 
 /// The longest the test can take outside `WinDivert.dll`: two `sc.exe` calls before, the
-/// signers, doctor, the wait for the service with the look and the command under way when it
-/// ends and the pause and the look that follow that command, and [`LOCAL_WORK`]. Each program
-/// gets [`OUTPUT_GRACE`] after its own limit. The load, the open and the close have no limit of
-/// their own: the harness stops the test when the time limit in the catalog passes, which is
-/// this and some minutes more.
+/// signers, the `sc.exe` call after the open that must be refused, doctor, the wait for the
+/// service with the look and the command under way when it ends and the pause and the look
+/// that follow that command, and [`LOCAL_WORK`]. Each program gets [`OUTPUT_GRACE`] after its
+/// own limit. The load, the two opens and the close have no limit of their own: the harness
+/// stops the test when the time limit in the catalog passes, which is this and some minutes
+/// more.
 pub const WORST_CASE_OUTSIDE_THE_DRIVER: Duration = Duration::from_secs(
     2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
         + SIGNERS_TIMEOUT.as_secs()
+        + OUTPUT_GRACE.as_secs()
+        + SC_TIMEOUT.as_secs()
         + OUTPUT_GRACE.as_secs()
         + DOCTOR_TIMEOUT.as_secs()
         + OUTPUT_GRACE.as_secs()
@@ -196,6 +207,10 @@ pub(crate) trait Library {
     type Handle<'a>: Opened
     where
         Self: 'a;
+
+    /// Opens a handle as [`Library::open`] does, with `WINDIVERT_FLAG_NO_INSTALL` added: while
+    /// no WinDivert driver is loaded this must fail with 1060 and install nothing.
+    fn open_existing(&self) -> Result<Self::Handle<'_>, Win32Error>;
 
     /// Opens a handle on the NETWORK layer with the filter `false`, priority 0 and the SNIFF
     /// flag. This installs and starts the driver.
@@ -325,6 +340,30 @@ pub(crate) struct Signers {
     problem: Option<String>,
 }
 
+/// The `WinDivertOpen` call with `WINDIVERT_FLAG_NO_INSTALL`, made while no driver is loaded,
+/// and the look at the service right after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NoInstallEvidence {
+    layer: &'static str,
+    filter: &'static str,
+    priority: i16,
+    flags: &'static str,
+    /// The Win32 error the call must fail with: 1060, `ERROR_SERVICE_DOES_NOT_EXIST`.
+    expected_error: u32,
+    /// What the call did: `ok` is true when it gave a handle, which it must not.
+    #[serde(flatten)]
+    call: Call,
+    /// The call failed with the expected error.
+    refused: bool,
+    /// The close of a handle that the call gave although it must not.
+    close: Option<Call>,
+    /// The service right after the call.
+    query: ScCall,
+    registry_key: KeyState,
+    /// The service does not exist: `sc.exe query` exited with 1060 and the key is absent.
+    service_absent: bool,
+}
+
 /// The `WinDivertOpen` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct OpenEvidence {
@@ -421,10 +460,14 @@ pub(crate) struct Evidence {
     /// `LoadLibraryExW` of `WinDivert.dll`.
     load: Option<Call>,
     load_detail: Option<String>,
+    /// The open that must be refused, made after the load and before the open; `null` when the
+    /// library was not loaded.
+    no_install: Option<NoInstallEvidence>,
     open: Option<OpenEvidence>,
     version: Option<VersionEvidence>,
     close: Option<Call>,
-    /// `null` when the service was there before the test, which then removes nothing.
+    /// `null` when the test ended before it looked at the service, or when the service was
+    /// there before the test, which then removes nothing.
     cleanup: Option<Cleanup>,
     warnings: Vec<String>,
     /// False while the test runs: a file that says so was left by a test that did not finish.
@@ -448,6 +491,7 @@ impl Evidence {
             signers: None,
             load: None,
             load_detail: None,
+            no_install: None,
             open: None,
             version: None,
             close: None,
@@ -549,38 +593,54 @@ pub(crate) fn run_steps<M: Machine>(
         return evidence;
     }
 
-    // 1. Before: the service must not exist.
-    let ours = before(machine, &mut evidence, &mut verdict);
-    save(machine, &mut evidence);
-
-    if ours {
-        match (folder, badwire) {
-            (None, _) => verdict.add(
-                TestResult::Error,
-                String::from(
-                    "no WinDivert folder was given: badwire-vmtests needs --windivert with the \
-                     folder that holds the unpacked x64 WinDivert.dll and WinDivert64.sys",
-                ),
-            ),
-            (Some(_), None) => verdict.add(
+    // 1. Before: the program whose doctor the test runs, then the service, which must not
+    // exist. Without the program the test ends here: the service is not looked at, and since
+    // nothing was loaded, nothing is removed.
+    let badwire = match badwire {
+        None => {
+            verdict.add(
                 TestResult::Error,
                 String::from(
                     "no badwire program was given: badwire-vmtests needs --badwire with the \
                      path of badwire.exe, whose doctor the test runs while its handle is open; \
                      the driver was not loaded",
                 ),
-            ),
-            // Nothing is looked for in the current directory or on PATH.
-            (Some(_), Some(badwire)) if !badwire.is_absolute() => verdict.add(
+            );
+            None
+        }
+        // Nothing is looked for in the current directory or on PATH.
+        Some(badwire) if !badwire.is_absolute() => {
+            verdict.add(
                 TestResult::Error,
                 format!(
                     "--badwire {} is not an absolute path; the driver was not loaded",
                     badwire.display()
                 ),
+            );
+            None
+        }
+        Some(badwire) => Some(badwire),
+    };
+
+    let ours = match badwire {
+        Some(badwire) => {
+            let absent = before(machine, &mut evidence, &mut verdict);
+            save(machine, &mut evidence);
+            absent.then_some(badwire)
+        }
+        None => None,
+    };
+
+    if let Some(badwire) = ours {
+        match folder {
+            None => verdict.add(
+                TestResult::Error,
+                String::from(
+                    "no WinDivert folder was given: badwire-vmtests needs --windivert with the \
+                     folder that holds the unpacked x64 WinDivert.dll and WinDivert64.sys",
+                ),
             ),
-            (Some(folder), Some(badwire)) => {
-                load_and_open(machine, folder, badwire, &mut evidence, &mut verdict);
-            }
+            Some(folder) => load_and_open(machine, folder, badwire, &mut evidence, &mut verdict),
         }
         // 5. Afterwards: whatever happened above, no service may stay.
         save(machine, &mut evidence);
@@ -598,52 +658,181 @@ pub(crate) fn run_steps<M: Machine>(
     evidence
 }
 
+/// One look at the service: what `sc.exe query` says of it, and its registry key.
+struct Look {
+    query: ScCall,
+    registry_key: KeyState,
+}
+
+impl Look {
+    fn take<M: Machine>(machine: &mut M) -> Self {
+        let query = sc(machine, "query");
+        let registry_key = machine.service_key();
+        Self { query, registry_key }
+    }
+
+    /// The service does not exist: `sc.exe query` exited with 1060 and the key is absent.
+    fn absent(&self) -> bool {
+        self.query.exit_code == Some(SERVICE_DOES_NOT_EXIST)
+            && self.registry_key.exists == Some(false)
+    }
+
+    /// The service exists: `sc.exe` lists it, or its key is there. A look can say neither
+    /// this nor [`Look::absent`]; then the state could not be told.
+    fn exists(&self) -> bool {
+        self.query.exit_code == Some(0) || self.registry_key.exists == Some(true)
+    }
+
+    /// What a service that exists looked like.
+    fn found(&self) -> String {
+        format!(
+            "sc.exe query exited with {}, state {}; its registry key {}",
+            exit_text(self.query.exit_code),
+            self.query.state.unwrap_or("unknown"),
+            match self.registry_key.exists {
+                Some(true) => "exists",
+                Some(false) => "is absent",
+                None => "could not be read",
+            }
+        )
+    }
+
+    /// Why the look could not tell whether the service exists.
+    fn untold(&self) -> String {
+        format!(
+            "{}; registry key: {}",
+            self.query.problem.clone().unwrap_or_else(|| format!(
+                "sc.exe query exited with {}",
+                exit_text(self.query.exit_code)
+            )),
+            self.registry_key.problem.clone().unwrap_or_else(|| String::from("absent"))
+        )
+    }
+}
+
 /// Step 1. Returns whether the test may go on: the service does not exist, so whatever exists
 /// afterwards is the test's own.
 fn before<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict: &mut Verdict) -> bool {
-    let query = sc(machine, "query");
-    let registry_key = machine.service_key();
-    let absent =
-        query.exit_code == Some(SERVICE_DOES_NOT_EXIST) && registry_key.exists == Some(false);
-    let exists = query.exit_code == Some(0) || registry_key.exists == Some(true);
+    let look = Look::take(machine);
+    let absent = look.absent();
+    let exists = look.exists();
     let configuration = if exists { Some(sc(machine, "qc")) } else { None };
     if !absent {
         let reason = if exists {
             format!(
-                "a service named {SERVICE} already exists (sc.exe query exited with {}, state \
-                 {}; its registry key {}): the driver was not loaded, because WinDivertOpen \
-                 would start that service whatever file it points at, and nothing was removed",
-                exit_text(query.exit_code),
-                query.state.unwrap_or("unknown"),
-                match registry_key.exists {
-                    Some(true) => "exists",
-                    Some(false) => "is absent",
-                    None => "could not be read",
-                }
+                "a service named {SERVICE} already exists ({}): the driver was not loaded, \
+                 because WinDivertOpen would start that service whatever file it points at, \
+                 and nothing was removed",
+                look.found()
             )
         } else {
             format!(
-                "whether a service named {SERVICE} exists could not be told ({}; registry key: \
-                 {}): the driver was not loaded",
-                query.problem.clone().unwrap_or_else(|| format!(
-                    "sc.exe query exited with {}",
-                    exit_text(query.exit_code)
-                )),
-                registry_key.problem.clone().unwrap_or_else(|| String::from("absent"))
+                "whether a service named {SERVICE} exists could not be told ({}): the driver \
+                 was not loaded",
+                look.untold()
             )
         };
         verdict.add(TestResult::Error, reason);
     }
+    let Look { query, registry_key } = look;
     evidence.before = Some(Before { query, registry_key, absent, configuration });
     absent
+}
+
+/// The open that must be refused, in step 3: `WinDivertOpen` with `WINDIVERT_FLAG_NO_INSTALL`
+/// while no driver is loaded, which is how `badwire doctor` opens. It must fail with 1060, and
+/// the look at the service right after it must find none. Returns whether that is what
+/// happened, so that the test may go on to the open that installs.
+///
+/// A handle, another error and a service that exists afterwards each fail the test; a state
+/// that could not be read is an error, as in steps 1 and 5. In each of these cases the steps
+/// end here, and step 5 removes whatever was left.
+fn refused_without_install<M: Machine>(
+    machine: &mut M,
+    library: &M::Library,
+    evidence: &mut Evidence,
+    verdict: &mut Verdict,
+) -> bool {
+    let expected = Win32Error::SERVICE_DOES_NOT_EXIST;
+    let opened = library.open_existing();
+    let elapsed_ms = machine.elapsed_ms();
+    let (call, close) = match opened {
+        Ok(handle) => {
+            verdict.add(
+                TestResult::Failed,
+                format!(
+                    "WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL opened a handle although no \
+                     WinDivert driver was loaded: it must fail with {}; the handle was closed \
+                     and the test's own open was not made",
+                    expected.describe()
+                ),
+            );
+            let closed = handle.close();
+            (Call::of(Ok(()), elapsed_ms), Some(Call::of(closed, machine.elapsed_ms())))
+        }
+        Err(error) => {
+            if error != expected {
+                verdict.add(
+                    TestResult::Failed,
+                    format!(
+                        "WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL failed with {}, not with \
+                         {} as it must while no WinDivert driver is loaded; the test's own \
+                         open was not made",
+                        error.describe(),
+                        expected.describe()
+                    ),
+                );
+            }
+            (Call::of(Err(error), elapsed_ms), None)
+        }
+    };
+    let refused = call.error.as_ref().map(|error| error.code) == Some(expected.code());
+    // Right after it: the call must have installed nothing.
+    let look = Look::take(machine);
+    let service_absent = look.absent();
+    if look.exists() {
+        verdict.add(
+            TestResult::Failed,
+            format!(
+                "after WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL a service named {SERVICE} \
+                 exists ({}), and none existed before it: the flag did not keep the call from \
+                 installing the driver; the test's own open was not made",
+                look.found()
+            ),
+        );
+    } else if !service_absent {
+        verdict.add(
+            TestResult::Error,
+            format!(
+                "whether WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL left a service named \
+                 {SERVICE} could not be told ({}): the driver was not loaded",
+                look.untold()
+            ),
+        );
+    }
+    let Look { query, registry_key } = look;
+    evidence.no_install = Some(NoInstallEvidence {
+        layer: "NETWORK",
+        filter: "false",
+        priority: 0,
+        flags: "SNIFF | NO_INSTALL",
+        expected_error: expected.code(),
+        call,
+        refused,
+        close,
+        query,
+        registry_key,
+        service_absent,
+    });
+    refused && service_absent
 }
 
 fn exit_text(code: Option<i32>) -> String {
     code.map_or_else(|| String::from("no exit code"), |code| code.to_string())
 }
 
-/// Steps 2 to 4: the files, the verification, and only after it the load, the open, the
-/// version, doctor and the close.
+/// Steps 2 to 4: the files, the verification, and only after it the load, the open that must
+/// be refused, the open, the version, doctor and the close.
 fn load_and_open<M: Machine>(
     machine: &mut M,
     folder: &Path,
@@ -744,6 +933,14 @@ fn load_and_open<M: Machine>(
         }
     };
     save(machine, evidence);
+
+    // The open that installs nothing must be refused while no driver is loaded, and leave no
+    // service. Unless it does, the steps end here; the caller removes what was left.
+    let refused = refused_without_install(machine, &library, evidence, verdict);
+    save(machine, evidence);
+    if !refused {
+        return;
+    }
 
     let opened = library.open();
     let elapsed_ms = machine.elapsed_ms();
@@ -1143,9 +1340,10 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
     let message = if result == TestResult::Passed {
         let version = evidence.version.as_ref();
         format!(
-            "the pinned WinDivert files verified, the driver loaded and reports version {}.{}, \
-             `badwire doctor`, run while the handle was open, is clean and reports the same \
-             version, the handle closed, and the service was stopped and is gone",
+            "the pinned WinDivert files verified, the open with NO_INSTALL was refused with \
+             1060 and installed nothing, the driver loaded and reports version {}.{}, `badwire \
+             doctor`, run while the handle was open, is clean and reports the same version, \
+             the handle closed, and the service was stopped and is gone",
             version.and_then(|v| v.major).map_or_else(|| String::from("?"), |v| v.to_string()),
             version.and_then(|v| v.minor).map_or_else(|| String::from("?"), |v| v.to_string()),
         )

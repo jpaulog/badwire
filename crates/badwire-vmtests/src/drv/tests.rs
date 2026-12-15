@@ -58,6 +58,19 @@ fn doctor_output(driver: Option<(Option<u64>, Option<u64>)>, events: Status) -> 
     .unwrap()
 }
 
+/// What the fake's open with NO_INSTALL does while no driver is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoInstall {
+    /// It fails with 1060 and leaves nothing, as it must.
+    Refuses,
+    /// It installs and starts the driver all the same, and gives a handle.
+    Opens,
+    /// It fails with another error and leaves nothing.
+    Fails(Win32Error),
+    /// It fails with 1060, and a stopped service is registered afterwards.
+    RefusesAndLeaves,
+}
+
 /// What the fake machine is, and what it did.
 struct State {
     /// Every call, in order.
@@ -78,11 +91,13 @@ struct State {
     unloads_on_close: bool,
     /// How long each `sc.exe` call takes, on the fake's clock.
     sc_takes_ms: u64,
-    /// How many looks at the registry after the load still find the key of a service that is
+    /// How many looks at the registry after the open still find the key of a service that is
     /// gone.
     key_lingers: u32,
-    /// `sc.exe` cannot be run, before the load and after it.
+    /// `sc.exe` cannot be run: before the load, at the look that follows the open that must be
+    /// refused, and after that look.
     sc_problem_before: Option<String>,
+    sc_problem_at_refusal: Option<String>,
     sc_problem_after: Option<String>,
     /// `sc.exe query` exits with this code and names no state.
     query_exit: Option<i32>,
@@ -90,10 +105,19 @@ struct State {
     query_fails_after_a_command: bool,
     /// A `stop` or a `delete` has been sent.
     commanded: bool,
-    /// What the registry says instead of what the model holds, before the load and after it.
+    /// What the registry says instead of what the model holds: before the load, at the look
+    /// that follows the open that must be refused, and after that look.
     key_before: Option<KeyState>,
+    key_at_refusal: Option<KeyState>,
     key_after: Option<KeyState>,
-    loaded: bool,
+    /// The time before the load is over: the library was loaded, or could not be.
+    after: bool,
+    /// The look at the service that follows the open that must be refused is still to come:
+    /// its `sc.exe query`, and its look at the registry.
+    refusal_sc: bool,
+    refusal_key: bool,
+    /// What the open with NO_INSTALL does while no driver is loaded.
+    no_install: NoInstall,
     digests_match: bool,
     digest_problem: Option<String>,
     /// What `WinVerifyTrust` says of the library and of the driver file.
@@ -137,13 +161,18 @@ impl State {
             sc_takes_ms: 0,
             key_lingers: 0,
             sc_problem_before: None,
+            sc_problem_at_refusal: None,
             sc_problem_after: None,
             query_exit: None,
             query_fails_after_a_command: false,
             commanded: false,
             key_before: None,
+            key_at_refusal: None,
             key_after: None,
-            loaded: false,
+            after: false,
+            refusal_sc: false,
+            refusal_key: false,
+            no_install: NoInstall::Refuses,
             digests_match: true,
             digest_problem: None,
             // As the official files are: the library carries no signature, the driver does.
@@ -293,14 +322,14 @@ impl Fake {
 
     /// True if nothing that reads, loads or opens the driver's files was called.
     fn touched_no_file(&self) -> bool {
-        ["digest", "authenticode", "verify", "signers", "load", "open", "doctor"]
+        ["digest", "authenticode", "verify", "signers", "load", "no-install", "open", "doctor"]
             .iter()
             .all(|call| self.count(call) == 0)
     }
 
     /// True if neither the library was loaded nor a handle opened.
     fn loaded_nothing(&self) -> bool {
-        self.count("load") == 0 && self.count("open") == 0
+        self.count("load") == 0 && self.count("no-install") == 0 && self.count("open") == 0
     }
 
     /// True if the service was neither stopped nor deleted.
@@ -339,7 +368,14 @@ impl<'m> Machine for &'m Fake {
         state.clock_ms += state.sc_takes_ms;
         assert_eq!(args.len(), 2, "{args:?}");
         assert_eq!(args[1], SERVICE);
-        let problem = if state.loaded { &state.sc_problem_after } else { &state.sc_problem_before };
+        let at_refusal = std::mem::take(&mut state.refusal_sc);
+        let problem = if at_refusal {
+            &state.sc_problem_at_refusal
+        } else if state.after {
+            &state.sc_problem_after
+        } else {
+            &state.sc_problem_before
+        };
         if let Some(problem) = problem {
             return Err(problem.clone());
         }
@@ -349,12 +385,19 @@ impl<'m> Machine for &'m Fake {
     fn service_key(&mut self) -> KeyState {
         let mut state = self.0.borrow_mut();
         state.log.push(String::from("key"));
-        let told = if state.loaded { &state.key_after } else { &state.key_before };
+        let at_refusal = std::mem::take(&mut state.refusal_key);
+        let told = if at_refusal {
+            &state.key_at_refusal
+        } else if state.after {
+            &state.key_after
+        } else {
+            &state.key_before
+        };
         if let Some(told) = told {
             return told.clone();
         }
         match state.service {
-            None if state.loaded && state.key_lingers > 0 => {
+            None if state.after && !at_refusal && state.key_lingers > 0 => {
                 state.key_lingers -= 1;
                 KeyState { exists: Some(true), delete_flag: Some(true), problem: None }
             }
@@ -414,9 +457,11 @@ impl<'m> Machine for &'m Fake {
     fn load(&mut self, _verified: &Proof) -> Result<FakeLibrary<'m>, LoadError> {
         let mut state = self.0.borrow_mut();
         state.log.push(String::from("load"));
-        state.loaded = true;
         match state.load_error.take() {
-            Some(error) => Err(error),
+            Some(error) => {
+                state.after = true;
+                Err(error)
+            }
             None => Ok(FakeLibrary(&self.0)),
         }
     }
@@ -462,6 +507,29 @@ impl Library for FakeLibrary<'_> {
         = FakeHandle<'a>
     where
         Self: 'a;
+
+    fn open_existing(&self) -> Result<FakeHandle<'_>, Win32Error> {
+        let mut state = self.0.borrow_mut();
+        state.log.push(String::from("no-install"));
+        // The look that follows is the one at the refusal; every look after it is "after".
+        state.after = true;
+        state.refusal_sc = true;
+        state.refusal_key = true;
+        match state.no_install {
+            NoInstall::Refuses => Err(Win32Error::SERVICE_DOES_NOT_EXIST),
+            NoInstall::Fails(error) => Err(error),
+            NoInstall::RefusesAndLeaves => {
+                state.service = Some(1);
+                state.marked = false;
+                Err(Win32Error::SERVICE_DOES_NOT_EXIST)
+            }
+            NoInstall::Opens => {
+                state.service = Some(4);
+                state.marked = true;
+                Ok(FakeHandle(self.0))
+            }
+        }
+    }
 
     fn open(&self) -> Result<FakeHandle<'_>, Win32Error> {
         let mut state = self.0.borrow_mut();
@@ -549,8 +617,13 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
             "save",
             "verify",
             "save",
-            // 3. Load and open.
+            // 3. Load, the open that must be refused with the look that follows it, and the
+            // open.
             "load",
+            "save",
+            "no-install",
+            "sc query WinDivert",
+            "key",
             "save",
             "open",
             "save",
@@ -609,6 +682,18 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     assert_eq!(verification.library_signature_error.as_ref().unwrap().hex, "0x800B0100");
     assert!(evidence.signers.as_ref().unwrap().collected);
     assert!(evidence.load.as_ref().unwrap().ok);
+    // The open with NO_INSTALL was refused with 1060, and left no service.
+    let refusal = serde_json::to_value(evidence.no_install.as_ref().unwrap()).unwrap();
+    assert_eq!(refusal["flags"], "SNIFF | NO_INSTALL");
+    assert_eq!(refusal["expected_error"], 1060);
+    assert_eq!(refusal["ok"], false);
+    assert_eq!(refusal["error"]["code"], 1060);
+    assert_eq!(refusal["error"]["name"], "ERROR_SERVICE_DOES_NOT_EXIST");
+    assert_eq!(refusal["refused"], true);
+    assert_eq!(refusal["close"], Value::Null);
+    assert_eq!(refusal["query"]["exit_code"], 1060);
+    assert_eq!(refusal["registry_key"]["exists"], false);
+    assert_eq!(refusal["service_absent"], true);
     let open = evidence.open.as_ref().unwrap();
     assert!(open.call.ok);
     assert_eq!(
@@ -797,6 +882,9 @@ fn without_the_badwire_program_or_with_a_relative_one_nothing_is_loaded() {
     assert!(evidence.reasons[0].contains("needs --badwire"), "{}", evidence.reasons[0]);
     assert!(fake.touched_no_file() && fake.removed_nothing());
     assert_eq!(evidence.badwire, None);
+    // The program is asked for first: the service is not even looked for (section 12, step 1).
+    assert_eq!(fake.log(), ["save", "save"]);
+    assert!(evidence.before.is_none() && evidence.cleanup.is_none() && evidence.complete);
 
     // A relative path would be looked for in the current directory or on PATH.
     let fake = Fake::clean();
@@ -804,6 +892,164 @@ fn without_the_badwire_program_or_with_a_relative_one_nothing_is_loaded() {
     assert_eq!(evidence.result, Some(TestResult::Error));
     assert!(evidence.reasons[0].contains("not an absolute path"), "{}", evidence.reasons[0]);
     assert!(fake.touched_no_file() && fake.removed_nothing());
+    assert_eq!(fake.log(), ["save", "save"]);
+    assert!(evidence.before.is_none() && evidence.cleanup.is_none());
+
+    // Without the program and without the folder, the program is what the test names: it is
+    // asked for first.
+    let fake = Fake::clean();
+    let evidence = fake.run_with(None, None);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.reasons.len(), 1);
+    assert!(evidence.reasons[0].contains("needs --badwire"), "{}", evidence.reasons[0]);
+    assert_eq!(fake.log(), ["save", "save"]);
+}
+
+#[test]
+fn without_the_badwire_program_a_service_that_exists_is_not_looked_at() {
+    // The service of someone else is neither queried nor removed when the test cannot run.
+    let fake = Fake::with(|state| state.service = Some(4));
+    let evidence = fake.run_with(Some(Path::new(FOLDER)), None);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.reasons.len(), 1);
+    assert!(evidence.reasons[0].contains("needs --badwire"), "{}", evidence.reasons[0]);
+    assert_eq!(fake.count("sc"), 0);
+    assert_eq!(fake.count("key"), 0);
+    assert!(evidence.before.is_none() && evidence.cleanup.is_none());
+}
+
+#[test]
+fn an_open_with_no_install_that_opens_a_handle_fails_and_the_driver_is_removed() {
+    let fake = Fake::with(|state| state.no_install = NoInstall::Opens);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 2, "{:?}", evidence.reasons);
+    assert!(
+        evidence.reasons[0].starts_with(
+            "WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL opened a handle although no WinDivert \
+             driver was loaded"
+        ),
+        "{}",
+        evidence.reasons[0]
+    );
+    assert!(
+        evidence.reasons[1].contains(
+            "a service named WinDivert exists (sc.exe query exited with 0, state RUNNING"
+        ),
+        "{}",
+        evidence.reasons[1]
+    );
+    // The handle that should not exist is closed, the normal open is not made, and the
+    // cleanup removes the driver.
+    assert_eq!((fake.count("no-install"), fake.count("close"), fake.count("open")), (1, 1, 0));
+    assert_eq!(fake.count("major") + fake.count("doctor"), 0);
+    let refusal = serde_json::to_value(evidence.no_install.as_ref().unwrap()).unwrap();
+    assert_eq!(refusal["ok"], true);
+    assert_eq!(refusal["error"], Value::Null);
+    assert_eq!(refusal["refused"], false);
+    assert_eq!(refusal["close"]["ok"], true);
+    assert_eq!(refusal["query"]["state"], "RUNNING");
+    assert_eq!(refusal["service_absent"], false);
+    assert!(evidence.open.is_none() && evidence.version.is_none() && evidence.doctor.is_none());
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert!(cleanup.stop_sent);
+}
+
+#[test]
+fn an_open_with_no_install_that_fails_with_another_error_fails() {
+    let fake = Fake::with(|state| state.no_install = NoInstall::Fails(Win32Error::DRIVER_BLOCKED));
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    let reason = &evidence.reasons[0];
+    assert!(
+        reason.starts_with("WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL failed with 1275 "),
+        "{reason}"
+    );
+    assert!(reason.contains("not with 1060"), "{reason}");
+    assert_eq!((fake.count("no-install"), fake.count("open")), (1, 0));
+    let refusal = serde_json::to_value(evidence.no_install.as_ref().unwrap()).unwrap();
+    assert_eq!(refusal["error"]["code"], 1275);
+    assert_eq!(refusal["refused"], false);
+    assert_eq!(refusal["service_absent"], true);
+    // Nothing was installed, and the service is looked for all the same.
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert!(fake.removed_nothing());
+}
+
+#[test]
+fn a_refusal_that_leaves_a_service_fails_and_the_service_is_removed() {
+    let fake = Fake::with(|state| state.no_install = NoInstall::RefusesAndLeaves);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    let reason = &evidence.reasons[0];
+    assert!(
+        reason.starts_with(
+            "after WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL a service named WinDivert exists \
+             (sc.exe query exited with 0, state STOPPED; its registry key exists)"
+        ),
+        "{reason}"
+    );
+    assert_eq!((fake.count("no-install"), fake.count("open")), (1, 0));
+    let refusal = serde_json::to_value(evidence.no_install.as_ref().unwrap()).unwrap();
+    assert_eq!(refusal["refused"], true);
+    assert_eq!(refusal["service_absent"], false);
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert!(cleanup.delete_sent && !cleanup.stop_sent);
+}
+
+#[test]
+fn a_refusal_that_leaves_only_a_registry_key_fails() {
+    let fake = Fake::with(|state| {
+        state.key_at_refusal =
+            Some(KeyState { exists: Some(true), delete_flag: Some(false), problem: None });
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    let reason = &evidence.reasons[0];
+    assert!(
+        reason.contains("(sc.exe query exited with 1060, state unknown; its registry key exists)"),
+        "{reason}"
+    );
+    assert_eq!(fake.count("open"), 0);
+}
+
+#[test]
+fn a_state_that_cannot_be_read_after_the_refusal_is_an_error_and_nothing_is_opened() {
+    // sc.exe does not run.
+    let fake =
+        Fake::with(|state| state.sc_problem_at_refusal = Some(String::from("sc.exe timed out")));
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    let reason = &evidence.reasons[0];
+    assert!(
+        reason.starts_with(
+            "whether WinDivertOpen with WINDIVERT_FLAG_NO_INSTALL left a service named WinDivert \
+             could not be told (sc.exe timed out; registry key: absent)"
+        ),
+        "{reason}"
+    );
+    assert!(reason.ends_with("the driver was not loaded"), "{reason}");
+    assert_eq!((fake.count("no-install"), fake.count("open")), (1, 0));
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+
+    // The registry cannot be read.
+    let fake = Fake::with(|state| {
+        state.key_at_refusal = Some(KeyState {
+            exists: None,
+            delete_flag: None,
+            problem: Some(String::from("access denied")),
+        });
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(evidence.reasons[0].contains("registry key: access denied"), "{}", evidence.reasons[0]);
+    assert_eq!(fake.count("open"), 0);
 }
 
 #[test]
@@ -1174,7 +1420,7 @@ fn a_service_that_stays_marked_for_deletion_fails_when_the_wait_ends() {
         ]
     );
     // The wait has a bound: 61 looks, 60 pauses, 30 s.
-    assert_eq!(fake.count("sc query"), 1 + 61);
+    assert_eq!(fake.count("sc query"), 2 + 61);
     assert_eq!(fake.count("sleep"), 60);
     assert_eq!(cleanup.waited_ms, 30_000);
     assert_eq!((fake.count("sc stop"), fake.count("sc delete")), (1, 1));
@@ -1298,7 +1544,7 @@ fn the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it() {
     );
     assert_eq!(cleanup.waited_ms, 5 * 10_000 + 2 * 500);
     assert!(cleanup.waited_ms <= 30_000 + 3 * 10_000 + 2 * 500, "{}", cleanup.waited_ms);
-    assert_eq!(fake.count("sc query"), 1 + 3);
+    assert_eq!(fake.count("sc query"), 2 + 3);
     assert_eq!((fake.count("sc stop"), fake.count("sc delete")), (1, 1));
     assert_eq!(cleanup.registry_key_looks, 1);
     assert_eq!(evidence.reasons.len(), 1);
@@ -1370,7 +1616,7 @@ fn a_service_still_stopping_at_the_last_look_fails() {
         ["the service WinDivert was not removed: after 90 s it is still STOP_PENDING (stop sent: \
           true, delete sent: false)"]
     );
-    assert_eq!(fake.count("sc query"), 1 + 2);
+    assert_eq!(fake.count("sc query"), 2 + 2);
 }
 
 #[test]
@@ -1386,7 +1632,7 @@ fn nothing_more_is_sent_once_the_wait_is_over() {
     assert_eq!(evidence.result, Some(TestResult::Failed));
     let cleanup = evidence.cleanup.as_ref().unwrap();
     assert_eq!(seen(cleanup), ["query: RUNNING", "stop: STOP_PENDING", "query: STOPPED"]);
-    assert_eq!((fake.count("sc query"), fake.count("sc stop"), fake.count("sc delete")), (3, 1, 0));
+    assert_eq!((fake.count("sc query"), fake.count("sc stop"), fake.count("sc delete")), (4, 1, 0));
     assert_eq!(cleanup.outcome, Outcome::StoppedAndMarkedForDeletion);
     assert!(evidence.reasons[0].contains("still listed after 90 s"), "{}", evidence.reasons[0]);
 }
@@ -1409,22 +1655,27 @@ fn a_registry_key_found_after_the_wait_ended_is_not_waited_for() {
 #[test]
 fn the_worst_case_outside_the_driver_adds_up_from_the_limits() {
     // What bounds the test outside WinDivert.dll, with the 5 s that the command runner gives
-    // a program's output after its own limit: two sc.exe calls before, the signers, the wait
-    // for the service with the look and the command under way when it ends and the look that
-    // follows that command, and half a minute for reading and hashing two small files and
-    // writing the evidence; and doctor, run while the handle is open.
+    // a program's output after its own limit: two sc.exe calls before, the signers, the
+    // sc.exe call after the open that must be refused, the wait for the service with the look
+    // and the command under way when it ends and the look that follows that command, and half
+    // a minute for reading and hashing two small files and writing the evidence; and doctor,
+    // run while the handle is open.
     let grace = Duration::from_secs(5);
     assert_eq!(OUTPUT_GRACE, grace);
     let sc = SC_TIMEOUT + grace;
     // After the 30 s: the look and the command under way, then one pause and one more look.
     let expected = 2 * sc
         + (SIGNERS_TIMEOUT + grace)
+        + sc
         + (DOCTOR_TIMEOUT + grace)
         + GONE_WAIT
         + 2 * sc
         + (POLL + sc)
         + LOCAL_WORK;
     assert_eq!(WORST_CASE_OUTSIDE_THE_DRIVER, expected);
+    assert_eq!(expected, Duration::from_millis(420_500));
+    // Doctor's limit is just under half of it.
+    assert!(2 * (DOCTOR_TIMEOUT + grace) < expected);
     // Doctor's own limits add up to less than the limit it is given here: whoami, sc.exe,
     // CiTool.exe and the event log query, each with the grace for its output.
     assert!(DOCTOR_TIMEOUT >= badwire_doctor::checks::TOOLS_WORST_CASE);
