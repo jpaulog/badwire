@@ -14,11 +14,14 @@ use badwire_divert::windivert::{
     Win32Error, WinDivert,
 };
 
+use badwire_doctor::host::service::sc_exe;
+use badwire_doctor::host::{command, registry};
+
 use super::{
-    EVIDENCE_FILE, Evidence, ID, KeyState, Library, Machine, Opened, SERVICE_KEY, Tool,
-    collect_signers, key_state, report, run_steps, sc_exe, write_evidence,
+    DOCTOR_TIMEOUT, EVIDENCE_FILE, Evidence, ID, KeyState, Library, Machine, Opened, SERVICE_KEY,
+    Tool, collect_signers, key_state, report, run_steps, write_evidence, write_synced,
 };
-use crate::registry;
+use crate::doctor::Moment;
 use crate::report::{TestReport, TestResult};
 
 /// The real machine.
@@ -26,6 +29,8 @@ struct Windows {
     started: Instant,
     /// Where the evidence goes.
     evidence: PathBuf,
+    /// Where the report of doctor goes.
+    doctor: PathBuf,
 }
 
 impl Machine for Windows {
@@ -82,6 +87,15 @@ impl Machine for Windows {
         WinDivert::load(verified)
     }
 
+    fn doctor(&mut self, program: &Path) -> Result<Tool, String> {
+        let (status, bytes) = command::run(program, &["doctor", "--json"], DOCTOR_TIMEOUT)?;
+        Ok(Tool { exit_code: status.code(), output: command::text(&bytes) })
+    }
+
+    fn save_doctor(&mut self, text: &str) -> Result<(), String> {
+        write_synced(&self.doctor, text)
+    }
+
     fn save(&mut self, evidence: &Evidence) -> Result<(), String> {
         write_evidence(&self.evidence, evidence)
     }
@@ -110,8 +124,9 @@ impl Opened for Handle<'_> {
     }
 }
 
-/// Runs the test and writes its evidence to `out/T-DRV-1/evidence.json`.
-pub(super) fn run(windivert: Option<&Path>, out: &Path) -> TestReport {
+/// Runs the test and writes its evidence to `out/T-DRV-1/evidence.json`, and what doctor
+/// printed while the handle was open to `out/T-DRV-1/doctor-during.json`.
+pub(super) fn run(windivert: Option<&Path>, badwire: Option<&Path>, out: &Path) -> TestReport {
     let started = Instant::now();
     let dir = out.join(ID);
     if let Err(error) = fs::create_dir_all(&dir) {
@@ -127,9 +142,16 @@ pub(super) fn run(windivert: Option<&Path>, out: &Path) -> TestReport {
             artefacts: Vec::new(),
         };
     }
-    let mut machine = Windows { started, evidence: dir.join(EVIDENCE_FILE) };
-    let evidence = run_steps(&mut machine, windivert);
-    let artefacts =
-        if machine.evidence.is_file() { vec![format!("{ID}/{EVIDENCE_FILE}")] } else { Vec::new() };
+    let during = Moment::During.file();
+    let mut machine =
+        Windows { started, evidence: dir.join(EVIDENCE_FILE), doctor: dir.join(during) };
+    let evidence = run_steps(&mut machine, windivert, badwire);
+    let mut artefacts = Vec::new();
+    if machine.evidence.is_file() {
+        artefacts.push(format!("{ID}/{EVIDENCE_FILE}"));
+    }
+    if machine.doctor.is_file() {
+        artefacts.push(format!("{ID}/{during}"));
+    }
     report(&evidence, started.elapsed().as_secs_f64(), artefacts)
 }

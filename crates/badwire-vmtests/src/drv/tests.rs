@@ -11,12 +11,51 @@ use std::io;
 use std::path::PathBuf;
 
 use badwire_divert::windivert::{FolderError, Sha256Digest};
+use badwire_doctor::host::service::STATES;
+use badwire_doctor::report::{self as doctor_report, Check as DoctorCheck, Report, Status};
 use serde_json::{Value, json};
 
 use super::*;
 
 /// The folder the fake files are in.
 const FOLDER: &str = "C:\\badwire-test\\windivert\\unpacked\\WinDivert-2.2.2-A\\x64";
+
+/// The `badwire.exe` the fake machine is told to run.
+const BADWIRE: &str = "C:\\badwire-test\\bin\\badwire.exe";
+
+/// What `badwire doctor --json` prints on a healthy machine in evaluation mode: `driver` is the
+/// version the loaded driver reports, or `None` when no WinDivert service exists, and `events`
+/// the status of the Code Integrity check.
+fn doctor_output(driver: Option<(Option<u64>, Option<u64>)>, events: Status) -> String {
+    let (status, loaded) = match driver {
+        None => (Status::Ok, json!({ "state": "not_installed", "opened": false, "version": null })),
+        Some((major, minor)) => (
+            if (major, minor) == (Some(2), Some(2)) { Status::Ok } else { Status::Warning },
+            json!({
+                "state": "running",
+                "opened": true,
+                "closed": true,
+                "version": { "major": major, "minor": minor },
+            }),
+        ),
+    };
+    let ok = |id: &str, details: Value| DoctorCheck::new(id, Status::Ok, "fine", details);
+    Report::new(vec![
+        ok(doctor_report::ELEVATION, json!({ "elevated": true })),
+        ok(doctor_report::ARCHITECTURE, json!({ "native": "AMD64" })),
+        ok(doctor_report::DRIVER_FILES, json!({ "verified": true })),
+        DoctorCheck::new(doctor_report::LOADED_DRIVER, status, "the loaded driver", loaded),
+        ok(doctor_report::DRIVER_POLICY, json!({ "mode": "evaluation" })),
+        DoctorCheck::new(
+            doctor_report::CODE_INTEGRITY_EVENTS,
+            events,
+            "Code Integrity events",
+            json!({ "events": [] }),
+        ),
+    ])
+    .json()
+    .unwrap()
+}
 
 /// What the fake machine is, and what it did.
 struct State {
@@ -62,6 +101,14 @@ struct State {
     major: Result<u64, Win32Error>,
     minor: Result<u64, Win32Error>,
     close: Result<(), Win32Error>,
+    /// What running doctor gives instead of a report of the machine as the model holds it.
+    doctor: Option<Result<Tool, String>>,
+    /// The status of the Code Integrity check in the report doctor makes from the model.
+    doctor_events: Status,
+    /// The report of doctor cannot be written.
+    doctor_save_fails: bool,
+    /// What was written as the report of doctor.
+    doctor_saved: Option<String>,
     /// The saves that fail, by their number, counted from 0.
     save_fails: Box<dyn Fn(usize) -> bool>,
     save_calls: usize,
@@ -102,6 +149,10 @@ impl State {
             major: Ok(2),
             minor: Ok(2),
             close: Ok(()),
+            doctor: None,
+            doctor_events: Status::Ok,
+            doctor_save_fails: false,
+            doctor_saved: None,
             save_fails: Box::new(|_| false),
             save_calls: 0,
             saves: Vec::new(),
@@ -212,8 +263,12 @@ impl Fake {
     }
 
     fn run_in(&self, folder: Option<&Path>) -> Evidence {
+        self.run_with(folder, Some(Path::new(BADWIRE)))
+    }
+
+    fn run_with(&self, folder: Option<&Path>, badwire: Option<&Path>) -> Evidence {
         let mut machine = self;
-        run_steps(&mut machine, folder)
+        run_steps(&mut machine, folder, badwire)
     }
 
     fn log(&self) -> Vec<String> {
@@ -227,7 +282,7 @@ impl Fake {
 
     /// True if nothing that reads, loads or opens the driver's files was called.
     fn touched_no_file(&self) -> bool {
-        ["digest", "authenticode", "verify", "signers", "load", "open"]
+        ["digest", "authenticode", "verify", "signers", "load", "open", "doctor"]
             .iter()
             .all(|call| self.count(call) == 0)
     }
@@ -355,6 +410,29 @@ impl<'m> Machine for &'m Fake {
         }
     }
 
+    fn doctor(&mut self, program: &Path) -> Result<Tool, String> {
+        let mut state = self.0.borrow_mut();
+        assert_eq!(program, Path::new(BADWIRE));
+        state.log.push(String::from("doctor"));
+        if let Some(told) = &state.doctor {
+            return told.clone();
+        }
+        // The report of the machine as it is: the driver runs while the handle is open.
+        let driver = (state.service == Some(4))
+            .then(|| (state.major.as_ref().ok().copied(), state.minor.as_ref().ok().copied()));
+        Ok(Tool { exit_code: Some(0), output: doctor_output(driver, state.doctor_events) })
+    }
+
+    fn save_doctor(&mut self, text: &str) -> Result<(), String> {
+        let mut state = self.0.borrow_mut();
+        state.log.push(String::from("write-doctor"));
+        if state.doctor_save_fails {
+            return Err(String::from("the disk is full"));
+        }
+        state.doctor_saved = Some(text.to_owned());
+        Ok(())
+    }
+
     fn save(&mut self, evidence: &Evidence) -> Result<(), String> {
         let mut state = self.0.borrow_mut();
         state.log.push(String::from("save"));
@@ -465,9 +543,13 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
             "save",
             "open",
             "save",
-            // 4. Version and close.
+            // 4. The version, doctor while the handle is open, and the close.
             "major",
             "minor",
+            "save",
+            "doctor",
+            "write-doctor",
+            "save",
             "close",
             "save",
             // 5. Afterwards: running, so stop it; stopping; gone.
@@ -524,6 +606,9 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     );
     let version = evidence.version.as_ref().unwrap();
     assert_eq!((version.major, version.minor), (Some(2), Some(2)));
+    let doctor = evidence.doctor.as_ref().unwrap();
+    assert!(doctor.clean && doctor.problems.is_empty() && doctor.problem.is_none());
+    assert_eq!(doctor.saved_as, Some("doctor-during.json"));
     assert!(evidence.close.as_ref().unwrap().ok);
     let cleanup = evidence.cleanup.as_ref().unwrap();
     assert_eq!(cleanup.outcome, Outcome::Gone);
@@ -542,7 +627,9 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     assert_eq!(state.saves.last(), Some(&serde_json::to_value(&evidence).unwrap()));
     let first = &state.saves[0];
     assert_eq!(first["test"], "T-DRV-1");
-    assert_eq!(first["schema_version"], 1);
+    assert_eq!(first["schema_version"], 2);
+    assert_eq!(first["badwire"], BADWIRE);
+    assert_eq!(first["doctor"], Value::Null);
     assert_eq!(first["complete"], false);
     assert_eq!(first["result"], Value::Null);
     assert_eq!(first["windivert_folder"], FOLDER);
@@ -561,23 +648,151 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
 }
 
 #[test]
-fn the_doctor_check_is_said_to_be_missing_wherever_the_test_reports() {
-    let passed = Fake::clean().run();
-    assert!(passed.doctor.contains("doctor is not built yet"), "{}", passed.doctor);
+fn doctor_runs_while_the_handle_is_open_and_its_report_is_saved_and_judged() {
+    let fake = Fake::clean();
+    let passed = fake.run();
+    assert_eq!(passed.result, Some(TestResult::Passed), "{:?}", passed.reasons);
+    let doctor = passed.doctor.as_ref().unwrap();
+    assert_eq!(doctor.moment, "during");
+    assert_eq!(doctor.command, format!("{BADWIRE} doctor --json"));
+    assert_eq!(doctor.exit_code, Some(0));
+    assert!(doctor.clean);
+    let summary = doctor.summary.as_deref().unwrap();
+    assert!(summary.contains("the loaded driver reports version 2.2"), "{summary}");
+    // What doctor printed is saved as it is.
+    let state = fake.0.borrow();
+    assert_eq!(
+        state.doctor_saved.as_deref(),
+        Some(doctor_output(Some((Some(2), Some(2))), Status::Ok).as_str())
+    );
+    // Doctor ran after the open and before the close: the driver was running.
+    let at = |call: &str| state.log.iter().position(|entry| entry == call).unwrap();
+    assert!(at("open") < at("doctor") && at("doctor") < at("close"), "{:?}", state.log);
+    assert_eq!(passed.badwire.as_deref(), Some(BADWIRE));
+    assert!(passed.doctor_note.contains("doctor-before.json"), "{}", passed.doctor_note);
+
     let told = report(&passed, 1.5, vec![String::from("T-DRV-1/evidence.json")]);
     assert_eq!((told.id.as_str(), told.result), ("T-DRV-1", TestResult::Passed));
     let message = told.message.unwrap();
     assert!(message.contains("reports version 2.2"), "{message}");
-    assert!(message.contains("doctor is not built yet, so that part was not checked"), "{message}");
+    assert!(
+        message.contains("`badwire doctor`, run while the handle was open, is clean"),
+        "{message}"
+    );
+    assert!(!message.contains("not built yet") && !message.contains("not checked"), "{message}");
     assert_eq!(told.artefacts, ["T-DRV-1/evidence.json"]);
+}
 
-    let failed = Fake::with(|state| state.open_error = Some(Win32Error::DRIVER_BLOCKED)).run();
-    assert!(failed.doctor.contains("doctor is not built yet"));
-    let told = report(&failed, 1.5, Vec::new());
-    assert_eq!(told.result, TestResult::Failed);
-    let message = told.message.unwrap();
-    assert!(message.starts_with("WinDivertOpen failed: "), "{message}");
-    assert!(message.contains("doctor is not built yet"), "{message}");
+#[test]
+fn a_doctor_report_that_is_not_clean_fails_the_test_and_the_driver_is_still_removed() {
+    // Doctor sees no driver although the handle is open.
+    let blind = Tool { exit_code: Some(0), output: doctor_output(None, Status::Ok) };
+    let fake = Fake::with(|state| state.doctor = Some(Ok(blind)));
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    assert!(
+        evidence.reasons[0]
+            .starts_with("`badwire doctor`, run while the handle was open, is not clean: "),
+        "{}",
+        evidence.reasons[0]
+    );
+    assert!(evidence.reasons[0].contains("must run and report version 2.2"));
+    let doctor = evidence.doctor.as_ref().unwrap();
+    assert!(!doctor.clean && doctor.summary.is_none());
+    assert_eq!(doctor.problems.len(), 1);
+    // The report is kept, the handle is closed and the service removed all the same.
+    assert_eq!(doctor.saved_as, Some("doctor-during.json"));
+    assert_eq!(fake.count("close"), 1);
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.contains("is not clean"), "{message}");
+
+    // A blocked load in the Code Integrity log, and output that is no report.
+    let fake = Fake::with(|state| state.doctor_events = Status::Fail);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert!(evidence.reasons[0].contains("code_integrity_events is fail"));
+    let garbage = Tool { exit_code: Some(3), output: String::from("panicked") };
+    let fake = Fake::with(|state| state.doctor = Some(Ok(garbage)));
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.doctor.as_ref().unwrap().exit_code, Some(3));
+    assert!(evidence.reasons[0].contains("is not its JSON document"));
+}
+
+#[test]
+fn an_audited_load_that_doctor_reports_is_a_warning_of_the_test() {
+    let fake = Fake::with(|state| state.doctor_events = Status::Warning);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert_eq!(evidence.warnings, ["doctor during: Code Integrity events"]);
+    assert!(evidence.doctor.as_ref().unwrap().clean);
+}
+
+#[test]
+fn a_doctor_that_cannot_be_run_or_saved_is_an_error_and_the_driver_is_still_removed() {
+    let fake = Fake::with(|state| {
+        state.doctor = Some(Err(String::from("badwire.exe gave no answer within 200 s")));
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(
+        evidence.reasons[0].starts_with(
+            "`badwire doctor --json` could not be run while the handle was open: badwire.exe gave"
+        ),
+        "{}",
+        evidence.reasons[0]
+    );
+    let doctor = evidence.doctor.as_ref().unwrap();
+    assert!(!doctor.clean && doctor.saved_as.is_none() && doctor.problem.is_some());
+    assert_eq!(fake.count("write-doctor"), 0);
+    assert_eq!(fake.count("close"), 1);
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+
+    // The report is part of the result: one that cannot be written is an error.
+    let fake = Fake::with(|state| state.doctor_save_fails = true);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(evidence.reasons[0].contains("could not be saved"), "{}", evidence.reasons[0]);
+    let doctor = evidence.doctor.as_ref().unwrap();
+    assert!(doctor.clean && doctor.saved_as.is_none());
+    assert_eq!(fake.count("close"), 1);
+}
+
+#[test]
+fn doctor_is_not_run_when_no_handle_opened() {
+    for change in [
+        (|state: &mut State| state.open_error = Some(Win32Error::DRIVER_BLOCKED)) as fn(&mut State),
+        |state| state.verify_error = Some(verification_errors().remove(0).0),
+        |state| state.service = Some(4),
+    ] {
+        let fake = Fake::with(change);
+        let evidence = fake.run();
+        assert_ne!(evidence.result, Some(TestResult::Passed));
+        assert_eq!(fake.count("doctor"), 0, "{:?}", fake.log());
+        assert!(evidence.doctor.is_none());
+        let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+        assert!(!message.contains("not built yet"), "{message}");
+    }
+}
+
+#[test]
+fn without_the_badwire_program_or_with_a_relative_one_nothing_is_loaded() {
+    let fake = Fake::clean();
+    let evidence = fake.run_with(Some(Path::new(FOLDER)), None);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.reasons.len(), 1);
+    assert!(evidence.reasons[0].contains("needs --badwire"), "{}", evidence.reasons[0]);
+    assert!(fake.touched_no_file() && fake.removed_nothing());
+    assert_eq!(evidence.badwire, None);
+
+    // A relative path would be looked for in the current directory or on PATH.
+    let fake = Fake::clean();
+    let evidence = fake.run_with(Some(Path::new(FOLDER)), Some(Path::new("badwire.exe")));
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(evidence.reasons[0].contains("not an absolute path"), "{}", evidence.reasons[0]);
+    assert!(fake.touched_no_file() && fake.removed_nothing());
 }
 
 #[test]
@@ -871,9 +1086,13 @@ fn a_library_the_binding_does_not_know_is_not_loaded_and_fails_the_test() {
 
 #[test]
 fn a_version_that_cannot_be_read_and_a_close_that_fails_each_fail_the_test() {
+    // Doctor opens a handle of its own, and reads the version on it.
+    let doctor =
+        || Tool { exit_code: Some(0), output: doctor_output(Some((Some(2), Some(2))), Status::Ok) };
     let fake = Fake::with(|state| {
         state.major = Err(Win32Error::new(87));
         state.close = Err(Win32Error::new(6));
+        state.doctor = Some(Ok(doctor()));
     });
     let evidence = fake.run();
     assert_eq!(evidence.result, Some(TestResult::Failed));
@@ -890,21 +1109,29 @@ fn a_version_that_cannot_be_read_and_a_close_that_fails_each_fail_the_test() {
     assert_eq!(fake.count("close"), 1);
     assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
 
-    let fake = Fake::with(|state| state.minor = Err(Win32Error::new(87)));
+    let fake = Fake::with(|state| {
+        state.minor = Err(Win32Error::new(87));
+        state.doctor = Some(Ok(doctor()));
+    });
     let evidence = fake.run();
     assert_eq!(evidence.result, Some(TestResult::Failed));
     assert!(evidence.reasons[0].starts_with("the minor version could not be read: "));
+    // Doctor still ran, on the open handle.
+    assert_eq!(fake.count("doctor"), 1);
 }
 
 #[test]
-fn another_version_than_the_pinned_one_is_a_warning() {
+fn another_version_than_the_pinned_one_is_a_warning_and_fails_through_doctor() {
     let fake = Fake::with(|state| state.minor = Ok(3));
     let evidence = fake.run();
-    assert_eq!(evidence.result, Some(TestResult::Passed));
     assert_eq!(
         evidence.warnings,
         ["the driver reports version 2.3, and the pinned files are WinDivert 2.2"]
     );
+    // Doctor reads the same driver, and a report that does not say 2.2 is not clean.
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    assert!(evidence.reasons[0].contains("the version 2.3"), "{}", evidence.reasons[0]);
 }
 
 #[test]
@@ -1063,12 +1290,21 @@ fn the_worst_case_outside_the_driver_adds_up_from_the_limits() {
     // What bounds the test outside WinDivert.dll, with the 5 s that the command runner gives
     // a program's output after its own limit: two sc.exe calls before, the signers, the wait
     // for the service with the look and the command under way when it ends, and half a
-    // minute for reading and hashing two small files and writing the evidence.
+    // minute for reading and hashing two small files and writing the evidence; and doctor,
+    // run while the handle is open.
     let grace = Duration::from_secs(5);
-    assert_eq!(crate::command::OUTPUT_GRACE, grace);
+    assert_eq!(OUTPUT_GRACE, grace);
     let sc = SC_TIMEOUT + grace;
-    let expected = 2 * sc + (SIGNERS_TIMEOUT + grace) + GONE_WAIT + 2 * sc + LOCAL_WORK;
+    let expected = 2 * sc
+        + (SIGNERS_TIMEOUT + grace)
+        + (DOCTOR_TIMEOUT + grace)
+        + GONE_WAIT
+        + 2 * sc
+        + LOCAL_WORK;
     assert_eq!(WORST_CASE_OUTSIDE_THE_DRIVER, expected);
+    // Doctor's own limits add up to less than the limit it is given here: whoami, sc.exe,
+    // CiTool.exe and the event log query, each with the grace for its output.
+    assert!(DOCTOR_TIMEOUT >= Duration::from_secs((30 + 5) + (10 + 5) + (60 + 5) + (60 + 5)));
     assert_eq!(
         (SC_TIMEOUT, GONE_WAIT, POLL),
         (Duration::from_secs(10), Duration::from_secs(30), Duration::from_millis(500))
@@ -1235,20 +1471,24 @@ fn the_evidence_is_written_as_json_and_written_over() {
     write_evidence(&path, &passed).unwrap();
     let long = std::fs::read_to_string(&path).unwrap();
     // A shorter document replaces a longer one whole.
-    let short = Evidence::new(None);
+    let short = Evidence::new(None, None);
     write_evidence(&path, &short).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.len() < long.len());
     let read: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(read, serde_json::to_value(&short).unwrap());
     assert_eq!(read["complete"], false);
-    assert_eq!(read["doctor"], DOCTOR_NOTE);
+    assert_eq!(read["doctor"], Value::Null);
+    assert_eq!(read["schema_version"], 2);
+    assert!(read["doctor_note"].as_str().unwrap().contains("doctor-after.json"));
     // Every field is there, `null` where nothing was found yet.
     for key in [
         "schema_version",
         "test",
         "windivert_folder",
+        "badwire",
         "doctor",
+        "doctor_note",
         "before",
         "files",
         "verification",
@@ -1276,7 +1516,7 @@ fn the_evidence_is_written_as_json_and_written_over() {
 fn in_a_test_binary_the_test_reports_an_error_and_loads_nothing() {
     let vm = crate::guest::test_proof();
     let out = std::env::temp_dir().join(format!("badwire-vmtests-drv-none-{}", std::process::id()));
-    let report = t_drv_1(&vm, Some(Path::new(FOLDER)), &out);
+    let report = t_drv_1(&vm, Some(Path::new(FOLDER)), Some(Path::new(BADWIRE)), &out);
     assert_eq!((report.id.as_str(), report.result), ("T-DRV-1", TestResult::Error));
     assert!(report.message.unwrap().contains("never into the library's own tests"));
     // It wrote nothing, not even its folder.
@@ -1290,6 +1530,8 @@ const NO_SUCH_SERVICE: &str = "badwire-test-no-such-service-41c7";
 #[cfg(windows)]
 #[test]
 fn sc_exe_reports_a_running_service_and_a_missing_one() {
+    use badwire_doctor::host::service::sc_exe;
+
     // Only queries, and never of WinDivert: the RPC service, which every Windows runs, and a
     // name that does not exist.
     let running = sc_exe(&["query", "RpcSs"]).unwrap();

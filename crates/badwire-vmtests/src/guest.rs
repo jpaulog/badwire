@@ -20,7 +20,7 @@
 //! missing, and every driver test is refused (fail closed).
 //!
 //! The registry is read through the `winreg` crate, in the 64-bit view, without starting a
-//! program and without reading the environment ([`crate::registry`]). The check fails closed: a
+//! program and without reading the environment ([`badwire_doctor::host::registry`]). The check fails closed: a
 //! missing key, a missing or malformed ID, an ID that differs, no `--vm-id`, a read that fails,
 //! all mean "not shown to be the test VM", and the driver tests are then errors that never run.
 //! No switch skips the check. It guards against starting the binary on the wrong machine by
@@ -31,8 +31,8 @@
 //! driver.
 
 use crate::catalog::Entry;
-use crate::registry::{self, Read};
 use crate::report::{TestReport, TestResult};
+use badwire_doctor::host::registry::{self, Read};
 
 /// The Data Exchange value that holds the VM's ID, a GUID.
 pub const VM_ID_VALUE: &str = "VirtualMachineId";

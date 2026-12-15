@@ -115,10 +115,11 @@ pub const CATALOG: &[Entry] = &[
         implemented: true,
         parts: Parts::Guest,
         loads_driver: true,
-        // Its own worst case outside the driver is about three minutes
-        // (`drv::WORST_CASE_OUTSIDE_THE_DRIVER`); the rest is for the load, the open and the
-        // close, which have no limit of their own.
-        time_limit: Duration::from_secs(6 * 60),
+        // Its own worst case outside the driver is six and a half minutes
+        // (`drv::WORST_CASE_OUTSIDE_THE_DRIVER`), more than half of it the limit of the doctor
+        // run; the rest is for the load, the open and the close, which have no limit of their
+        // own.
+        time_limit: Duration::from_secs(10 * 60),
     },
     planned("T-DRV-2", "Driver load with the Windows Driver Policy enforcing", FULL),
     planned("T-FILT-1", "Filter evaluator against WinDivertHelperEvalFilter", FULL),
@@ -312,7 +313,7 @@ mod tests {
         assert_eq!(find("T-SMOKE-1").unwrap().time_limit, Duration::from_secs(15 * 60));
         // T-DRV-1 can hang inside WinDivertOpen: its limit is minutes, not the hours of a
         // suite. (That it covers the test's own worst case is checked in `drv`.)
-        assert_eq!(find("T-DRV-1").unwrap().time_limit, Duration::from_secs(6 * 60));
+        assert_eq!(find("T-DRV-1").unwrap().time_limit, Duration::from_secs(10 * 60));
         // A test that is not built has the placeholder, to be set when it is built.
         assert!(
             CATALOG

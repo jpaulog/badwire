@@ -3,15 +3,18 @@ allow-unwrap-in-tests = true
 
 # Loading WinDivert.dll leads to WinDivertOpen, which installs and starts a kernel driver.
 # AGENTS.md: never on a development host, never in the commit gate. So calling the loader is
-# a lint error everywhere, and each of the two call sites that exist carries an
+# a lint error everywhere, and each of the three call sites that exist carries an
 # `#[expect(clippy::disallowed_methods)]` with its reason: the real machine of T-DRV-1
-# (`crates/badwire-vmtests/src/drv/real.rs`), which runs only inside the test VM, and the safe
-# `load` itself, which calls `load_unpinned` after its check. A new caller shows in review.
+# (`crates/badwire-vmtests/src/drv/real.rs`), which runs only inside the test VM; the real
+# machine of `badwire doctor` (`crates/badwire-doctor/src/real.rs`), which loads the library
+# only when a WinDivert driver already runs and opens it with NO_INSTALL, so it installs
+# nothing; and the safe `load` itself, which calls `load_unpinned` after its check. A new
+# caller shows in review.
 #
 # Each function is listed under two paths, because clippy finds it through the public
 # re-export from other crates and only through its defining module inside badwire-divert.
 # `allow-invalid` is needed for that, and because none of this exists outside Windows. It also
-# means a renamed function would no longer be found, silently; the two `#[expect]`s are what
+# means a renamed function would no longer be found, silently; the three `#[expect]`s are what
 # then fail the gate on Windows, since an expectation that nothing fulfils is a warning.
 # A new function that loads the library must be added to this list, under both paths.
 disallowed-methods = [

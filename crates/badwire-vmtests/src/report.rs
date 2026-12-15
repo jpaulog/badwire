@@ -85,7 +85,7 @@ pub struct GuestReport {
     /// The filter, if one was given.
     pub filter: Option<String>,
     /// Whether `badwire-vmtests` ran elevated: its token's integrity level was High or above
-    /// ([`crate::elevation`]). `null`, or absent in a document from before the field, when it
+    /// ([`badwire_doctor::host::elevation`]). `null`, or absent in a document from before the field, when it
     /// could not be read; the harness fails the run unless it is `true`.
     #[serde(default)]
     pub elevated: Option<bool>,

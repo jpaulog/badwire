@@ -13,3 +13,8 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+# `badwire doctor`. The checks run in this process; the stub for other systems does not need
+# them.
+[target.'cfg(windows)'.dependencies]
+badwire-doctor = { path = "../badwire-doctor" }

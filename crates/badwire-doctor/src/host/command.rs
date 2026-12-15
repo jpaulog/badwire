@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Runs a Windows tool from `System32`, by absolute path, with a time limit.
+//! Runs a program by absolute path with a time limit; a Windows tool is run from `System32`.
 //!
 //! The Windows folder is read from the registry
 //! (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, value `SystemRoot`), never from the
@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::registry::{self, Read};
+use super::registry::{self, Read};
 
 /// The key that holds the Windows folder as `SystemRoot`.
 const CURRENT_VERSION: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
@@ -22,7 +22,7 @@ const CURRENT_VERSION: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 /// `text` as the Windows folder, if it is an absolute drive path (`X:\...`) whose last folder is
 /// `Windows`, in any case, with no empty, `.` or `..` part and none of `/ : * ? " < > |` or a
 /// control character after the drive; otherwise why not.
-pub(crate) fn checked_windows_folder(text: &str) -> Result<PathBuf, String> {
+pub fn checked_windows_folder(text: &str) -> Result<PathBuf, String> {
     let refused = || Err(format!("the Windows folder {text:?} is not an absolute path to Windows"));
     let mut chars = text.chars();
     let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -58,18 +58,35 @@ fn windows_folder() -> Result<&'static Path, String> {
     folder.as_deref().map_err(Clone::clone)
 }
 
-/// Runs `<Windows folder>\System32\<program>` with `args`, stdin closed and stderr discarded,
-/// and waits at most `timeout` for it to exit, and then up to [`OUTPUT_GRACE`] longer for its
-/// output to end. Returns its exit status and standard output; a program that does not exit in
-/// time is killed and reported as an error, and so is output that a process it started holds
-/// open past that, or output that could not be read.
-pub(crate) fn run_system32(
+/// The absolute path of `program` under `System32` of the Windows folder that the registry
+/// names. Whether the file exists is not looked at.
+pub fn system32(program: &str) -> Result<PathBuf, String> {
+    Ok(windows_folder()?.join("System32").join(program))
+}
+
+/// Runs `<Windows folder>\System32\<program>` with `args`, as [`run`] does.
+pub fn run_system32(
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(ExitStatus, Vec<u8>), String> {
-    let path = windows_folder()?.join("System32").join(program);
-    let mut child = Command::new(&path)
+    run(&system32(program)?, args, timeout)
+}
+
+/// Runs the program at `path` with `args`, stdin closed and stderr discarded, and waits at
+/// most `timeout` for it to exit, and then up to [`OUTPUT_GRACE`] longer for its output to end.
+/// Returns its exit status and standard output; a program that does not exit in time is killed
+/// and reported as an error, and so is output that a process it started holds open past that,
+/// or output that could not be read.
+///
+/// `path` is given to the system as it is: pass an absolute path, so that nothing is looked for
+/// in the current directory or on `PATH`.
+pub fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<(ExitStatus, Vec<u8>), String> {
+    let program = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+    let program = program.as_str();
+    let mut child = Command::new(path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -113,9 +130,22 @@ pub(crate) fn run_system32(
     Ok((status, bytes))
 }
 
+/// The output of a program as text. Output that starts with the UTF-16 byte order mark (FF FE)
+/// is read as UTF-16; anything else as UTF-8, where a byte that is not UTF-8 becomes U+FFFD.
+/// A byte order mark is left out.
+pub fn text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> =
+            rest.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// How long the output may still take to end after the program exited, beyond its time limit.
 /// Without it, a program that exits just before the limit could be reported as giving no output.
-pub(crate) const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+pub const OUTPUT_GRACE: Duration = Duration::from_secs(5);
 
 /// Until when the output is waited for, once the program exited by `deadline`.
 fn output_deadline(deadline: Instant) -> Instant {
@@ -219,6 +249,17 @@ mod tests {
         ] {
             assert!(checked_windows_folder(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn output_is_read_as_utf8_or_by_its_utf16_mark() {
+        assert_eq!(text(b"{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(text(b"\xEF\xBB\xBF{}"), "{}");
+        assert_eq!(text(b"\xFF\xFE{\x00}\x00"), "{}");
+        // An odd last byte of UTF-16 is dropped, and a byte that is not UTF-8 is replaced.
+        assert_eq!(text(b"\xFF\xFEa\x00b"), "a");
+        assert_eq!(text(b"a\xFFb"), "a\u{fffd}b");
+        assert_eq!(text(b""), "");
     }
 
     #[test]

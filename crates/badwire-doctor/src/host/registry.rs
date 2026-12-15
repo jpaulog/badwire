@@ -2,11 +2,11 @@
 //! Reads one `REG_SZ` value under `HKEY_LOCAL_MACHINE`, through the `winreg` crate, in the
 //! 64-bit view, without starting a program and without reading the environment. This crate
 //! keeps `forbid(unsafe_code)`; the unsafe calls into the registry API are `winreg`'s.
+//! Nothing here writes to the registry.
 
 /// What reading one value gave. Outside Windows only [`Read::Failed`] is made.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) enum Read {
+pub enum Read {
     /// The key does not exist.
     NoKey,
     /// The key exists, without the value.
@@ -20,7 +20,7 @@ pub(crate) enum Read {
 /// Reads the `REG_SZ` value `value` of `HKLM\<key>`. Only `REG_SZ` is taken: a `REG_EXPAND_SZ`
 /// would name the environment, which this module does not trust.
 #[cfg(windows)]
-pub(crate) fn hklm_sz(key: &str, value: &str) -> Read {
+pub fn hklm_sz(key: &str, value: &str) -> Read {
     use std::io::ErrorKind;
 
     use winreg::RegKey;
@@ -44,15 +44,14 @@ pub(crate) fn hklm_sz(key: &str, value: &str) -> Read {
 
 /// Outside Windows there is no registry.
 #[cfg(not(windows))]
-pub(crate) fn hklm_sz(_key: &str, _value: &str) -> Read {
+pub fn hklm_sz(_key: &str, _value: &str) -> Read {
     Read::Failed(String::from("the registry exists on Windows only"))
 }
 
 /// Whether a key and one of its values exist. Outside Windows only [`Presence::Failed`] is
 /// made.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) enum Presence {
+pub enum Presence {
     /// The key does not exist.
     NoKey,
     /// The key exists, without the value.
@@ -66,7 +65,7 @@ pub(crate) enum Presence {
 /// Reads whether `HKLM\<key>` exists and holds a value named `value`, of any type, in the
 /// 64-bit view. The value's data is not used.
 #[cfg(windows)]
-pub(crate) fn hklm_presence(key: &str, value: &str) -> Presence {
+pub fn hklm_presence(key: &str, value: &str) -> Presence {
     use std::io::ErrorKind;
 
     use winreg::RegKey;
@@ -91,8 +90,7 @@ pub(crate) fn hklm_presence(key: &str, value: &str) -> Presence {
 
 /// Outside Windows there is no registry, and only a test asks.
 #[cfg(not(windows))]
-#[allow(dead_code)]
-pub(crate) fn hklm_presence(_key: &str, _value: &str) -> Presence {
+pub fn hklm_presence(_key: &str, _value: &str) -> Presence {
     Presence::Failed(String::from("the registry exists on Windows only"))
 }
 

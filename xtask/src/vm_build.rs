@@ -20,10 +20,11 @@ use crate::process::{self, Ended};
 pub(crate) const VM_TARGET: &str = "x86_64-pc-windows-msvc";
 
 /// The packages built for the VM.
-pub(crate) const PACKAGES: [&str; 2] = ["badwire-probe", "badwire-vmtests"];
+pub(crate) const PACKAGES: [&str; 3] = ["badwire-probe", "badwire-vmtests", "badwire-cli"];
 
-/// The executables copied into the VM.
-pub(crate) const BINARIES: [&str; 2] = ["badwire-probe.exe", "badwire-vmtests.exe"];
+/// The executables copied into the VM. The probe stays first: the harness runs the host's part
+/// of a test with the first of them. `badwire.exe` is there for `badwire doctor`.
+pub(crate) const BINARIES: [&str; 3] = ["badwire-probe.exe", "badwire-vmtests.exe", "badwire.exe"];
 
 /// The flag that links the C runtime statically.
 pub(crate) const STATIC_CRT: &str = "-Ctarget-feature=+crt-static";
@@ -161,7 +162,13 @@ mod tests {
         assert!(joined.starts_with("build --release --locked --target x86_64-pc-windows-msvc"));
         assert!(joined.contains("--target-dir"));
         assert!(args.iter().any(|arg| arg.ends_with("vm-build")));
-        assert!(joined.ends_with("--package badwire-probe --package badwire-vmtests"));
+        assert!(
+            joined.ends_with(
+                "--package badwire-probe --package badwire-vmtests --package badwire-cli"
+            )
+        );
+        // One executable for each package, the probe first.
+        assert_eq!(BINARIES, ["badwire-probe.exe", "badwire-vmtests.exe", "badwire.exe"]);
         let env: Vec<(String, String)> = command
             .get_envs()
             .filter_map(|(key, value)| {

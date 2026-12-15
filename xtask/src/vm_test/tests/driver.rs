@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Runs whose selected tests include one that loads a driver: the WinDivert archive, the policy
-//! reports and the restore at the end. Like the rest of these tests, they use the fake runner
-//! and the fake host: no archive is read, nothing is unpacked and no VM is touched.
+//! Runs whose selected tests include one that loads a driver: the WinDivert archive, the doctor
+//! and policy reports and the restore at the end. Like the rest of these tests, they use the
+//! fake runner and the fake host: no archive is read, nothing is unpacked, no `badwire doctor`
+//! runs and no VM is touched.
 
+use badwire_doctor::report::{
+    ARCHITECTURE, CODE_INTEGRITY_EVENTS, Check, DRIVER_FILES, DRIVER_POLICY, ELEVATION,
+    LOADED_DRIVER, Report, Status,
+};
 use badwire_vmtests::catalog::Selection;
 
 use super::*;
@@ -10,6 +15,8 @@ use crate::config::WindivertConfig;
 
 const PIN: &str = "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15";
 const X64: &str = "C:\\badwire-test\\windivert\\unpacked\\WinDivert-2.2.2-A\\x64";
+const BADWIRE: &str = "C:\\badwire-test\\bin\\badwire.exe";
+const DOCTOR: &str = "C:\\badwire-test\\results\\doctor";
 
 /// A test that loads a driver and is built, which the catalog does not need to hold for the
 /// harness to be tested.
@@ -42,7 +49,49 @@ fn driver_config() -> Config {
 
 fn payload() -> Value {
     json!({ "host_sha256": PIN.to_uppercase(), "guest_sha256": PIN.to_uppercase(),
-        "unpacked": true, "x64": [X64] })
+        "unpacked": true, "x64": [X64], "placed": ["WinDivert.dll", "WinDivert64.sys"] })
+}
+
+/// What `badwire doctor --json` prints: every check `ok` but the events, which are `events`,
+/// with `loaded` as the details of the loaded driver.
+fn doctor_report(loaded: Value, events: Status) -> String {
+    let report = Report::new(vec![
+        Check::new(ELEVATION, Status::Ok, "elevated", json!({ "elevated": true })),
+        Check::new(ARCHITECTURE, Status::Ok, "x64", json!({ "native": "AMD64" })),
+        Check::new(DRIVER_FILES, Status::Ok, "pinned", json!({ "verified": true })),
+        Check::new(LOADED_DRIVER, Status::Ok, "the driver", loaded),
+        Check::new(DRIVER_POLICY, Status::Ok, "mode", json!({ "mode": "evaluation" })),
+        Check::new(
+            CODE_INTEGRITY_EVENTS,
+            events,
+            "1 audited load names WinDivert",
+            json!({ "events": [] }),
+        ),
+    ]);
+    report.json().unwrap()
+}
+
+/// The report of a VM in evaluation mode that holds no WinDivert service: clean.
+fn clean_doctor() -> String {
+    doctor_report(json!({ "state": "not_installed", "opened": false, "version": null }), Status::Ok)
+}
+
+/// A report that says the driver runs, as a test that left it behind would have it.
+fn doctor_with_a_driver() -> String {
+    doctor_report(
+        json!({ "state": "running", "opened": true, "closed": true,
+            "version": { "major": 2, "minor": 2 } }),
+        Status::Ok,
+    )
+}
+
+fn doctor_file(text: &str) -> Answer {
+    Answer::Json(json!({ "exists": true, "text": text }))
+}
+
+/// Makes the fake guest's doctor print `before` in the first run and `after` in the second.
+fn doctor_prints(bench: &Bench, before: &str, after: &str) {
+    bench.runner.set("doctor-read", vec![doctor_file(before), doctor_file(after)]);
 }
 
 fn policy_text(mode: &str) -> String {
@@ -66,6 +115,16 @@ fn driver_bench() -> Bench {
             Answer::Json(json!(policy_text("evaluation"))),
         ],
     );
+    // `badwire doctor` has queues of its own: it is started, polled and read like the tests,
+    // and here it ends at once with a clean report, before and after.
+    bench.runner.route("launch", " doctor --json ", "doctor-launch");
+    bench.runner.route("poll", "\\results\\doctor\\", "doctor-poll");
+    bench.runner.route("read", "\\results\\doctor\\", "doctor-read");
+    bench
+        .runner
+        .json("doctor-launch", json!({ "pid": 50, "created": "2026-12-14T15:04:00.0000000Z" }));
+    bench.runner.json("doctor-poll", json!({ "alive": false, "exit_code": "0 \r\n" }));
+    doctor_prints(&bench, &clean_doctor(), &clean_doctor());
     collects(&bench, guest_document(json!(true), &[(DRIVER_TEST.id, "passed")]));
     bench
 }
@@ -84,6 +143,38 @@ fn driver_test(summary: &Summary) -> &TestReport {
 
 fn body_of(bench: &Bench, name: &str) -> String {
     bench.runner.calls.borrow().iter().find(|s| s.name == name).unwrap().body.clone()
+}
+
+/// The script that started `badwire-vmtests`.
+fn tests_launch(bench: &Bench) -> String {
+    let calls = bench.runner.calls.borrow();
+    let found = calls.iter().find(|s| s.name == "launch" && s.body.contains("badwire-vmtests.exe"));
+    found.unwrap().body.clone()
+}
+
+/// The scripts that started `badwire doctor`, in order.
+fn doctor_launches(bench: &Bench) -> Vec<String> {
+    let calls = bench.runner.calls.borrow();
+    calls
+        .iter()
+        .filter(|s| s.name == "launch" && s.body.contains(" doctor --json "))
+        .map(|s| s.body.clone())
+        .collect()
+}
+
+/// A run of T-DRV-1 alone, by its ID: the test whose verdict takes the doctor reports.
+fn run_t_drv_1(bench: &Bench) -> Summary {
+    let plan = Plan {
+        suite: None,
+        filter: Some(String::from("T-DRV-1")),
+        selection: catalog::select(None, Some("T-DRV-1")).unwrap(),
+    };
+    collects(bench, guest_document(json!(true), &[("T-DRV-1", "passed")]));
+    run(&bench.runner, &bench.host, &driver_config(), &plan, &bench.dir, false, None)
+}
+
+fn t_drv_1(summary: &Summary) -> &TestReport {
+    summary.tests.iter().find(|test| test.id == "T-DRV-1").unwrap()
 }
 
 #[test]
@@ -105,9 +196,11 @@ fn a_driver_run_checks_the_archive_reports_the_policy_and_restores_at_the_end() 
             "payload",
             "firewall",
             "service",
+            "doctor-before",
             "policy-before",
             "run",
             "policy-after",
+            "doctor-after",
             "collect",
             "final-restore",
             "final-start",
@@ -129,9 +222,12 @@ fn a_driver_run_checks_the_archive_reports_the_policy_and_restores_at_the_end() 
     let payload = body_of(&bench, "payload");
     assert!(payload.contains(&quote(&expected)), "{payload}");
     assert!(payload.contains(&format!("$pin = '{PIN}'")), "{payload}");
-    // The tests get the unpacked folder the guest reported.
-    let launch = body_of(&bench, "launch");
-    assert!(launch.contains(&format!("--vm-id {VM_ID} --windivert {X64} 1>")), "{launch}");
+    // The tests get the unpacked folder the guest reported, and the doctor to run.
+    let launch = tests_launch(&bench);
+    assert!(
+        launch.contains(&format!("--vm-id {VM_ID} --windivert {X64} --badwire {BADWIRE} 1>")),
+        "{launch}"
+    );
 
     // Both policy reports are saved in the run folder and say what they found.
     let before = fs::read_to_string(bench.dir.join("policy-before.json")).unwrap();
@@ -171,7 +267,13 @@ fn a_driver_run_checks_the_archive_reports_the_policy_and_restores_at_the_end() 
     assert_eq!(restores[0], restores[1]);
 
     let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
-    for name in ["policy-before.json", "policy-after.json", "vm/results.json"] {
+    for name in [
+        "doctor-before.json",
+        "doctor-after.json",
+        "policy-before.json",
+        "policy-after.json",
+        "vm/results.json",
+    ] {
         assert!(summary.artefacts.contains(&String::from(name)), "{name}: {:?}", summary.artefacts);
     }
     let written: Value =
@@ -217,12 +319,23 @@ fn the_full_suite_is_a_driver_run_and_reports_the_tests_not_built_as_skipped() {
         ("T-DRV-1", TestResult::Passed)
     );
     assert!(summary.tests[2..].iter().all(|test| test.result == TestResult::Skipped));
-    let launch = body_of(&bench, "launch");
+    let launch = tests_launch(&bench);
     assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
-    assert!(launch.contains(&format!("--vm-id {VM_ID} --windivert {X64} 1>")), "{launch}");
-    for name in
-        ["archive", "payload", "policy-before", "policy-after", "final-restore", "final-start"]
-    {
+    assert!(
+        launch.contains(&format!("--vm-id {VM_ID} --windivert {X64} --badwire {BADWIRE} 1>")),
+        "{launch}"
+    );
+    for name in [
+        "archive",
+        "payload",
+        "doctor-before",
+        "policy-before",
+        "policy-after",
+        "doctor-after",
+        "switch",
+        "final-restore",
+        "final-start",
+    ] {
         assert_eq!(step(&summary, name).result, StepResult::Ok, "{name}");
     }
 
@@ -238,9 +351,9 @@ fn the_full_suite_is_a_driver_run_and_reports_the_tests_not_built_as_skipped() {
     let summary = run(&bench.runner, &bench.host, &driver_config(), &plan, &bench.dir, false, None);
     assert!(summary.passed(), "{:?}", summary.reason);
     assert_eq!(summary.tests.len(), 1);
-    let launch = body_of(&bench, "launch");
+    let launch = tests_launch(&bench);
     assert!(launch.contains("--filter T-DRV-1 --out"), "{launch}");
-    assert!(launch.contains(&format!("--windivert {X64} 1>")), "{launch}");
+    assert!(launch.contains(&format!("--windivert {X64} --badwire {BADWIRE} 1>")), "{launch}");
     assert_eq!(bench.runner.count("restore"), 2);
 }
 
@@ -284,13 +397,13 @@ fn the_tests_may_run_for_the_sum_of_their_limits_and_no_longer_than_their_suite(
     let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
     // The smoke suite keeps its 15 minutes: its one test has 15, and the suite caps the sum.
     assert_eq!(tests_timeout(&plan(Some(Suite::Smoke), None)), minutes(15));
-    // T-DRV-1 alone: its 6 minutes and the minute for badwire-vmtests itself, not the 4 hours
+    // T-DRV-1 alone: its 10 minutes and the minute for badwire-vmtests itself, not the 4 hours
     // a run with only --filter had.
-    assert_eq!(tests_timeout(&plan(None, Some("T-DRV-1"))), minutes(6 + 1));
+    assert_eq!(tests_timeout(&plan(None, Some("T-DRV-1"))), minutes(10 + 1));
     assert_eq!(tests_timeout(&plan(None, Some("T-SMOKE-1"))), minutes(15 + 1));
     // The full suite: the two built tests, not the 4 hours of the suite. Tests that are not
     // built do not run and add nothing.
-    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 6 + 1));
+    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 10 + 1));
     assert_eq!(tests_timeout(&driver_plan()), minutes(5 + 1));
     // A suite's limit still caps a sum that is longer.
     let mut long = driver_plan();
@@ -318,15 +431,335 @@ fn a_driver_test_that_hangs_is_stopped_at_its_limit_and_the_vm_is_restored() {
     assert_eq!(step(&summary, "run").result, StepResult::Failed);
     assert!(step(&summary, "run").duration_s >= 360.0);
     assert!(step(&summary, "run").duration_s < 400.0, "{}", step(&summary, "run").duration_s);
-    // The guest still answers: its processes are stopped, the second policy report is taken
-    // and the evidence is collected, and then the VM is restored as after every driver run.
+    // The guest still answers: its processes are stopped, the second policy report and the
+    // second doctor report are taken and the evidence is collected, and then the VM is restored
+    // as after every driver run.
     assert_eq!(bench.runner.count("stop"), 1);
     assert_eq!(step(&summary, "policy-after").result, StepResult::Ok);
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Ok);
+    assert_eq!(bench.runner.count_from("doctor-launch"), 2);
     assert_eq!(bench.runner.count("collect"), 1);
     assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
     assert_eq!(bench.runner.count("restore"), 2);
     let test = driver_test(&summary);
     assert_eq!(test.result, TestResult::Error, "{:?}", test.message);
+}
+
+#[test]
+fn doctor_runs_before_and_after_the_tests_and_both_reports_are_saved() {
+    let bench = driver_bench();
+    let before = clean_doctor();
+    // An audited load that names WinDivert is a warning of doctor, and of the run: the VM is
+    // in evaluation mode, and that does not fail anything.
+    let after = doctor_report(
+        json!({ "state": "not_installed", "opened": false, "version": null }),
+        Status::Warning,
+    );
+    doctor_prints(&bench, &before, &after);
+    let summary = run_driver(&bench);
+    assert!(summary.passed(), "{summary:#?}");
+
+    // Doctor is the product's own program, started like the tests, from the folder that holds
+    // the two WinDivert files, with its output in files that the collection brings back.
+    let launches = doctor_launches(&bench);
+    assert_eq!(launches.len(), 2);
+    for (launch, name) in launches.iter().zip(["doctor-before", "doctor-after"]) {
+        let expected = format!(
+            "\"\"{BADWIRE}\" doctor --json 1> \"{DOCTOR}\\{name}.json\" 2> \
+             \"{DOCTOR}\\{name}.stderr.txt\" & echo !errorlevel! > \"{DOCTOR}\\{name}.exit.txt\"\""
+        );
+        assert!(launch.contains(&expected), "{launch}");
+    }
+    // The first report comes before the tests start and the second after they ended.
+    let order = bench.runner.calls.borrow();
+    let at = |wanted: &str| {
+        order.iter().position(|s| s.name == "launch" && s.body.contains(wanted)).unwrap()
+    };
+    let last_doctor = order
+        .iter()
+        .rposition(|s| s.name == "launch" && s.body.contains(" doctor --json "))
+        .unwrap();
+    assert!(at(" doctor --json ") < at("badwire-vmtests.exe"));
+    assert!(at("badwire-vmtests.exe") < last_doctor);
+    drop(order);
+
+    // Both are saved in the run folder as they were printed, and judged.
+    assert_eq!(fs::read_to_string(bench.dir.join("doctor-before.json")).unwrap(), before);
+    assert_eq!(fs::read_to_string(bench.dir.join("doctor-after.json")).unwrap(), after);
+    let detail = &step(&summary, "doctor-before").detail;
+    assert_eq!(
+        detail,
+        "saved as doctor-before.json; badwire doctor exited with 0; doctor is clean before \
+         (Windows Driver Policy mode: evaluation; no WinDivert service exists)"
+    );
+    let detail = &step(&summary, "doctor-after").detail;
+    assert!(detail.starts_with("saved as doctor-after.json; "), "{detail}");
+    assert!(detail.contains("doctor is clean after"), "{detail}");
+    assert!(detail.ends_with("; with a warning)"), "{detail}");
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Ok);
+    assert_eq!(summary.warnings, ["doctor after: 1 audited load names WinDivert"]);
+    // The second report waits, as the second policy report does, for Code Integrity to log.
+    assert_eq!(bench.runner.names().iter().filter(|name| **name == "policy").count(), 2);
+}
+
+#[test]
+fn a_doctor_report_that_is_not_clean_fails_the_run_and_the_tests_still_run() {
+    // Before the tests: a driver is already loaded in the VM.
+    let bench = driver_bench();
+    doctor_prints(&bench, &doctor_with_a_driver(), &clean_doctor());
+    let summary = run_driver(&bench);
+    assert!(!summary.passed());
+    let before = step(&summary, "doctor-before");
+    assert_eq!(before.result, StepResult::Failed);
+    assert!(
+        before.detail.starts_with(
+            "badwire doctor is not clean (saved as doctor-before.json; it exited with 0): before \
+             the test no WinDivert service may exist, and loaded_driver reports the state running"
+        ),
+        "{}",
+        before.detail
+    );
+    // The report is kept, the tests still run and so does everything after them: the run
+    // collects the evidence of the test on a machine that was not clean.
+    assert!(bench.dir.join("doctor-before.json").is_file());
+    assert_eq!(bench.runner.count_from("launch"), 1);
+    assert_eq!(bench.runner.count("policy"), 2);
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Ok);
+    assert_eq!(step(&summary, "collect").result, StepResult::Ok);
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+    assert_eq!(summary.reason, None, "the failed step says why");
+
+    // After the tests: the driver was left behind. A blocked load is not clean either.
+    for after in [
+        doctor_with_a_driver(),
+        doctor_report(
+            json!({ "state": "not_installed", "opened": false, "version": null }),
+            Status::Fail,
+        ),
+    ] {
+        let bench = driver_bench();
+        doctor_prints(&bench, &clean_doctor(), &after);
+        let summary = run_driver(&bench);
+        assert!(!summary.passed());
+        assert_eq!(step(&summary, "doctor-before").result, StepResult::Ok);
+        assert_eq!(step(&summary, "doctor-after").result, StepResult::Failed);
+        assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+    }
+}
+
+#[test]
+fn the_verdict_of_t_drv_1_takes_both_doctor_reports() {
+    // Clean before and after: the criterion of the catalog is met, and the test says so.
+    let bench = driver_bench();
+    let mut summary = run_t_drv_1(&bench);
+    assert!(summary.passed(), "{summary:#?}");
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Passed);
+    let message = test.message.as_deref().unwrap();
+    assert!(
+        message.contains("; doctor is clean before (Windows Driver Policy mode: "),
+        "{message}"
+    );
+    assert!(message.contains("; doctor is clean after (Windows Driver Policy mode: "), "{message}");
+    for name in ["doctor-before.json", "doctor-after.json"] {
+        assert!(test.artefacts.contains(&String::from(name)), "{:?}", test.artefacts);
+    }
+    // junit.xml lists them with the test's other files.
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let junit = fs::read_to_string(bench.dir.join("junit.xml")).unwrap();
+    assert!(junit.contains("doctor-before.json&#10;doctor-after.json"), "{junit}");
+
+    // Not clean after: the test fails although its own part passed.
+    let bench = driver_bench();
+    doctor_prints(&bench, &clean_doctor(), &doctor_with_a_driver());
+    let summary = run_t_drv_1(&bench);
+    assert!(!summary.passed());
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Failed);
+    let message = test.message.as_deref().unwrap();
+    assert!(message.contains("; doctor is clean before"), "{message}");
+    assert!(
+        message.contains("; doctor-after: badwire doctor is not clean (saved as doctor-after.json"),
+        "{message}"
+    );
+
+    // A report that could not be taken is an error of the test: nothing showed a clean VM.
+    let bench = driver_bench();
+    bench.runner.set("doctor-launch", vec![Answer::Throw("Win32_Process.Create returned 9.")]);
+    let summary = run_t_drv_1(&bench);
+    assert!(!summary.passed());
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    let message = test.message.as_deref().unwrap();
+    assert!(
+        message.contains(
+            "; doctor-before: starting a process in the VM failed: Win32_Process.Create returned 9."
+        ),
+        "{message}"
+    );
+    assert!(message.contains("; doctor-after: starting a process in the VM failed"), "{message}");
+    assert_eq!(step(&summary, "doctor-before").result, StepResult::Failed);
+    // The test itself still ran.
+    assert_eq!(bench.runner.count_from("launch"), 1);
+
+    // A run that stopped before doctor ran has no report to show either.
+    let bench = driver_bench();
+    bench.runner.set("payload", vec![Answer::Throw("There is not enough space.")]);
+    let summary = run_t_drv_1(&bench);
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().starts_with("not run: "), "{:?}", test.message);
+
+    // Another driver test does not take them: the criterion is T-DRV-1's.
+    let bench = driver_bench();
+    let summary = run_driver(&bench);
+    assert!(!driver_test(&summary).message.as_deref().unwrap_or_default().contains("doctor"));
+}
+
+#[test]
+fn a_doctor_that_does_not_finish_is_stopped_and_the_run_goes_on() {
+    let bench = driver_bench();
+    bench.runner.set(
+        "doctor-poll",
+        vec![
+            Answer::Json(json!({ "alive": true, "exit_code": null })),
+            Answer::Json(json!({ "alive": true, "exit_code": null })),
+        ],
+    );
+    let summary = run_driver(&bench);
+    assert!(!summary.passed());
+    let before = step(&summary, "doctor-before");
+    assert_eq!(before.result, StepResult::Failed);
+    assert_eq!(
+        before.detail,
+        format!(
+            "the process did not finish within {} s; 1 of its processes in the VM were stopped",
+            DOCTOR_LIMIT.as_secs()
+        )
+    );
+    assert!(before.duration_s >= DOCTOR_LIMIT.as_secs_f64());
+    assert!(before.duration_s < DOCTOR_LIMIT.as_secs_f64() + 60.0, "{}", before.duration_s);
+    // The tests ran all the same, and the second doctor run was tried too.
+    assert_eq!(bench.runner.count_from("launch"), 1);
+    assert_eq!(driver_test(&summary).result, TestResult::Passed);
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Failed);
+    assert_eq!(bench.runner.count("stop"), 2);
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+}
+
+#[test]
+fn a_doctor_that_prints_no_report_fails_its_step_and_what_it_printed_is_kept() {
+    // Text that is not the document: kept as it came, as a .txt file.
+    let bench = driver_bench();
+    bench
+        .runner
+        .set("doctor-poll", vec![Answer::Json(json!({ "alive": false, "exit_code": "101" }))]);
+    doctor_prints(&bench, "thread 'main' panicked", &clean_doctor());
+    let mut summary = run_driver(&bench);
+    assert!(!summary.passed());
+    let before = step(&summary, "doctor-before");
+    assert_eq!(before.result, StepResult::Failed);
+    assert!(
+        before.detail.starts_with(
+            "badwire doctor is not clean (saved as doctor-before.txt; it exited with 101): what \
+             `badwire doctor --json` printed is not its JSON document"
+        ),
+        "{}",
+        before.detail
+    );
+    assert!(
+        before.detail.ends_with("; its stderr is collected as vm/doctor/doctor-before.stderr.txt")
+    );
+    assert_eq!(
+        fs::read_to_string(bench.dir.join("doctor-before.txt")).unwrap(),
+        "thread 'main' panicked"
+    );
+    assert!(!bench.dir.join("doctor-before.json").exists());
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(summary.artefacts.contains(&String::from("doctor-before.txt")));
+
+    // No output file at all, a read that fails, and a doctor that was killed.
+    let cases: [(Answer, &str); 2] = [
+        (
+            Answer::Json(json!({ "exists": false, "text": null })),
+            "badwire doctor (it exited with 0) wrote no report",
+        ),
+        (Answer::Throw("Access is denied."), "reading the doctor report failed: Access is denied."),
+    ];
+    for (answer, expected) in cases {
+        let bench = driver_bench();
+        bench.runner.set("doctor-read", vec![answer]);
+        let summary = run_driver(&bench);
+        assert!(!summary.passed(), "{expected}");
+        let before = step(&summary, "doctor-before");
+        assert_eq!(before.result, StepResult::Failed, "{expected}");
+        assert!(before.detail.starts_with(expected), "{expected}: {}", before.detail);
+        assert_eq!(bench.runner.count_from("launch"), 1, "{expected}: the tests ran");
+        assert_eq!(step(&summary, "final-restore").result, StepResult::Ok, "{expected}");
+    }
+    let bench = driver_bench();
+    bench
+        .runner
+        .set("doctor-poll", vec![Answer::Json(json!({ "alive": false, "exit_code": null }))]);
+    let summary = run_driver(&bench);
+    // The report is judged from what it says, never from the exit code: a clean document of a
+    // doctor whose exit code was lost is still clean.
+    assert!(summary.passed(), "{summary:#?}");
+    assert!(
+        step(&summary, "doctor-before")
+            .detail
+            .contains("badwire doctor ended without an exit code"),
+        "{}",
+        step(&summary, "doctor-before").detail
+    );
+}
+
+#[test]
+fn a_vm_that_stops_answering_during_doctor_is_restored_by_the_watchdog() {
+    // No answer while the first report is read: nothing else is asked of the VM.
+    let bench = driver_bench();
+    bench.runner.set(
+        "doctor-read",
+        vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })],
+    );
+    let summary = run_driver(&bench);
+    assert!(!summary.passed());
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(
+            "the VM stopped answering (reading the doctor report gave no answer within 60 s)"
+        ),
+        "{reason}"
+    );
+    assert_eq!(
+        names(&summary)[11..],
+        ["doctor-before", "watchdog", "final-restore", "final-start"]
+    );
+    assert_eq!(bench.runner.count_from("launch"), 0, "the tests never started");
+    assert_eq!(bench.runner.count("restore"), 3);
+
+    // No answer in the second run, after a test that failed to start: both reasons are kept.
+    let bench = driver_bench();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.set("launch", vec![Answer::Throw("Win32_Process.Create returned 9.")]);
+    bench.runner.set(
+        "doctor-read",
+        vec![
+            doctor_file(&clean_doctor()),
+            Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) }),
+        ],
+    );
+    let summary = run_driver(&bench);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(
+            "starting a process in the VM failed: Win32_Process.Create returned 9.; then the VM \
+             stopped answering (reading the doctor report gave no answer within 60 s)"
+        ),
+        "{reason}"
+    );
+    assert_eq!(bench.runner.count("collect"), 0);
+    assert_eq!(bench.runner.count("restore"), 3);
 }
 
 #[test]
@@ -352,9 +785,12 @@ fn a_run_without_a_driver_test_is_as_before() {
     for script in ["archive", "payload", "policy"] {
         assert_eq!(bench.runner.count(script), 0, "{script}");
     }
+    assert_eq!(bench.runner.count_from("doctor-launch"), 0);
     assert_eq!(bench.runner.count("restore"), 1);
-    assert!(!body_of(&bench, "launch").contains("--windivert"));
+    assert!(!tests_launch(&bench).contains("--windivert"));
+    assert!(!tests_launch(&bench).contains("--badwire"));
     assert!(!bench.dir.join("policy-before.json").exists());
+    assert!(!bench.dir.join("doctor-before.json").exists());
 }
 
 /// Only the setup checks and the archive's hash ran, and the run says nothing was changed.
@@ -458,7 +894,7 @@ fn an_absolute_archive_path_is_used_as_it_is() {
 #[test]
 fn a_payload_that_differs_or_does_not_unpack_stops_the_run_and_the_vm_is_still_restored() {
     type Change = fn(&mut Value);
-    let cases: [(Change, &str); 8] = [
+    let cases: [(Change, &str); 10] = [
         (
             |report| report["guest_sha256"] = json!("B".repeat(64)),
             "the WinDivert archive differs in the VM after the copy",
@@ -488,6 +924,14 @@ fn a_payload_that_differs_or_does_not_unpack_stops_the_run_and_the_vm_is_still_r
                 report["x64"] = json!(["C:\\badwire-test\\windivert\\unpacked\\a & calc\\x64"]);
             },
             "which is not a plain path under",
+        ),
+        (
+            |report| report["placed"] = json!(["WinDivert.dll"]),
+            "the VM did not put WinDivert64.sys next to badwire.exe",
+        ),
+        (
+            |report| report["placed"] = json!([]),
+            "the VM did not put WinDivert.dll, WinDivert64.sys next to badwire.exe",
         ),
     ];
     for (change, expected) in cases {
@@ -528,6 +972,7 @@ fn the_unpacked_folder_must_be_a_plain_path_under_the_payload_folder() {
         guest_sha256: PIN.to_uppercase(),
         unpacked: true,
         x64: vec![folder.to_owned()],
+        placed: vec![String::from("windivert.dll"), String::from("WinDivert64.sys")],
     };
     assert_eq!(payload_folder(&report(X64), PIN).as_deref(), Ok(X64));
     let lower = X64.to_lowercase();
@@ -576,7 +1021,7 @@ fn a_policy_report_that_fails_is_a_warning_and_the_test_still_runs() {
         let summary = run_driver(&bench);
         assert!(summary.passed(), "{expected}: {:?}", summary.reason);
         assert_eq!(driver_test(&summary).result, TestResult::Passed, "{expected}");
-        assert_eq!(bench.runner.count("launch"), 1, "{expected}: the test ran");
+        assert_eq!(bench.runner.count_from("launch"), 1, "{expected}: the test ran");
         assert_eq!(bench.runner.count("policy"), 2, "{expected}: both reports were tried");
         for name in ["policy-before", "policy-after"] {
             let step = step(&summary, name);
@@ -628,7 +1073,16 @@ fn the_vm_is_restored_at_the_end_after_a_quick_error() {
     );
     assert_eq!(
         names(&summary)[11..],
-        ["policy-before", "run", "policy-after", "collect", "final-restore", "final-start"]
+        [
+            "doctor-before",
+            "policy-before",
+            "run",
+            "policy-after",
+            "doctor-after",
+            "collect",
+            "final-restore",
+            "final-start"
+        ]
     );
     assert_eq!(bench.runner.count("restore"), 2);
 
@@ -673,11 +1127,12 @@ fn after_the_watchdog_the_final_restore_leaves_the_vm_running() {
     assert_eq!(bench.runner.count("start"), 2);
     assert_eq!(
         names(&summary)[11..],
-        ["policy-before", "run", "watchdog", "final-restore", "final-start"]
+        ["doctor-before", "policy-before", "run", "watchdog", "final-restore", "final-start"]
     );
     assert_eq!(step(&summary, "final-start").detail, "started from Saved; the VM is Running");
     // Nothing is asked of a VM that stopped answering.
     assert_eq!(bench.runner.count("policy"), 1);
+    assert_eq!(bench.runner.count_from("doctor-launch"), 1);
     assert_eq!(bench.runner.count("collect"), 0);
 }
 
@@ -747,7 +1202,8 @@ fn a_first_restore_that_fails_is_not_followed_by_a_final_restore() {
 fn every_call_of_a_driver_run_has_a_time_limit_and_only_guest_scripts_read_the_password() {
     let bench = driver_bench();
     let _ = run_driver(&bench);
-    let guest = ["direct", "ping", "prepare", "payload", "policy", "launch", "poll", "collect"];
+    let guest =
+        ["direct", "ping", "prepare", "payload", "policy", "launch", "poll", "read", "collect"];
     let mut seen = Vec::new();
     for script in bench.runner.calls.borrow().iter() {
         assert!(script.timeout > Duration::ZERO, "{}", script.name);

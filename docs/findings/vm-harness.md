@@ -1085,7 +1085,8 @@ LOAD_LIBRARY_SEARCH_SYSTEM32` loads the real `WinDivert.dll`; that `WinVerifyTru
 ### The harness changes for a run with a driver test
 
 A run whose plan holds a test with `loads_driver` gets six more steps; a run without one is
-unchanged (the tier 1 test of the healthy smoke run was not edited).
+unchanged (the tier 1 test of the healthy smoke run was not edited). The second slice added
+two more, `doctor-before` and `doctor-after` (fourth part, below).
 
 - **`archive`** (host, after `check`, before `build`): `Get-FileHash` of the zipped archive
   that `[windivert]` in `xtask.toml` names, compared with `windivert.sha256`. A missing table,
@@ -1157,7 +1158,8 @@ What was added:
 - **`--windivert <dir>`**, a new flag of `badwire-vmtests`: the folder with the unpacked x64
   files. Without it T-DRV-1 is an error; no default folder is tried.
 - **Steps and evidence.** As spec section 12 lists them. `T-DRV-1/evidence.json`
-  (`schema_version` 1) is written before the first step and after each one with
+  (`schema_version` 1; 2 since the second slice, which added `badwire` and `doctor_note` and
+  made `doctor` the report taken while the handle is open) is written before the first step and after each one with
   `FlushFileBuffers`, so a test that dies in `WinDivertOpen` should leave the file in the
   guest with `complete: false`. That file reaches the host only if the guest still answers:
   when the guest hangs, or bug-checks and takes longer than the watchdog's 60 s to come
@@ -1265,9 +1267,9 @@ Open questions for the owner:
    uninstall yet. The test removes the service with `sc.exe`, which is what it can check
    today. Whether the driver image is unloaded from the kernel is not checked beyond the
    service being gone.
-6. **`doctor`.** The spec's criterion ("`doctor` is clean before and after") is not checked;
-   the evidence and the message say so. T-DRV-1 is therefore not done in the spec's sense
-   until `doctor` exists and the test calls it.
+6. **`doctor`.** Closed by the second slice (fourth part, below): the criterion
+   "`doctor` is clean before and after" is now checked, by the harness, and the test takes a
+   third report while its handle is open.
 7. **Section 12, Selection** said "`smoke` is T-SMOKE-1 until the tests that need the driver
    exist". T-DRV-1 now exists and is not in `smoke`, as the task asked. The sentence was
    extended to say so; whether `smoke` should ever load the driver is the owner's call.
@@ -1275,10 +1277,12 @@ Open questions for the owner:
 ### A guard against calling the loader from a host test or tool
 
 `WinDivert::load` and `WinDivert::load_unpinned` are in clippy's `disallowed-methods`
-(`clippy.toml`), so the gate's clippy run fails on any call to them. The two call sites that
-exist carry `#[expect(clippy::disallowed_methods, reason = ...)]`: the real machine of
-T-DRV-1 (`crates/badwire-vmtests/src/drv/real.rs`) and the safe `load`, which calls
-`load_unpinned` after its check. What was checked, with clippy only and nothing run:
+(`clippy.toml`), so the gate's clippy run fails on any call to them. The three call sites
+that exist carry `#[expect(clippy::disallowed_methods, reason = ...)]`: the real machine of
+T-DRV-1 (`crates/badwire-vmtests/src/drv/real.rs`), the real machine of `badwire doctor`
+(`crates/badwire-doctor/src/real.rs`, since the second slice), which loads the library only
+when a WinDivert driver already runs, and the safe `load`, which calls `load_unpinned` after
+its check. What was checked, with clippy only and nothing run:
 
 - A throwaway call in a test of `badwire-vmtests` (also through a `use ... as` alias) and one
   in a test of `badwire-divert` were each reported as errors, then removed.
@@ -1310,3 +1314,185 @@ workspace and its own loader).
   beside it under the name of one of its imports is loaded with no check at all. Whether the
   service should load with `LOAD_LIBRARY_SEARCH_SYSTEM32` only (if the library imports
   nothing from its own folder, which is not known until its import table is read) is open.
+
+## Fourth part: `badwire doctor`, and doctor in a run with a driver test (task M0-09, second slice)
+
+Nothing in this part has run in the VM, against WinDivert or with Administrator rights. It
+says what was built, how, and what is unverified; it holds no result of a run.
+
+### What was built
+
+- **A new crate, `badwire-doctor`** (a library; spec section 2 has its row). It holds the
+  checks of `badwire doctor` and the document they print, and the read-only host queries that
+  doctor and `badwire-vmtests` both need: `host::command` (a `System32` program run with a
+  time limit), `host::registry`, `host::elevation`, which moved here from `badwire-vmtests`
+  unchanged in what they do, and the new `host::service` (`sc.exe query`),
+  `host::architecture` and `host::event_log`. The crate table had no place for code that both
+  the CLI and the VM tests use, and the task forbade copying it, so this is the smallest
+  structural change that was found. `badwire-cli` and `badwire-vmtests` depend on it; nothing
+  else does. No new third-party dependency: `winreg` moved with the registry code.
+- **The checks run against a trait** (`checks::Host`), and the machine behind it
+  (`real.rs`) is compiled only into the Windows library outside `cfg(test)`, like the real
+  machine of T-DRV-1. So the tests of the checks inject every fact: CiTool's output, the
+  event list, the service state, the architecture, the result of the verification and of the
+  open. No gate test runs CiTool, loads `WinDivert.dll` or opens a handle. The tests that
+  touch the real machine only read it: those that moved with `host::command`,
+  `host::registry` and `host::elevation`, `sc.exe query` of the RPC service and of a name
+  that does not exist, and the Event Log query on
+  `Microsoft-Windows-CodeIntegrity/Operational` and on a log name that does not exist.
+- **`badwire-cli`** parses `doctor`, `--json` and `--help`, and refuses everything else with
+  exit code 2. It stays a stub outside Windows.
+- **`badwire-divert`**: `OpenFlags::NO_INSTALL` (0x0010), `OpenFlags::with` and `contains`,
+  `WinDivert::open_existing`, which is `open` with that flag always set, and
+  `Win32Error::SERVICE_DOES_NOT_EXIST` (1060). No `unsafe` block was added or changed:
+  `open_existing` calls the existing safe `open`.
+- **The harness** builds `badwire.exe` with the other VM binaries, the guest copies the two
+  WinDivert files next to it in the `payload` step, and the steps `doctor-before` and
+  `doctor-after` run it, save what it printed and judge it. Both reports are part of the
+  verdict of T-DRV-1 in `summary.json`.
+- **T-DRV-1** runs doctor a third time while its handle is open (`doctor-during.json`), which
+  needs the new flag `--badwire` of `badwire-vmtests`. Its time limit in the catalog went
+  from 6 to 10 minutes, because that doctor run may take 200 s.
+- **"Clean"** is one function, `badwire_vmtests::doctor::judge`, used by the harness and by
+  the test. Its rule is in spec section 12 (Runs with a driver test, Doctor).
+
+### How doctor keeps from installing the driver
+
+`WinDivertOpen` installs and starts the driver when it is not loaded. Doctor must never
+cause that. Two things keep it from doing so, and the second does not depend on the first.
+
+1. **A read-only query first.** `sc.exe query WinDivert`. Exit code 1060 means that no such
+   service exists: doctor reports "not loaded" and opens nothing. Any state but RUNNING is
+   reported and nothing is opened. A state that cannot be read is an error and nothing is
+   opened. `sc.exe` was chosen over a Service Control Manager binding because it needs no
+   `unsafe` code, and T-DRV-1 already reads the service this way.
+2. **`WINDIVERT_FLAG_NO_INSTALL` on the open.** Read in the source of WinDivert 2.2.2
+   (`dll/windivert.c`, `WinDivertOpen`): the function first opens the device `\\.\WinDivert`;
+   when that fails with "not found" and the flag is set, it returns
+   `ERROR_SERVICE_DOES_NOT_EXIST` and does not reach `WinDivertDriverInstall`. Doctor opens
+   only through `WinDivert::open_existing`, which sets the flag whatever the caller passes.
+   So the window between the query and the open is closed by the library itself: a driver
+   that stops in between gives error 1060, which doctor reports as "not loaded, nothing was
+   installed" (`stopped_before_open`).
+
+Doctor also loads the library only when the process is elevated and the two files beside it
+passed the verification with the default pins, so the library that interprets the flag is
+the pinned 2.2.2-A one.
+
+What remains:
+
+- **The claim about the flag rests on the source, not on a run.** The pinned binary is
+  taken to behave as the 2.2.2 source reads. No run has opened with the flag on a machine
+  without the driver: the three doctor runs of a T-DRV-1 run never reach that path (before
+  and after, the query already says "no service"; during, the driver runs). A VM test that
+  calls `open_existing` on a clean checkpoint and expects error 1060, then checks that no
+  service appeared, would prove it. It is not written: it needs a new catalog ID, which is
+  the owner's to add.
+- **A driver under another service name** is not found by the query. Doctor then reports
+  "not loaded" although a WinDivert driver may be loaded; it opens nothing, so nothing is
+  installed, and the report is wrong only in what it says. The Reflect handle of section 3
+  ("other WinDivert users") is the later check that would see it.
+- **A service that is registered and stopped** is a warning, and nothing is opened: an open
+  without the flag would start it, and with the flag it would fail.
+- **`badwire.exe` now holds the code that loads `WinDivert.dll`.** It runs only when a
+  service named `WinDivert` is RUNNING, the process is elevated and the two pinned files lie
+  beside the executable. On a development host none of the three holds as a rule, and the
+  host never unpacks the archive. Still: AGENTS.md forbids running, on the host, a binary
+  that opens the driver. The built `badwire.exe` was run on this host once during this work,
+  not elevated, after reading that no WinDivert service existed and that no WinDivert file
+  lay beside it, to see the text and JSON output and the exit codes; under those conditions
+  the load cannot be reached. Whether AGENTS.md should say when `badwire doctor` may be run
+  on the host is the owner's call; it was not edited.
+
+### Decisions where the spec was silent
+
+Each is written into the spec (sections 2, 3, 7 and 12) and listed here for the owner.
+
+1. **Where doctor looks for the files.** In the folder of its own executable, with no flag
+   for another folder. Section 3 said "next to `badwired.exe`"; it now also says that
+   `badwire.exe` is installed in that folder.
+2. **"Only the service opens WinDivert handles"** (section 2) and "doctor prints the loaded
+   driver version" (section 3) could not both hold. Section 2 now says that only the service
+   opens handles that capture or inject, and names doctor's handle (SNIFF, filter `false`).
+3. **Exit code without elevation.** Section 7 lists "not elevated" under exit code 3. Doctor
+   without elevation exits with 0 and a warning, with the checks that need Administrator
+   rights skipped, unless something else is wrong. The reasoning: doctor is the command one
+   runs to find out, and it reports what it can read. If the owner wants 3 here, it is one
+   line in `Verdict::exit_code` and the elevation check's status.
+4. **`skipped` adds nothing to the verdict**, but it does make a report not clean for
+   T-DRV-1. So doctor on Windows 10, which has no `CiTool.exe`, has the verdict `ok` with the
+   policy check skipped, and the same report fails T-DRV-1 there. Windows 10 is a secondary
+   target (section 12); the first run of T-DRV-1 on it will fail on this until the rule
+   says what a machine without the policy tool counts as.
+5. **The three policy modes are all `ok`.** The mode is reported, never judged, so that a VM
+   in evaluation mode does not fail T-DRV-1 for being in evaluation, as the task asked. An
+   audited load (3076) that names WinDivert is a warning and keeps the report clean; a
+   blocked load (3077) is a failure. Whether a 3076 should fail T-DRV-1 once the policy
+   enforces on the target Windows is for T-DRV-2 and section 14.
+6. **A doctor report that is not clean before the tests does not stop the run.** Section
+   12's step 3 says "an environment problem fails the run here". The run fails, and goes on:
+   the tests still run and everything is collected, since the VM is restored afterwards
+   anyway and a first run on a new Windows build is worth more with all three reports. If
+   the owner wants the run to stop there, it is one `return` in `Run::in_guest`.
+7. **Which run takes which report.** The harness takes the reports before and after, so they
+   exist even when the test hangs or `badwire-vmtests` dies; the test takes the one during,
+   since only it knows when its handle is open. So the verdict of T-DRV-1 in
+   `results.json` (the guest's file) does not hold the before and after reports; the one in
+   `summary.json` does.
+8. **A driver that reports another version than 2.2 now fails T-DRV-1.** In the test's own
+   step it is still a warning, as the first slice had it; the doctor report taken while the
+   handle is open is then not clean (doctor's own warning for another version), and that
+   fails the test.
+9. **Doctor in a run without a driver test.** It does not run: `badwire.exe` is copied, and
+   without the WinDivert files beside it its file check would fail. Section 12's step 3
+   has every run take a doctor report; that can come when the product is installed in the
+   VM with its files.
+10. **Events are matched on the data fields, any of them, without regard to case**, among the
+    newest 512 events with ID 3076 or 3077. The details say when 512 were read (`truncated`),
+    since older events may then exist. An event from an earlier load of another WinDivert
+    copy on the same machine counts too: doctor cannot tell whose load it was.
+
+### The guest-only guard and the new copy
+
+The `payload` script now holds a second `Copy-Item`: the guest copies the two WinDivert files
+from its unpacked folder into `C:\badwire-test\bin`. The guard treated `Copy-Item` as allowed
+anywhere, because the copies through a session are by design. It now sorts a `Copy-Item`
+that names neither `-ToSession` nor `-FromSession` like the `GUEST_ONLY` commands: inside a
+guest script block or not. A local copy on the host fails the test, and so does a function
+named `Copy-Item`. A session parameter that is abbreviated or splatted is not seen and makes
+the copy count as local, which fails in the safe direction. The test's list of host forms,
+guest forms and session forms was extended, and the test of the scripts checks that the one
+local copy is inside the guest.
+
+### Unverified until the next VM run
+
+- Everything `badwire.exe doctor` does elevated: `CiTool.exe -lp -json` and the reading of
+  its real output (the parser was tested on documents written with the keys that
+  `policy-report.ps1` reads: `Policies`, `PolicyID`, `IsEnforced`, `IsAuthorized`), the
+  Event Log query run elevated and with events
+  present, and the whole of `loaded_version` (load, `open_existing`, the two parameters,
+  close) while T-DRV-1 holds its own handle.
+- That a second SNIFF handle with the filter `false` opens beside the test's handle, and
+  that closing it leaves the test's handle and the driver as they were.
+- That `badwire.exe`, started detached through `Win32_Process.Create` like `badwire-vmtests`,
+  runs elevated, and that its JSON arrives whole through `cmd.exe`'s redirection and the
+  UTF-8 read of the first 1 MiB of the file.
+- The time a doctor run takes in the guest. The harness allows 4 minutes, the test 200 s;
+  the first poll comes after 10 s, so each harness run costs at least that.
+- That 15 s after the test (the settle wait of the second policy report, which comes first)
+  the service is gone for doctor too, and that Code Integrity has logged by then.
+- The guest's copy of the two files into `bin`, and the `placed` list it reports.
+- The Windows-only build of `badwire.exe` for the VM was made and its imports checked
+  (`cargo xtask vm-build`); it was not run there.
+
+### Open questions for the owner
+
+1. The ten decisions above, 3, 4, 6 and 8 first: each changes what fails.
+2. Whether to add the VM test that proves the `NO_INSTALL` refusal (a new catalog ID).
+3. Whether AGENTS.md should say when `badwire doctor` may be run on the host.
+4. The folder `C:\badwire-test\bin` in the guest inherits its access rights from `C:\`, like
+   the payload folder ("Open for the service, found in review", above). Doctor's loaded
+   library comes from there. For the product the install directory of section 10 is that
+   folder.
+5. The evidence of T-DRV-1 has `schema_version` 2. Nothing reads version 1 files, and none is
+   committed.

@@ -5,9 +5,9 @@
 //!
 //! 1. `check`: the checks of `vm-setup --check`. If any is not ok or a warning, the run stops
 //!    here and changes nothing. Warnings are listed and do not stop it.
-//! 2. `build`: the release build of `badwire-probe` and `badwire-vmtests` with a static C
-//!    runtime, checked to import no C runtime DLL. It comes before the restore, so a build
-//!    error leaves the VM untouched.
+//! 2. `build`: the release build of `badwire-probe`, `badwire-vmtests` and `badwire` with a
+//!    static C runtime, checked to import no C runtime DLL. It comes before the restore, so a
+//!    build error leaves the VM untouched.
 //! 3. `restore`: the checkpoint that step 1 read, told from any other of that name by its ID,
 //!    after turning the VM off if it runs. Then `start`, if the VM is saved or off afterwards,
 //!    which the harness refuses while automatic checkpoints are on.
@@ -17,7 +17,8 @@
 //! 6. `copy`: the binaries into `C:\badwire-test\bin`, checked by SHA-256 on both sides.
 //! 7. `firewall`: for a test with a part across the internal switch, an inbound rule in the
 //!    guest for `badwire-probe`, from the host's address to the VM's only.
-//! 8. `service`: skipped until `badwired` exists (section 12's step 3).
+//! 8. `service`: skipped until `badwired` exists (the service half of section 12's step 3; its
+//!    doctor half is the two `doctor` steps of a run with a driver test, below).
 //! 9. `run`: `badwire-vmtests`, started detached in the guest and polled every 10 s.
 //! 10. `switch`: the host's part of T-SMOKE-1: an echo server in the guest, `connect` and `tcp`
 //!     runs from the host.
@@ -39,7 +40,16 @@
 //!   the run stops here, before the VM is touched, and says what to download.
 //! - `payload`, after `copy`: the archive is copied into the guest, checked there against the
 //!   same pin and unpacked there. It is never unpacked on the host. `badwire-vmtests` gets the
-//!   unpacked `x64` folder as `--windivert`.
+//!   unpacked `x64` folder as `--windivert`. The guest also copies the two WinDivert files from
+//!   that folder next to `badwire.exe`, where `badwire doctor` looks for them.
+//! - `doctor-before`, after `service`, and `doctor-after`, after `policy-after`:
+//!   `badwire doctor --json` runs in the guest, what it printed is saved in the run folder as
+//!   `doctor-before.json` and `doctor-after.json`, and each report must be clean as
+//!   [`badwire_vmtests::doctor`] defines it. A report that is not clean, or that could not be
+//!   taken, fails its step and so the run, and the run goes on: the tests still run and their
+//!   evidence is collected. Both reports are also part of the verdict of T-DRV-1, whose
+//!   criterion asks for them. `badwire-vmtests` gets `badwire.exe` as `--badwire`, for the
+//!   report T-DRV-1 takes while its handle is open.
 //! - `policy-before`, just before `run`, and `policy-after`, after `run` and a settle wait:
 //!   the read-only `spikes/driver-probe/policy-report.ps1` runs in the guest and its JSON is
 //!   saved in the run folder. A failure is a warning and a skipped step, never a failed one.
@@ -65,8 +75,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use badwire_vmtests::catalog::{self, Entry, Parts, Selection, Suite};
 use badwire_vmtests::checks::{self, CheckError};
+use badwire_vmtests::doctor::{self, Moment};
 use badwire_vmtests::report::{self, GuestReport, RESULTS_FILE, TestReport, TestResult};
-use badwire_vmtests::smoke;
+use badwire_vmtests::{drv, smoke};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -76,9 +87,9 @@ use crate::powershell::{
 };
 use crate::process::{self, Ended};
 use crate::vm_actions::{
-    self, ArchiveReport, Collected, FirewallReport, GUEST_BIN, GUEST_RESULTS, GUEST_UNPACKED,
-    GUEST_WINDIVERT, Launch, Launched, Linked, PayloadReport, PingReport, PollReport,
-    PrepareReport, RestoreReport, StartReport, Stopped,
+    self, ArchiveReport, Collected, FileText, FirewallReport, GUEST_BIN, GUEST_DOCTOR,
+    GUEST_RESULTS, GUEST_UNPACKED, GUEST_WINDIVERT, Launch, Launched, Linked, PayloadReport,
+    PingReport, PollReport, PrepareReport, RestoreReport, StartReport, Stopped,
 };
 use crate::vm_build::{self, Built};
 use crate::vm_setup::{self, Status};
@@ -125,6 +136,14 @@ const READ_LIMIT: u32 = 1024 * 1024;
 /// How long the harness waits after a driver test before the second policy report: Code
 /// Integrity can log its events a little after the load it judged.
 pub(crate) const POLICY_SETTLE: Duration = Duration::from_secs(15);
+
+/// How long one `badwire doctor --json` may run in the guest before it is stopped. Its own
+/// checks are bounded, each well below this: three bounded commands (`sc.exe`, `CiTool.exe` and
+/// the Event Log query) and one handle on a driver that already runs.
+pub(crate) const DOCTOR_LIMIT: Duration = Duration::from_secs(240);
+
+/// The two WinDivert files `badwire doctor` reads next to `badwire.exe`.
+const WINDIVERT_FILES: [&str; 2] = ["WinDivert.dll", "WinDivert64.sys"];
 
 /// Where the WinDivert 2.2.2-A archive is published, for the message of a missing archive.
 const WINDIVERT_URL: &str =
@@ -376,6 +395,8 @@ struct Run<'a> {
     tests_started: bool,
     vmtests_exit: Option<Option<i32>>,
     switch: Option<Part>,
+    /// What each `badwire doctor` run of this harness gave, for the verdict of T-DRV-1.
+    doctor: Vec<(Moment, Part)>,
     host_probe: Option<PathBuf>,
     /// The WinDivert archive on the host, once the `archive` step found it with the pinned
     /// hash, and that hash.
@@ -420,6 +441,7 @@ pub(crate) fn run(
         tests_started: false,
         vmtests_exit: None,
         switch: None,
+        doctor: Vec::new(),
         host_probe: None,
         archive: None,
         windivert_dir: None,
@@ -644,18 +666,28 @@ impl Run<'_> {
             now,
             StepResult::Skipped,
             String::from(
-                "section 12's step 3 (install badwired, run badwire doctor --json) waits for the \
-                 service, which is not built yet",
+                "the service half of section 12's step 3 (install badwired) waits for the \
+                 service, which is not built yet; badwire doctor --json runs in the doctor \
+                 steps of a run with a driver test",
             ),
         );
         if plan.loads_driver() {
+            self.doctor_report("doctor-before", Moment::Before)?;
             self.policy_report("policy-before", Duration::ZERO);
         }
         let ran = self.run_tests(plan);
-        // The second report comes whatever the tests did, unless the VM stopped answering:
+        // The second reports come whatever the tests did, unless the VM stopped answering:
         // then the watchdog restores it, and nothing can be read from it.
         if plan.loads_driver() && !matches!(ran, Err(Halt::Unresponsive(_))) {
             self.policy_report("policy-after", POLICY_SETTLE);
+            if let Err(halt) = self.doctor_report("doctor-after", Moment::After) {
+                // Only a VM that stopped answering ends here. It outranks what the tests did,
+                // whose reason stays first.
+                if let Err(first) = ran {
+                    self.earlier = Some(first.into_reason());
+                }
+                return Err(halt);
+            }
         }
         ran?;
         if plan.has_host_part() { self.switch_part() } else { Ok(()) }
@@ -732,11 +764,108 @@ impl Run<'_> {
         };
         let detail = format!(
             "the archive was copied to {GUEST_WINDIVERT} (SHA-256 equal to the pin on both \
-             sides) and unpacked in the VM; WinDivert.dll and WinDivert64.sys are in {folder}"
+             sides) and unpacked in the VM; WinDivert.dll and WinDivert64.sys are in {folder}, \
+             and the VM copied both to {GUEST_BIN}, next to badwire.exe"
         );
         self.step("payload", since, StepResult::Ok, detail);
         self.windivert_dir = Some(folder);
         Ok(())
+    }
+
+    /// The `doctor-before` and `doctor-after` steps: `badwire doctor --json` runs in the guest,
+    /// what it printed is saved in the run folder, and the report must be clean for `moment`
+    /// ([`doctor::judge`]). The report is judged from its document, never from the exit code.
+    ///
+    /// A report that is not clean or could not be taken fails the step, and the run goes on:
+    /// what happened is kept for the verdict of T-DRV-1. Only a VM that stopped answering ends
+    /// the run here.
+    fn doctor_report(&mut self, name: &'static str, moment: Moment) -> Result<(), Halt> {
+        let since = self.host.now();
+        let part = self.doctor_part(name, moment, since)?;
+        let duration_s = self.host.now().saturating_sub(since).as_secs_f64();
+        self.doctor.push((moment, Part { duration_s, ..part }));
+        Ok(())
+    }
+
+    /// Runs doctor, records the step `name` and returns its part of the verdict of T-DRV-1.
+    fn doctor_part(
+        &mut self,
+        name: &'static str,
+        moment: Moment,
+        since: Duration,
+    ) -> Result<Part, Halt> {
+        let part = |result: TestResult, message: String, artefacts: Vec<String>| Part {
+            result,
+            message,
+            artefacts,
+            duration_s: 0.0,
+        };
+        let launch = Launch {
+            program: format!("{GUEST_BIN}\\badwire.exe"),
+            arguments: vec![String::from("doctor"), String::from("--json")],
+            stdout: format!("{GUEST_DOCTOR}\\{}", moment.file()),
+            stderr: format!("{GUEST_DOCTOR}\\{name}.stderr.txt"),
+            exit: format!("{GUEST_DOCTOR}\\{name}.exit.txt"),
+            folder: GUEST_DOCTOR.to_owned(),
+        };
+        let stderr = format!("its stderr is collected as vm/doctor/{name}.stderr.txt");
+        self.say(&format!("running badwire doctor --json in the VM ({name})"));
+        let code = match self.launch_and_wait(name, since, &launch, DOCTOR_LIMIT) {
+            Ok(code) => code,
+            Err(Halt::Unresponsive(reason)) => return Err(Halt::Unresponsive(reason)),
+            // The step is recorded as failed already.
+            Err(halt) => {
+                let reason = halt.into_reason();
+                return Ok(part(TestResult::Error, format!("{name}: {reason}"), Vec::new()));
+            }
+        };
+        let exited = code.map_or_else(
+            || String::from("ended without an exit code"),
+            |code| format!("exited with {code}"),
+        );
+        let failed = |run: &mut Self, result: TestResult, detail: String, files: Vec<String>| {
+            run.step(name, since, StepResult::Failed, detail.clone());
+            part(result, format!("{name}: {detail}"), files)
+        };
+        let script =
+            vm_actions::read(&self.vm_id, &self.config.vm.credential, &launch.stdout, READ_LIMIT);
+        let text = match self.guest::<FileText>("reading the doctor report", &script) {
+            Ok(FileText { exists: true, text: Some(text) }) => text,
+            Ok(_) => {
+                let detail = format!("badwire doctor (it {exited}) wrote no report; {stderr}");
+                return Ok(failed(self, TestResult::Error, detail, Vec::new()));
+            }
+            Err(GuestError::NoAnswer(reason)) => {
+                return Err(self.fail(name, since, reason, Halt::Unresponsive));
+            }
+            Err(GuestError::Failed(reason)) => {
+                return Ok(failed(self, TestResult::Error, reason, Vec::new()));
+            }
+        };
+        // What it printed is kept as it came. Text that is not a JSON object gets another name,
+        // so that a `.json` file in the run folder is always one.
+        let is_document =
+            serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|value| value.is_object());
+        let file = if is_document { moment.file().to_owned() } else { format!("{name}.txt") };
+        if let Err(error) = fs::write(self.dir.join(&file), &text) {
+            let detail = format!("{file} could not be written: {error}");
+            return Ok(failed(self, TestResult::Error, detail, Vec::new()));
+        }
+        Ok(match doctor::judge(&text, moment) {
+            Ok(clean) => {
+                self.warnings.extend(clean.warnings);
+                let detail = format!("saved as {file}; badwire doctor {exited}; {}", clean.summary);
+                self.step(name, since, StepResult::Ok, detail);
+                part(TestResult::Passed, clean.summary, vec![file])
+            }
+            Err(problems) => {
+                let detail = format!(
+                    "badwire doctor is not clean (saved as {file}; it {exited}): {}; {stderr}",
+                    scrub(&problems.join("; "))
+                );
+                failed(self, TestResult::Failed, detail, vec![file])
+            }
+        })
     }
 
     /// The `policy-before` and `policy-after` steps: the read-only policy report runs in the
@@ -1236,8 +1365,14 @@ impl Run<'_> {
             self.vm_id.clone(),
         ]);
         if let Some(folder) = &self.windivert_dir {
-            // The unpacked x64 WinDivert files, for the tests that load the driver.
-            arguments.extend([String::from("--windivert"), folder.clone()]);
+            // The unpacked x64 WinDivert files, for the tests that load the driver, and the
+            // doctor that T-DRV-1 runs while its handle is open.
+            arguments.extend([
+                String::from("--windivert"),
+                folder.clone(),
+                String::from("--badwire"),
+                format!("{GUEST_BIN}\\badwire.exe"),
+            ]);
         }
         let launch = Launch {
             program: format!("{GUEST_BIN}\\badwire-vmtests.exe"),
@@ -1592,6 +1727,34 @@ impl Run<'_> {
             });
             report.artefacts.extend(part.artefacts);
         }
+        if entry.id == drv::ID {
+            // The criterion of T-DRV-1 asks that doctor is clean before and after. A report
+            // that was not taken has not shown that, and is an error.
+            for (moment, name) in
+                [(Moment::Before, "doctor-before"), (Moment::After, "doctor-after")]
+            {
+                let found = self.doctor.iter().find(|(taken, _)| *taken == moment);
+                let part = found.map_or_else(
+                    || Part {
+                        result: TestResult::Error,
+                        message: format!(
+                            "{name}: not run ({})",
+                            reason.unwrap_or("the run did not come to it")
+                        ),
+                        artefacts: Vec::new(),
+                        duration_s: 0.0,
+                    },
+                    |(_, part)| part.clone(),
+                );
+                report.result = report.result.worst(part.result);
+                report.duration_s += part.duration_s;
+                report.message = Some(match report.message.take() {
+                    Some(message) => format!("{message}; {}", part.message),
+                    None => part.message,
+                });
+                report.artefacts.extend(part.artefacts);
+            }
+        }
         report
     }
 
@@ -1707,9 +1870,10 @@ pub(crate) fn scrub_lines(text: &str) -> String {
 }
 
 /// The one unpacked `x64` folder of a payload, after checking what the `payload` script
-/// reported: both hashes are the pinned one, the guest unpacked the archive, and exactly one
-/// folder holds the two files. The folder comes from the guest, so it must be a plain path
-/// under [`GUEST_UNPACKED`] before it goes onto a command line.
+/// reported: both hashes are the pinned one, the guest unpacked the archive, exactly one
+/// folder holds the two files, and the guest copied both next to `badwire.exe`. The folder
+/// comes from the guest, so it must be a plain path under [`GUEST_UNPACKED`] before it goes
+/// onto a command line.
 pub(crate) fn payload_folder(report: &PayloadReport, pin: &str) -> Result<String, String> {
     if !report.host_sha256.eq_ignore_ascii_case(pin) {
         return Err(format!(
@@ -1750,6 +1914,17 @@ pub(crate) fn payload_folder(report: &PayloadReport, pin: &str) -> Result<String
             "the VM reported the unpacked folder {:?}, which is not a plain path under \
              {GUEST_UNPACKED} that ends in x64",
             scrub(folder)
+        ));
+    }
+    let missing: Vec<&str> = WINDIVERT_FILES
+        .into_iter()
+        .filter(|file| !report.placed.iter().any(|placed| placed.eq_ignore_ascii_case(file)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the VM did not put {} next to badwire.exe in {GUEST_BIN}, where badwire doctor \
+             looks for it",
+            missing.join(", ")
         ));
     }
     Ok(folder.clone())
@@ -1963,6 +2138,10 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
         "powershell.log",
         "setup-check.txt",
         "build.log",
+        "doctor-before.json",
+        "doctor-before.txt",
+        "doctor-after.json",
+        "doctor-after.txt",
         "policy-before.json",
         "policy-before.txt",
         "policy-after.json",

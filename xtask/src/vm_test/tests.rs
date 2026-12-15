@@ -32,9 +32,13 @@ enum Answer {
 
 /// Answers each script by name from a queue; the last answer of a queue repeats. Each call
 /// advances the shared virtual clock by 1 s, or by the script's time limit when it times out.
+/// A route sends the scripts of one name whose text holds a marker to a queue of their own.
 struct FakeRunner {
     clock: Rc<Cell<Duration>>,
     answers: RefCell<HashMap<&'static str, VecDeque<Answer>>>,
+    /// `(name, marker, queue)`: a script named `name` whose body contains `marker` is answered
+    /// from `queue`.
+    routes: RefCell<Vec<(&'static str, &'static str, &'static str)>>,
     files: RefCell<HashMap<&'static str, Vec<(PathBuf, String)>>>,
     calls: RefCell<Vec<Script>>,
 }
@@ -46,6 +50,25 @@ impl FakeRunner {
 
     fn json(&self, name: &'static str, value: Value) {
         self.set(name, vec![Answer::Json(value)]);
+    }
+
+    /// Answers the scripts named `name` whose body contains `marker` from the queue `queue`.
+    fn route(&self, name: &'static str, marker: &'static str, queue: &'static str) {
+        self.routes.borrow_mut().push((name, marker, queue));
+    }
+
+    /// The queue that answers `script`.
+    fn queue_of(&self, script: &Script) -> &'static str {
+        self.routes
+            .borrow()
+            .iter()
+            .find(|(name, marker, _)| *name == script.name && script.body.contains(marker))
+            .map_or(script.name, |(_, _, queue)| queue)
+    }
+
+    /// How many scripts were answered from the queue `queue`.
+    fn count_from(&self, queue: &str) -> usize {
+        self.calls.borrow().iter().filter(|script| self.queue_of(script) == queue).count()
     }
 
     /// Writes `text` to `path` when the script `name` runs, as the copy of `collect` would.
@@ -75,7 +98,7 @@ impl Runner for FakeRunner {
         }
         let answer = {
             let mut answers = self.answers.borrow_mut();
-            let queue = answers.get_mut(script.name);
+            let queue = answers.get_mut(self.queue_of(script));
             match queue {
                 Some(queue) if queue.len() > 1 => queue.pop_front(),
                 Some(queue) => queue.front().cloned(),
@@ -290,8 +313,10 @@ fn ping(utc_ms: i64, elevated: bool) -> Value {
 
 fn hashes() -> Value {
     json!({
-        "host": [{ "name": "badwire-probe.exe", "sha256": "AA" }, { "name": "badwire-vmtests.exe", "sha256": "BB" }],
-        "guest": [{ "name": "badwire-probe.exe", "sha256": "aa" }, { "name": "badwire-vmtests.exe", "sha256": "BB" }],
+        "host": [{ "name": "badwire-probe.exe", "sha256": "AA" }, { "name": "badwire-vmtests.exe", "sha256": "BB" },
+            { "name": "badwire.exe", "sha256": "CC" }],
+        "guest": [{ "name": "badwire-probe.exe", "sha256": "aa" }, { "name": "badwire-vmtests.exe", "sha256": "BB" },
+            { "name": "badwire.exe", "sha256": "cc" }],
     })
 }
 
@@ -312,6 +337,7 @@ impl Bench {
         let runner = FakeRunner {
             clock: Rc::clone(&clock),
             answers: RefCell::new(HashMap::new()),
+            routes: RefCell::new(Vec::new()),
             files: RefCell::new(HashMap::new()),
             calls: RefCell::new(Vec::new()),
         };
@@ -395,6 +421,7 @@ impl Bench {
                 files: vec![
                     PathBuf::from("C:\\b\\badwire-probe.exe"),
                     PathBuf::from("C:\\b\\badwire-vmtests.exe"),
+                    PathBuf::from("C:\\b\\badwire.exe"),
                 ],
                 imports: Vec::new(),
             })),

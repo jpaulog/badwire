@@ -18,8 +18,10 @@
 //! 3. **Open.** The library is loaded and a handle opened on the NETWORK layer with the filter
 //!    `false`, priority 0 and the SNIFF flag, which diverts nothing. A failure is recorded with
 //!    its Win32 code and text; 1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
-//! 4. **Version and close.** `WINDIVERT_PARAM_VERSION_MAJOR` and `MINOR`, then the handle is
-//!    closed.
+//! 4. **Version, doctor and close.** `WINDIVERT_PARAM_VERSION_MAJOR` and `MINOR`; then
+//!    `badwire doctor --json` runs while the handle is still open, its output is saved as
+//!    `T-DRV-1/doctor-during.json` and judged ([`crate::doctor`]): it must be clean and report
+//!    the running driver as version 2.2; then the handle is closed.
 //! 5. **Afterwards.** The driver service is stopped and removed with `sc.exe` (`query`, `stop`,
 //!    `delete`), never by opening WinDivert again, which would install it again. A start that
 //!    failed leaves the service registered, so it is removed then too. Every state seen is
@@ -27,9 +29,11 @@
 //!    they are gone or 30 s have passed on the clock.
 //!
 //! The test passes only if the files are the pinned ones and the driver file's signature is
-//! valid, the handle opened, both version numbers were read, the handle closed, and the service is gone
-//! afterwards. The catalog's criterion also asks that `badwire doctor` is clean before and
-//! after; `doctor` is not built yet, and the test says so in its evidence and its message.
+//! valid, the handle opened, both version numbers were read, doctor was clean while the handle
+//! was open, the handle closed, and the service is gone afterwards. The catalog's criterion
+//! also asks that `badwire doctor` is clean before and after: the harness runs doctor before
+//! and after `badwire-vmtests` and adds what it finds to this test's verdict, since a test
+//! that hangs or dies could not report on itself.
 //!
 //! The steps are a function over the [`Machine`] trait, which the tests of this module drive
 //! with a fake. The implementation that touches Windows is compiled only into the Windows
@@ -52,9 +56,14 @@ use badwire_divert::windivert::{
 };
 use serde::Serialize;
 
-use crate::command::{OUTPUT_GRACE, run_system32};
+use badwire_doctor::host::command::{OUTPUT_GRACE, run_system32};
+use badwire_doctor::host::registry::Presence;
+use badwire_doctor::host::service::{
+    SC_TIMEOUT, SERVICE_DOES_NOT_EXIST, Tool, WINDIVERT_SERVICE as SERVICE, service_state,
+};
+
+use crate::doctor::{self, Moment};
 use crate::guest::InTestVm;
-use crate::registry::Presence;
 use crate::report::{TestReport, TestResult};
 
 #[cfg(all(windows, not(test)))]
@@ -66,17 +75,12 @@ pub const ID: &str = "T-DRV-1";
 /// The evidence file of the test, in its folder `T-DRV-1` under the output folder.
 pub const EVIDENCE_FILE: &str = "evidence.json";
 
-/// Version of the evidence document.
-const EVIDENCE_SCHEMA_VERSION: u32 = 1;
-
-/// The name WinDivert gives its driver service.
-pub(crate) const SERVICE: &str = "WinDivert";
+/// Version of the evidence document. 2: `doctor` is what doctor found while the handle was
+/// open, no longer a note that it was not checked; `badwire` and `doctor_note` are new.
+const EVIDENCE_SCHEMA_VERSION: u32 = 2;
 
 /// The registry key of that service, under `HKEY_LOCAL_MACHINE`.
 pub(crate) const SERVICE_KEY: &str = "SYSTEM\\CurrentControlSet\\Services\\WinDivert";
-
-/// `ERROR_SERVICE_DOES_NOT_EXIST`: what `sc.exe` exits with for a service that is not there.
-const SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
 /// `ERROR_SERVICE_MARKED_FOR_DELETE`: what `sc.exe delete` exits with when it already is.
 const SERVICE_MARKED_FOR_DELETE: i32 = 1072;
@@ -88,25 +92,29 @@ const POLL: Duration = Duration::from_millis(500);
 /// gives up. The look and the command that are under way when it passes still finish.
 const GONE_WAIT: Duration = Duration::from_secs(30);
 
-/// How long one `sc.exe` call may take. It answers in well under a second.
-const SC_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// How long `Get-AuthenticodeSignature` may take for the two files. It may build a certificate
 /// chain over the network.
 const SIGNERS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long `badwire doctor --json` may take while the handle is open. It answers in a few
+/// seconds; its own limits (`whoami.exe`, `sc.exe`, `CiTool.exe` and the event log query, each
+/// with the grace for its output) add up to 180 s.
+const DOCTOR_TIMEOUT: Duration = Duration::from_secs(200);
 
 /// An allowance for what has no limit of its own and is quick: reading and hashing two small
 /// files, `WinVerifyTrust` without the network, the registry, writing the evidence.
 const LOCAL_WORK: Duration = Duration::from_secs(30);
 
 /// The longest the test can take outside `WinDivert.dll`: two `sc.exe` calls before, the
-/// signers, the wait for the service with the look and the command under way when it ends,
-/// and [`LOCAL_WORK`]. Each program gets [`OUTPUT_GRACE`] after its own limit. The load, the
+/// signers, doctor, the wait for the service with the look and the command under way when it
+/// ends, and [`LOCAL_WORK`]. Each program gets [`OUTPUT_GRACE`] after its own limit. The load, the
 /// open and the close have no limit of their own: the harness stops the test when the time
 /// limit in the catalog passes, which is this and some minutes more.
 pub const WORST_CASE_OUTSIDE_THE_DRIVER: Duration = Duration::from_secs(
     2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
         + SIGNERS_TIMEOUT.as_secs()
+        + OUTPUT_GRACE.as_secs()
+        + DOCTOR_TIMEOUT.as_secs()
         + OUTPUT_GRACE.as_secs()
         + GONE_WAIT.as_secs()
         + 2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
@@ -119,18 +127,12 @@ const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
 /// The most characters of a tool's output kept in the evidence.
 const OUTPUT_LIMIT: usize = 4000;
 
-/// What is said wherever the test reports, since the catalog asks for it and it was not done.
-const DOCTOR_NOTE: &str = "the catalog's criterion also asks that `badwire doctor` is clean \
-     before and after; doctor is not built yet, so that part was not checked";
-
-/// What ran, and what it printed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Tool {
-    /// The exit code; `None` if the program was ended by something else.
-    pub(crate) exit_code: Option<i32>,
-    /// Its standard output.
-    pub(crate) output: String,
-}
+/// Where the other two doctor reports of the catalog's criterion are, for whoever reads the
+/// evidence alone.
+const DOCTOR_NOTE: &str = "this is doctor while the handle was open; the harness runs `badwire \
+     doctor --json` before and after badwire-vmtests, saves the reports as doctor-before.json \
+     and doctor-after.json in the run folder, and adds its findings to this test's verdict in \
+     summary.json";
 
 /// What the registry says of the service's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -174,6 +176,12 @@ pub(crate) trait Machine {
     fn dll_signature(&self, verified: &Self::Verified) -> Result<(), Win32Error>;
     /// Loads `WinDivert.dll`. This and [`Library::open`] are what loads the driver.
     fn load(&mut self, verified: &Self::Verified) -> Result<Self::Library, LoadError>;
+    /// Runs `<program> doctor --json` with a time limit of [`DOCTOR_TIMEOUT`] and returns what
+    /// it printed. Doctor only reads, and opens WinDivert only when it already runs, without
+    /// installing it (`badwire-doctor`).
+    fn doctor(&mut self, program: &Path) -> Result<Tool, String>;
+    /// Writes what doctor printed to `doctor-during.json`, beside the evidence.
+    fn save_doctor(&mut self, text: &str) -> Result<(), String>;
     /// Writes the evidence gathered so far.
     fn save(&mut self, evidence: &Evidence) -> Result<(), String>;
 }
@@ -330,6 +338,28 @@ pub(crate) struct VersionEvidence {
     minor_error: Option<ErrorInfo>,
 }
 
+/// `badwire doctor --json`, run while the handle was open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct DoctorEvidence {
+    /// When it ran: `during`, while the handle was open.
+    moment: &'static str,
+    /// The command.
+    command: String,
+    /// Its exit code. The report is judged from its document, not from this.
+    exit_code: Option<i32>,
+    /// The file beside the evidence that holds what it printed.
+    saved_as: Option<&'static str>,
+    /// Whether the report is clean, as [`crate::doctor`] defines it for this moment.
+    clean: bool,
+    /// What a clean report said.
+    summary: Option<String>,
+    /// Why the report is not clean.
+    problems: Vec<String>,
+    /// Why doctor could not be run, or its output not saved.
+    problem: Option<String>,
+    elapsed_ms: u64,
+}
+
 /// How the removal of the service ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -370,8 +400,13 @@ pub(crate) struct Evidence {
     test: &'static str,
     /// The folder given as `--windivert`.
     windivert_folder: Option<String>,
-    /// What the catalog's criterion asks of `badwire doctor`, and that it was not checked.
-    doctor: &'static str,
+    /// The program given as `--badwire`.
+    badwire: Option<String>,
+    /// What `badwire doctor --json` found while the handle was open; `null` when no handle
+    /// opened.
+    doctor: Option<DoctorEvidence>,
+    /// Where the reports of doctor before and after the test are.
+    doctor_note: &'static str,
     before: Option<Before>,
     files: Vec<FileEvidence>,
     verification: Option<Verification>,
@@ -392,12 +427,14 @@ pub(crate) struct Evidence {
 }
 
 impl Evidence {
-    fn new(folder: Option<&Path>) -> Self {
+    fn new(folder: Option<&Path>, badwire: Option<&Path>) -> Self {
         Self {
             schema_version: EVIDENCE_SCHEMA_VERSION,
             test: ID,
             windivert_folder: folder.map(|folder| folder.display().to_string()),
-            doctor: DOCTOR_NOTE,
+            badwire: badwire.map(|program| program.display().to_string()),
+            doctor: None,
+            doctor_note: DOCTOR_NOTE,
             before: None,
             files: Vec::new(),
             verification: None,
@@ -414,30 +451,6 @@ impl Evidence {
             reasons: Vec::new(),
         }
     }
-}
-
-/// The names and codes of `SERVICE_STATUS.dwCurrentState`, which `sc.exe` prints untranslated.
-const STATES: [(u32, &str); 7] = [
-    (1, "STOPPED"),
-    (2, "START_PENDING"),
-    (3, "STOP_PENDING"),
-    (4, "RUNNING"),
-    (5, "CONTINUE_PENDING"),
-    (6, "PAUSE_PENDING"),
-    (7, "PAUSED"),
-];
-
-/// The service state in the output of `sc.exe query`, `stop` or `queryex`: the line whose value
-/// is a state's code followed by that state's name, such as `STATE : 4  RUNNING`. The label
-/// before the colon is translated on some systems and is not looked at.
-pub(crate) fn service_state(output: &str) -> Option<(u32, &'static str)> {
-    output.lines().find_map(|line| {
-        let (_, value) = line.split_once(':')?;
-        let mut words = value.split_whitespace();
-        let code: u32 = words.next()?.parse().ok()?;
-        let name = words.next()?;
-        STATES.iter().find(|(known, token)| *known == code && *token == name).copied()
-    })
 }
 
 /// `text` shortened to [`OUTPUT_LIMIT`] characters, with its line ends made plain.
@@ -507,10 +520,15 @@ fn save<M: Machine>(machine: &mut M, evidence: &mut Evidence) -> Option<String> 
     Some(problem)
 }
 
-/// Carries out the test on `machine` with the WinDivert files in `folder`, and returns the
-/// evidence, which holds the verdict.
-pub(crate) fn run_steps<M: Machine>(machine: &mut M, folder: Option<&Path>) -> Evidence {
-    let mut evidence = Evidence::new(folder);
+/// Carries out the test on `machine` with the WinDivert files in `folder` and the program
+/// `badwire`, whose `doctor` it runs while the handle is open, and returns the evidence, which
+/// holds the verdict.
+pub(crate) fn run_steps<M: Machine>(
+    machine: &mut M,
+    folder: Option<&Path>,
+    badwire: Option<&Path>,
+) -> Evidence {
+    let mut evidence = Evidence::new(folder, badwire);
     let mut verdict = Verdict { result: TestResult::Passed, reasons: Vec::new() };
     // Without a place for the evidence, nothing is loaded.
     if let Some(problem) = save(machine, &mut evidence) {
@@ -529,15 +547,33 @@ pub(crate) fn run_steps<M: Machine>(machine: &mut M, folder: Option<&Path>) -> E
     save(machine, &mut evidence);
 
     if ours {
-        match folder {
-            None => verdict.add(
+        match (folder, badwire) {
+            (None, _) => verdict.add(
                 TestResult::Error,
                 String::from(
                     "no WinDivert folder was given: badwire-vmtests needs --windivert with the \
                      folder that holds the unpacked x64 WinDivert.dll and WinDivert64.sys",
                 ),
             ),
-            Some(folder) => load_and_open(machine, folder, &mut evidence, &mut verdict),
+            (Some(_), None) => verdict.add(
+                TestResult::Error,
+                String::from(
+                    "no badwire program was given: badwire-vmtests needs --badwire with the \
+                     path of badwire.exe, whose doctor the test runs while its handle is open; \
+                     the driver was not loaded",
+                ),
+            ),
+            // Nothing is looked for in the current directory or on PATH.
+            (Some(_), Some(badwire)) if !badwire.is_absolute() => verdict.add(
+                TestResult::Error,
+                format!(
+                    "--badwire {} is not an absolute path; the driver was not loaded",
+                    badwire.display()
+                ),
+            ),
+            (Some(folder), Some(badwire)) => {
+                load_and_open(machine, folder, badwire, &mut evidence, &mut verdict);
+            }
         }
         // 5. Afterwards: whatever happened above, no service may stay.
         save(machine, &mut evidence);
@@ -600,10 +636,11 @@ fn exit_text(code: Option<i32>) -> String {
 }
 
 /// Steps 2 to 4: the files, the verification, and only after it the load, the open, the
-/// version and the close.
+/// version, doctor and the close.
 fn load_and_open<M: Machine>(
     machine: &mut M,
     folder: &Path,
+    badwire: &Path,
     evidence: &mut Evidence,
     verdict: &mut Verdict,
 ) {
@@ -731,7 +768,7 @@ fn load_and_open<M: Machine>(
     };
     save(machine, evidence);
 
-    // 4. The version, and the close.
+    // 4. The version, doctor while the handle is open, and the close.
     let major = handle.version_major();
     let minor = handle.version_minor();
     for (name, read) in [("major", &major), ("minor", &minor)] {
@@ -755,11 +792,86 @@ fn load_and_open<M: Machine>(
         major_error: major.err().map(ErrorInfo::from),
         minor_error: minor.err().map(ErrorInfo::from),
     });
+    // What was read so far is on the disk before another program runs, and what that program
+    // found before the close, which has no time limit of its own.
+    save(machine, evidence);
+    doctor_during(machine, badwire, evidence, verdict);
+    save(machine, evidence);
     let closed = handle.close();
     if let Err(error) = closed {
         verdict.add(TestResult::Failed, format!("WinDivertClose failed: {}", error.describe()));
     }
     evidence.close = Some(Call::of(closed, machine.elapsed_ms()));
+}
+
+/// Runs `badwire doctor --json` while the handle is open, saves what it printed and judges it:
+/// the report must be clean, and say that the driver runs and reports version 2.2
+/// ([`crate::doctor`]). A report that is not clean fails the test; a doctor that could not be
+/// run, or whose output could not be saved, is an error.
+fn doctor_during<M: Machine>(
+    machine: &mut M,
+    program: &Path,
+    evidence: &mut Evidence,
+    verdict: &mut Verdict,
+) {
+    let ran = machine.doctor(program);
+    let mut found = DoctorEvidence {
+        moment: Moment::During.name(),
+        command: format!("{} doctor --json", program.display()),
+        exit_code: None,
+        saved_as: None,
+        clean: false,
+        summary: None,
+        problems: Vec::new(),
+        problem: None,
+        elapsed_ms: machine.elapsed_ms(),
+    };
+    match ran {
+        Err(problem) => {
+            verdict.add(
+                TestResult::Error,
+                format!(
+                    "`badwire doctor --json` could not be run while the handle was open: {problem}"
+                ),
+            );
+            found.problem = Some(problem);
+        }
+        Ok(tool) => {
+            found.exit_code = tool.exit_code;
+            match machine.save_doctor(&tool.output) {
+                Ok(()) => found.saved_as = Some(Moment::During.file()),
+                Err(problem) => {
+                    verdict.add(
+                        TestResult::Error,
+                        format!(
+                            "what `badwire doctor --json` printed while the handle was open \
+                             could not be saved as {}: {problem}",
+                            Moment::During.file()
+                        ),
+                    );
+                    found.problem = Some(problem);
+                }
+            }
+            match doctor::judge(&tool.output, Moment::During) {
+                Ok(clean) => {
+                    found.clean = true;
+                    found.summary = Some(clean.summary);
+                    evidence.warnings.extend(clean.warnings);
+                }
+                Err(problems) => {
+                    verdict.add(
+                        TestResult::Failed,
+                        format!(
+                            "`badwire doctor`, run while the handle was open, is not clean: {}",
+                            problems.join("; ")
+                        ),
+                    );
+                    found.problems = problems;
+                }
+            }
+        }
+    }
+    evidence.doctor = Some(found);
 }
 
 /// Step 5: stops and deletes the service with `sc.exe` and waits until it is gone, and its
@@ -892,13 +1004,6 @@ fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict:
     evidence.cleanup = Some(cleanup);
 }
 
-/// Runs `sc.exe` from `System32` with `args`, with a time limit.
-pub(crate) fn sc_exe(args: &[&str]) -> Result<Tool, String> {
-    let (status, bytes) = run_system32("sc.exe", args, SC_TIMEOUT)?;
-    // The output is in the console's code page; the state names and numbers are ASCII.
-    Ok(Tool { exit_code: status.code(), output: String::from_utf8_lossy(&bytes).into_owned() })
-}
-
 /// What the presence of the `DeleteFlag` value under the service's key says of the key.
 pub(crate) fn key_state(delete_flag: Presence) -> KeyState {
     match delete_flag {
@@ -970,6 +1075,11 @@ pub(crate) fn collect_signers(folder: &Path) -> Result<serde_json::Value, String
 /// so far survives whatever the next step does to the machine.
 pub(crate) fn write_evidence(path: &Path, evidence: &Evidence) -> Result<(), String> {
     let text = serde_json::to_string_pretty(evidence).map_err(|error| error.to_string())?;
+    write_synced(path, &text)
+}
+
+/// Writes `text` to `path`, over what is there, and has the system put it on the disk.
+pub(crate) fn write_synced(path: &Path, text: &str) -> Result<(), String> {
     let written = OpenOptions::new().write(true).create(true).truncate(true).open(path).and_then(
         |mut file| {
             file.write_all(text.as_bytes())?;
@@ -986,35 +1096,43 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
         let version = evidence.version.as_ref();
         format!(
             "the pinned WinDivert files verified, the driver loaded and reports version {}.{}, \
-             the handle closed, and the service was stopped and is gone; {DOCTOR_NOTE}",
+             `badwire doctor`, run while the handle was open, is clean and reports the same \
+             version, the handle closed, and the service was stopped and is gone",
             version.and_then(|v| v.major).map_or_else(|| String::from("?"), |v| v.to_string()),
             version.and_then(|v| v.minor).map_or_else(|| String::from("?"), |v| v.to_string()),
         )
     } else {
-        format!("{}; {DOCTOR_NOTE}", evidence.reasons.join("; "))
+        evidence.reasons.join("; ")
     };
     TestReport { id: ID.to_owned(), result, duration_s, message: Some(message), artefacts }
 }
 
-/// Runs T-DRV-1 with the unpacked x64 WinDivert files in `windivert`, writing its evidence to
-/// `out/T-DRV-1/evidence.json`.
+/// Runs T-DRV-1 with the unpacked x64 WinDivert files in `windivert` and the program
+/// `badwire`, whose `doctor` it runs while its handle is open, writing its evidence to
+/// `out/T-DRV-1/evidence.json` and doctor's report to `out/T-DRV-1/doctor-during.json`.
 ///
 /// `vm` is the proof that this process runs inside the test VM, which only
 /// [`crate::guest::test_vm`] makes: the test loads a kernel driver, and without the proof
-/// there is no way to call it. A missing `windivert` is an error; no default folder is tried.
+/// there is no way to call it. A missing `windivert` or `badwire` is an error, and nothing is
+/// loaded; no default is tried.
 ///
 /// Outside Windows, and in the tests of this library, where a proof can be made without the
 /// test VM, the part that loads the driver does not exist and the report is an error.
-pub fn t_drv_1(vm: &InTestVm, windivert: Option<&Path>, out: &Path) -> TestReport {
+pub fn t_drv_1(
+    vm: &InTestVm,
+    windivert: Option<&Path>,
+    badwire: Option<&Path>,
+    out: &Path,
+) -> TestReport {
     // The proof is the point of the parameter; the key it names goes into nothing.
     let _: &InTestVm = vm;
     #[cfg(all(windows, not(test)))]
     {
-        real::run(windivert, out)
+        real::run(windivert, badwire, out)
     }
     #[cfg(not(all(windows, not(test))))]
     {
-        let _ = (windivert, out);
+        let _ = (windivert, badwire, out);
         TestReport {
             id: ID.to_owned(),
             result: TestResult::Error,

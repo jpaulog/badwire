@@ -39,6 +39,10 @@ pub(crate) const GUEST_WINDIVERT: &str = "C:\\badwire-test\\windivert";
 /// The folder under [`GUEST_WINDIVERT`] that the archive is unpacked into.
 pub(crate) const GUEST_UNPACKED: &str = "C:\\badwire-test\\windivert\\unpacked";
 
+/// Where `badwire doctor` writes what it prints, in the guest: inside the results folder, so
+/// that the collection brings its stderr and exit code back too.
+pub(crate) const GUEST_DOCTOR: &str = "C:\\badwire-test\\results\\doctor";
+
 /// The name of the firewall rule the harness adds in the guest after each restore.
 pub(crate) const FIREWALL_RULE: &str = "badwire-test-probe-from-host";
 
@@ -133,6 +137,9 @@ pub(crate) struct PayloadReport {
     pub(crate) unpacked: bool,
     /// Every unpacked folder named `x64` that holds both `WinDivert.dll` and `WinDivert64.sys`.
     pub(crate) x64: Vec<String>,
+    /// The names of the files the guest copied from that folder into [`GUEST_BIN`], next to
+    /// `badwire.exe`, which it does only when there is exactly one such folder.
+    pub(crate) placed: Vec<String>,
 }
 
 /// One network connection profile in the guest.
@@ -414,12 +421,17 @@ if (Test-Path -LiteralPath $path -PathType Leaf) {{
 /// there, inside the guest. `sha256` is the pinned hash: the host's file must still have it, or
 /// nothing is copied, and the guest unpacks its copy only if the copy has it too. Returns both
 /// hashes and every unpacked `x64` folder that holds the two WinDivert files.
+///
+/// If there is exactly one such folder, the guest also copies its `WinDivert.dll` and
+/// `WinDivert64.sys` into [`GUEST_BIN`], where `badwire doctor` looks for them: next to
+/// `badwire.exe` (section 3). That copy is made by the guest from the guest's own files.
 pub(crate) fn payload(vm_id: &str, target: &str, archive: &Path, sha256: &str) -> Script {
     let body = format!(
         r#"{credential}$archive = {archive}
 $pin = {pin}
 $folder = {folder}
 $into = {into}
+$bin = {bin}
 $session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
 $credential = $null
 try {{
@@ -435,13 +447,14 @@ try {{
     }}
     Copy-Item -LiteralPath $archive -Destination $folder -ToSession $session -ErrorAction Stop
     $name = [System.IO.Path]::GetFileName($archive)
-    $guest = Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $folder, $into, $name, $pin -ScriptBlock {{
-        param($folder, $into, $name, $pin)
+    $guest = Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $folder, $into, $name, $pin, $bin -ScriptBlock {{
+        param($folder, $into, $name, $pin, $bin)
         $ErrorActionPreference = 'Stop'
         $zip = Join-Path $folder $name
         $hash = [string](Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
         $unpacked = $false
         $x64 = @()
+        $placed = @()
         if ($hash -eq $pin) {{
             Expand-Archive -LiteralPath $zip -DestinationPath $into
             $unpacked = $true
@@ -452,14 +465,21 @@ try {{
                     [string]$directory.FullName
                 }}
             }})
+            if ($x64.Count -eq 1) {{
+                $placed = @(foreach ($file in @('WinDivert.dll', 'WinDivert64.sys')) {{
+                    Copy-Item -LiteralPath (Join-Path $x64[0] $file) -Destination (Join-Path $bin $file)
+                    [string]$file
+                }})
+            }}
         }}
-        [pscustomobject]@{{ sha256 = $hash; unpacked = $unpacked; x64 = $x64 }}
+        [pscustomobject]@{{ sha256 = $hash; unpacked = $unpacked; x64 = $x64; placed = $placed }}
     }}
     [pscustomobject]@{{
         host_sha256 = $hostHash
         guest_sha256 = [string]$guest.sha256
         unpacked = [bool]$guest.unpacked
         x64 = @(foreach ($directory in @($guest.x64)) {{ [string]$directory }})
+        placed = @(foreach ($file in @($guest.placed)) {{ [string]$file }})
     }}
 }} finally {{
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
@@ -469,6 +489,7 @@ try {{
         pin = quote(sha256),
         folder = quote(GUEST_WINDIVERT),
         into = quote(GUEST_UNPACKED),
+        bin = quote(GUEST_BIN),
         id = quote(vm_id),
     );
     Script { name: "payload", body, timeout: COPY_TIMEOUT }
@@ -851,9 +872,22 @@ mod tests {
         assert!(host_check < copy && copy < guest_hash && guest_hash < guest_check);
         assert!(guest_check < unpack);
         assert_eq!(body.matches("Expand-Archive").count(), 1);
-        assert_eq!(body.matches("Copy-Item").count(), 1);
         // Nothing of the archive comes back to the host.
         assert!(!body.contains("-FromSession"), "{body}");
+
+        // The two files `badwire doctor` reads go next to `badwire.exe`, by a copy that the
+        // guest makes of its own unpacked files: only the zipped archive crosses from the host.
+        assert!(body.contains("$bin = 'C:\\badwire-test\\bin'"), "{body}");
+        let one_folder = body.find("if ($x64.Count -eq 1) {").unwrap();
+        let place = body
+            .find("Copy-Item -LiteralPath (Join-Path $x64[0] $file) -Destination (Join-Path $bin $file)")
+            .unwrap();
+        assert!(unpack < one_folder && one_folder < place);
+        assert!(body.contains("foreach ($file in @('WinDivert.dll', 'WinDivert64.sys')) {"));
+        assert_eq!(body.matches("Copy-Item").count(), 2);
+        assert_eq!(body.matches("-ToSession").count(), 1);
+        assert!(copy < place, "the copy from the host is the first of the two");
+        assert!(body.contains("placed = @(foreach ($file in @($guest.placed)) { [string]$file })"));
     }
 
     #[test]
@@ -957,6 +991,9 @@ mod tests {
 
         /// The commands that change a network setting, processes or files, which the allow-list
         /// admits only for the guest.
+        ///
+        /// `Copy-Item` is one of them only in its local form, without `-ToSession` or
+        /// `-FromSession`: [`placed`] reports that form under the name [`LOCAL_COPY`].
         const GUEST_ONLY: [&str; 7] = [
             "New-NetFirewallRule",
             "Remove-NetFirewallRule",
@@ -967,10 +1004,15 @@ mod tests {
             "Expand-Archive",
         ];
 
+        /// How [`placed`] names a `Copy-Item` that copies inside one machine: it names neither
+        /// `-ToSession` nor `-FromSession`, so it writes a file where it runs.
+        const LOCAL_COPY: &str = "Copy-Item";
+
         #[derive(Debug, Deserialize)]
         struct Placed {
             errors: Vec<String>,
-            /// Uses of a [`GUEST_ONLY`] command inside a guest script block.
+            /// Uses of a [`GUEST_ONLY`] command, or of a local `Copy-Item`, inside a guest script
+            /// block.
             inside: Vec<String>,
             /// Uses anywhere else, which would run on the host.
             outside: Vec<String>,
@@ -995,7 +1037,11 @@ mod tests {
         /// `-VMId`, `-Credential` and `-ErrorAction`, each with its value; anything else
         /// (`-ComputerName`, a positional or splatted argument, no `-VMId`) is a bad session.
         ///
-        /// Each use of a [`GUEST_ONLY`] command is sorted by where it is. It counts as inside the
+        /// Each use of a [`GUEST_ONLY`] command is sorted by where it is, and so is each
+        /// `Copy-Item` with neither a `-ToSession` nor a `-FromSession` parameter written out in
+        /// full ([`LOCAL_COPY`]): it copies inside the machine it runs on, so on the host it
+        /// would write a host file. A splatted or abbreviated session parameter is not seen and
+        /// makes the copy count as local. It counts as inside the
         /// guest only if one of the script blocks around it is the argument of `-ScriptBlock` of
         /// an `Invoke-Command` that either names the VM (`-VMId`) or names a session with
         /// `-Session $variable`, the variable unqualified (not `$global:s`), that is a VM
@@ -1022,7 +1068,8 @@ mod tests {
         ///
         /// Anything that could change what a checked name runs is a shadow, and any shadow
         /// fails the whole script: a function or filter, anywhere, named `Invoke-Command`,
-        /// `New-PSSession` or one of [`GUEST_ONLY`] (with or without a scope qualifier), and any
+        /// `New-PSSession`, `Copy-Item` or one of [`GUEST_ONLY`] (with or without a scope
+        /// qualifier), and any
         /// alias definition at all (`New-Alias`, `Set-Alias`, `Import-Alias`, `nal`, `sal`,
         /// `ipal`), since the alias's name is not resolved.
         ///
@@ -1033,9 +1080,11 @@ mod tests {
         /// built at run time; a function or alias made through the `Function:` or `Alias:`
         /// drive, a module or a dot-sourced file; and abbreviated parameter names of
         /// `Invoke-Command` and `New-PSSession`, which simply fail the check. Host-level
-        /// `Copy-Item` and `New-Item` are by design and not in [`GUEST_ONLY`]: `prepare` copies
-        /// into the guest through its session, `collect` copies into the run folder on the host,
-        /// and the junction `latest` is made under the results folder.
+        /// `New-Item`, and `Copy-Item` through a session, are by design and not in
+        /// [`GUEST_ONLY`]: `prepare` and `payload` copy into the guest through their session,
+        /// `collect` copies into the run folder on the host, and the junction `latest` is made
+        /// under the results folder. Whether the session of such a copy is the VM's is the
+        /// session rule above: every `New-PSSession` must name the VM.
         fn placed(text: &str) -> Placed {
             // The text goes through a file: inside the command line it would make it too long.
             static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -1083,7 +1132,7 @@ $state = @{{ unknown = $false }}
 $bare = {{ param($path) $path.Substring($path.LastIndexOf(':') + 1) }}
 # A function named like a checked command, or any alias definition, could change what that name
 # runs: the whole script fails.
-$shadowable = @('Invoke-Command', 'New-PSSession') + $guarded
+$shadowable = @('Invoke-Command', 'New-PSSession', 'Copy-Item') + $guarded
 $shadows = New-Object 'System.Collections.Generic.List[string]'
 foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true))) {{
     if ($shadowable -contains (& $bare $node.Name)) {{ $shadows.Add('function ' + $node.Name) }}
@@ -1173,9 +1222,19 @@ $inGuest = {{
 }}
 $inside = New-Object 'System.Collections.Generic.List[string]'
 $outside = New-Object 'System.Collections.Generic.List[string]'
+# A Copy-Item that names neither -ToSession nor -FromSession copies inside the machine it runs on.
+$localCopy = {{
+    param($command)
+    if ($command.GetCommandName() -ne 'Copy-Item') {{ return $false }}
+    foreach ($e in @($command.CommandElements)) {{
+        if ($e -is $parameterType -and @('ToSession', 'FromSession') -contains $e.ParameterName) {{ return $false }}
+    }}
+    return $true
+}}
 foreach ($command in $commands) {{
     $name = $command.GetCommandName()
-    if ($null -eq $name -or $guarded -notcontains $name) {{ continue }}
+    if ($null -eq $name) {{ continue }}
+    if ($guarded -notcontains $name -and -not (& $localCopy $command)) {{ continue }}
     if (& $inGuest $command) {{ $inside.Add($name) }} else {{ $outside.Add($name) }}
 }}
 $redirectionsInside = 0
@@ -1221,6 +1280,12 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "Invoke-CimMethod -ClassName Win32_Process -MethodName Create",
                 "'x' | Set-Content -LiteralPath 'C:\\x'",
                 "Expand-Archive -LiteralPath 'C:\\x.zip' -DestinationPath 'C:\\x'",
+                // A copy inside the host, in any form that names no session in full.
+                "Copy-Item -LiteralPath 'C:\\a' -Destination 'C:\\b'",
+                "Copy-Item 'C:\\a' 'C:\\b' -Recurse",
+                "Copy-Item @arguments",
+                "Copy-Item 'C:\\a' 'C:\\b' -ToS $s",
+                "& { Copy-Item 'C:\\a' 'C:\\b' }",
                 // A session that is not the VM's, or not known to be: its script block runs on
                 // the host, or on another computer.
                 "$s = Get-PSSession; Invoke-Command -Session $s -ScriptBlock { Stop-Process -Id 1 }",
@@ -1274,7 +1339,13 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 );
                 let found = placed(&text);
                 assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
-                assert_eq!(found.outside, ["Remove-Item"], "{text}: {found:?}");
+                // The one rebind that uses a local Copy-Item is itself a host-level use.
+                let expected: &[&str] = if rebind.contains("Copy-Item") {
+                    &[LOCAL_COPY, "Remove-Item"]
+                } else {
+                    &["Remove-Item"]
+                };
+                assert_eq!(found.outside, expected, "{text}: {found:?}");
                 assert!(found.inside.is_empty(), "{text}: {found:?}");
             }
             // An automatic variable is never a VM session: PowerShell sets it itself.
@@ -1296,6 +1367,7 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "function New-PSSession { Get-PSSession }",
                 "function script:Stop-Process { }",
                 "filter Remove-Item { }",
+                "function Copy-Item { }",
                 "Invoke-Command -VMId ([guid]'x') -ScriptBlock { function Set-Content { } }",
                 "New-Alias Invoke-Command ForEach-Object",
                 "Set-Alias -Name New-PSSession -Value Get-PSSession",
@@ -1354,6 +1426,10 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 format!(
                     "{vm_session}\nInvoke-Command -Session $s -ErrorAction Stop -ScriptBlock {{ & {{ Stop-Process -Id 1 }} }}"
                 ),
+                // A copy inside the guest.
+                String::from(
+                    "Invoke-Command -VMId ([guid]'x') -ScriptBlock { Copy-Item -LiteralPath 'C:\\a' -Destination 'C:\\b' }",
+                ),
             ];
             for text in guest {
                 let found = placed(&text);
@@ -1362,6 +1438,21 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 assert!(found.outside.is_empty(), "{text}: {found:?}");
                 assert!(found.bad_sessions.is_empty(), "{text}: {found:?}");
                 assert!(found.shadows.is_empty(), "{text}: {found:?}");
+            }
+            // A copy through a session is neither: it crosses between the host and the guest,
+            // and the session rule says whose session it is.
+            for text in [
+                format!(
+                    "{vm_session}\nCopy-Item -LiteralPath 'C:\\a' -Destination 'C:\\b' -ToSession $s"
+                ),
+                format!(
+                    "{vm_session}\nCopy-Item -FromSession $s -LiteralPath 'C:\\a' -Destination 'C:\\b'"
+                ),
+            ] {
+                let found = placed(&text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert!(found.inside.is_empty() && found.outside.is_empty(), "{text}: {found:?}");
+                assert_eq!(found.sessions, 1, "{text}: {found:?}");
             }
         }
 
@@ -1431,6 +1522,9 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
             for name in GUEST_ONLY {
                 assert!(seen.iter().any(|found| found == name), "{name} was not found: {seen:?}");
             }
+            // The one local copy, which puts the WinDivert files next to `badwire.exe`, is
+            // inside the guest too.
+            assert_eq!(seen.iter().filter(|found| *found == LOCAL_COPY).count(), 1, "{seen:?}");
         }
 
         /// `policy` hands `spikes/driver-probe/policy-report.ps1` to the guest, so what that

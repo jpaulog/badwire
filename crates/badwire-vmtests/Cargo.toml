@@ -18,10 +18,8 @@ workspace = true
 # The WinDivert binding: T-DRV-1 verifies, loads and opens the driver through it, inside the
 # test VM only. Its pins, hashes and error types build on every OS.
 badwire-divert = { path = "../badwire-divert" }
+# The read-only host queries (a System32 tool with a time limit, the registry, elevation, the
+# state of a service), and the report of `badwire doctor`, which T-DRV-1 judges.
+badwire-doctor = { path = "../badwire-doctor" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-
-# Reads the Data Exchange key and the Windows folder from the registry, without starting a
-# program found through the environment. Its unsafe code stays inside it.
-[target.'cfg(windows)'.dependencies]
-winreg = "0.56.0"

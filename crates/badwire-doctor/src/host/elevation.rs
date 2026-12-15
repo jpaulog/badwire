@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use crate::command::run_system32;
+use super::command::run_system32;
 
 /// The relative ID of the High mandatory level, the lowest that counts as elevated.
 pub const HIGH_INTEGRITY_RID: u32 = 12_288;
@@ -42,7 +42,7 @@ pub fn elevated_from_groups(output: &str) -> Result<bool, String> {
 
 /// Whether this process runs elevated: it runs `whoami /groups /fo csv /nh` from `System32`, by
 /// absolute path under the Windows folder that the registry names (never `%SystemRoot%` from
-/// the environment, see `command.rs`), and reads its integrity level. Only on Windows.
+/// the environment, see [`super::command`]), and reads its integrity level. Only on Windows.
 pub fn elevated() -> Result<bool, String> {
     if !cfg!(windows) {
         return Err(String::from("elevation is read on Windows only"));
