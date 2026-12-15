@@ -4,6 +4,9 @@
 //! The file names the test VM, its checkpoint, the internal switch, the static addresses of
 //! the test network and the name of the credential in Windows Credential Manager. It holds no
 //! secrets. Every error names the key it is about, as `section.key`.
+//!
+//! The `[windivert]` table is optional: it names the WinDivert archive that a run with a test
+//! that loads a driver copies into the VM, and the archive's SHA-256. Only such a run needs it.
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -25,6 +28,18 @@ pub(crate) struct Config {
     pub(crate) vm: VmConfig,
     /// The `[network]` section.
     pub(crate) network: NetworkConfig,
+    /// The `[windivert]` section, if the file has one.
+    pub(crate) windivert: Option<WindivertConfig>,
+}
+
+/// The `[windivert]` section of `xtask.toml`: the payload of the tests that load a driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindivertConfig {
+    /// `windivert.archive`: the official WinDivert release archive, still zipped. A relative
+    /// path is relative to the repository root. The harness never unpacks it on the host.
+    pub(crate) archive: PathBuf,
+    /// `windivert.sha256`: the archive's SHA-256, 64 lower-case hexadecimal digits.
+    pub(crate) sha256: String,
 }
 
 /// The `[vm]` section of `xtask.toml`.
@@ -160,7 +175,7 @@ impl fmt::Display for ConfigError {
                 f,
                 "xtask.toml: `{key}` is not a known setting. Known settings: vm.name, \
                  vm.checkpoint, vm.credential, network.switch, network.host_address, \
-                 network.vm_address."
+                 network.vm_address, windivert.archive, windivert.sha256."
             ),
             Self::WrongType { key, expected } => {
                 write!(f, "xtask.toml: `{key}` must be {expected}.")
@@ -198,12 +213,20 @@ pub(crate) fn parse(text: &str) -> Result<Config, ConfigError> {
         .parse::<toml::Table>()
         .map_err(|error| ConfigError::Syntax { message: error.to_string() })?;
 
-    if let Some(key) = root.keys().find(|key| !["vm", "network"].contains(&key.as_str())) {
+    if let Some(key) =
+        root.keys().find(|key| !["vm", "network", "windivert"].contains(&key.as_str()))
+    {
         return Err(ConfigError::Unknown { key: key.clone() });
     }
 
     let vm = section(&root, "vm", &["name", "checkpoint", "credential"])?;
     let network = section(&root, "network", &["switch", "host_address", "vm_address"])?;
+    let windivert = if root.contains_key("windivert") {
+        let table = section(&root, "windivert", &["archive", "sha256"])?;
+        Some(WindivertConfig { archive: archive(table)?, sha256: sha256(table)? })
+    } else {
+        None
+    };
 
     let config = Config {
         vm: VmConfig {
@@ -216,6 +239,7 @@ pub(crate) fn parse(text: &str) -> Result<Config, ConfigError> {
             host_address: prefix(network, "network", "host_address")?,
             vm_address: prefix(network, "network", "vm_address")?,
         },
+        windivert,
     };
 
     let host = config.network.host_address;
@@ -309,6 +333,46 @@ fn prefix(table: &toml::Table, section: &str, key: &str) -> Result<Ipv4Prefix, C
     })
 }
 
+/// Returns `windivert.archive`: the path of a `.zip` file. Its file name may hold only ASCII
+/// letters, digits, `.`, `_` and `-`: the file keeps that name in the guest, where it is part
+/// of paths the harness passes on.
+fn archive(table: &toml::Table) -> Result<PathBuf, ConfigError> {
+    let value = string(table, "windivert", "archive")?;
+    let invalid = |reason: &str| ConfigError::Invalid {
+        key: String::from("windivert.archive"),
+        reason: reason.to_owned(),
+    };
+    if value.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(invalid("must not contain control characters such as a line break"));
+    }
+    let path = PathBuf::from(value);
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let plain = !file_name.is_empty()
+        && file_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !plain || !file_name.to_ascii_lowercase().ends_with(".zip") || file_name.len() <= 4 {
+        return Err(invalid(
+            "must be the path of a .zip file whose name holds only ASCII letters, digits, `.`, \
+             `_` and `-`, such as spikes/driver-probe/variants/WinDivert-2.2.2-A.zip",
+        ));
+    }
+    Ok(path)
+}
+
+/// Returns `windivert.sha256` in lower case: 64 hexadecimal digits.
+fn sha256(table: &toml::Table) -> Result<String, ConfigError> {
+    let value = string(table, "windivert", "sha256")?;
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ConfigError::Invalid {
+            key: String::from("windivert.sha256"),
+            reason: String::from("must be a SHA-256 hash: 64 hexadecimal digits"),
+        });
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +409,76 @@ mod tests {
         let config = parse(GOOD).unwrap();
         assert_eq!(config.network.vm_address.address, Ipv4Addr::new(192, 168, 77, 2));
         assert_eq!(config.network.vm_address.prefix_length, 24);
+    }
+
+    const WINDIVERT: &str = r#"
+        [windivert]
+        archive = "spikes/driver-probe/variants/WinDivert-2.2.2-A.zip"
+        sha256 = "63CB41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+    "#;
+
+    #[test]
+    fn the_windivert_table_is_optional_and_its_hash_is_read_in_lower_case() {
+        assert_eq!(parse(GOOD).unwrap().windivert, None);
+        let config = parse(&format!("{GOOD}{WINDIVERT}")).unwrap();
+        assert_eq!(
+            config.windivert,
+            Some(WindivertConfig {
+                archive: PathBuf::from("spikes/driver-probe/variants/WinDivert-2.2.2-A.zip"),
+                sha256: String::from(
+                    "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+                ),
+            })
+        );
+    }
+
+    #[test]
+    fn the_repository_file_pins_the_windivert_archive() {
+        let config = load(&default_path()).unwrap();
+        let windivert = config.windivert.expect("xtask.toml has a [windivert] table");
+        assert!(windivert.archive.is_relative(), "{}", windivert.archive.display());
+        assert_eq!(windivert.sha256.len(), 64);
+    }
+
+    #[test]
+    fn a_windivert_table_must_be_complete_and_well_formed() {
+        let error = error_of(&format!("{GOOD}\n[windivert]\narchive = \"a.zip\"\n"));
+        assert_eq!(error, "xtask.toml: `windivert.sha256` is missing.");
+        let error = error_of(&format!("{GOOD}\n[windivert]\nsha256 = \"00\"\n"));
+        assert_eq!(error, "xtask.toml: `windivert.archive` is missing.");
+        let error = error_of(&format!("{GOOD}{WINDIVERT}        url = \"x\"\n"));
+        assert!(error.starts_with("xtask.toml: `windivert.url` is not a known setting"), "{error}");
+        assert!(error.contains("windivert.archive, windivert.sha256"), "{error}");
+        for bad in ["63cb", &"g".repeat(64), &"0".repeat(65), &format!(" {}", "0".repeat(63))] {
+            let text = format!("{GOOD}\n[windivert]\narchive = \"a.zip\"\nsha256 = \"{bad}\"\n");
+            assert_eq!(
+                error_of(&text),
+                "xtask.toml: `windivert.sha256` must be a SHA-256 hash: 64 hexadecimal digits."
+            );
+        }
+        for bad in ["", "WinDivert", "x/.zip", "a b.zip", "x/it's.zip", "a&b.zip", "dir/", "é.zip"]
+        {
+            let text = format!(
+                "{GOOD}\n[windivert]\narchive = \"{bad}\"\nsha256 = \"{}\"\n",
+                "0".repeat(64)
+            );
+            let error = error_of(&text);
+            assert!(error.starts_with("xtask.toml: `windivert.archive` must"), "{bad}: {error}");
+        }
+        // An absolute path and an upper-case extension are fine. (A backslash separates folders
+        // only on Windows, where the harness runs; elsewhere this file is only parsed.)
+        let absolute = if cfg!(windows) {
+            "C:\\payload\\WinDivert-2.2.2-A.ZIP"
+        } else {
+            "/payload/WinDivert-2.2.2-A.ZIP"
+        };
+        let text = format!(
+            "{GOOD}\n[windivert]\narchive = '{absolute}'\nsha256 = \"{}\"\n",
+            "0".repeat(64)
+        );
+        let archive = parse(&text).unwrap().windivert.unwrap().archive;
+        assert_eq!(archive, PathBuf::from(absolute));
+        assert!(archive.is_absolute());
     }
 
     #[test]

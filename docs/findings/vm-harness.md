@@ -1015,3 +1015,52 @@ Authenticode check as it is configured (next question).
    named `WinDivert` whatever file it points at, so the verification says nothing about a
    driver another program installed. T-DRV-1 refuses to load when the service exists; what the
    product does (the `doctor` warning of §3, or more) is for the later slices.
+
+### The harness changes for a run with a driver test
+
+A run whose plan holds a test with `loads_driver` gets six more steps; a run without one is
+unchanged (the tier 1 test of the healthy smoke run was not edited).
+
+- **`archive`** (host, after `check`, before `build`): `Get-FileHash` of the zipped archive
+  that `[windivert]` in `xtask.toml` names, compared with `windivert.sha256`. A missing table,
+  a missing file or another hash refuses the run before the VM is touched, with the download
+  URL and the place to put the file. The archive is hashed, never opened.
+- **`payload`** (after `copy`): the host hashes the file again, copies it to
+  `C:\badwire-test\windivert` with `Copy-Item -ToSession`, and the guest hashes its copy,
+  compares it with the pin and only then runs `Expand-Archive` into
+  `C:\badwire-test\windivert\unpacked`. The guest reports every folder named `x64` that holds
+  both files; exactly one is expected, and its path must be a plain path under the unpack
+  folder before the harness passes it to `badwire-vmtests` as `--windivert`. The payload
+  folder is outside the results folder, so `collect` never copies WinDivert to the host.
+- **`policy-before`** and **`policy-after`**: `spikes/driver-probe/policy-report.ps1` is read
+  on the host and run in the guest as the script block of `Invoke-Command -VMId`, so no file
+  runs in the guest and no execution policy is touched. Its JSON is saved in the run folder
+  (not under `vm/`, so it survives a watchdog restore). Failure, a timeout of 180 s or output
+  that is not JSON is a warning and a step recorded as `skipped`, because a step recorded as
+  `failed` fails the run; the text that is not JSON is kept as `policy-*.txt`.
+- **`final-restore`** and **`final-start`**: the same restore script as the first restore
+  (same checkpoint ID), then a start if the VM is saved or off. They run once the first
+  restore and start succeeded, also after a watchdog restore, whose reason then no longer
+  asks for a start by hand. A failure adds a reason that says the VM may still hold the
+  driver.
+- **Guard tests.** `Expand-Archive` is in `GUEST_ONLY`, the three new scripts are in every
+  script list of the guard tests, and a new test parses `policy-report.ps1` with the real
+  parser, without running it: it parses, runs only reading commands, starts no program but
+  `CiTool.exe -lp -json` and redirects nothing to a file.
+
+Unverified until the first real run, all of it:
+
+- `policy-report.ps1` has never run anywhere. It was written to be run as a file; here it
+  runs as a script block in a PowerShell Direct session. Its `[CmdletBinding()] param(...)`
+  header, `Set-StrictMode` and its own `$ErrorActionPreference` are expected to work there,
+  and nothing has shown it. If it fails, the run still goes on and the warning says why.
+- `Expand-Archive` in the guest. It is a script module, like `Get-FileHash`, which already
+  works in the guest's PowerShell Direct session; if the guest's execution policy stops it,
+  the run fails at `payload` and nothing was loaded.
+- `Copy-Item -ToSession` for a 400 KB file into a folder the script has just made.
+- That the archive unpacks to exactly one `x64` folder with both files, and what its path is
+  (the tests assume `WinDivert-2.2.2-A\x64`; the harness takes whatever single folder the
+  guest reports).
+- The 15 s settle wait before the second policy report is a guess; nobody has measured how
+  late Code Integrity logs.
+- The final restore on a VM that just unloaded, or failed to unload, a driver.

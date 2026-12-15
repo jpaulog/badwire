@@ -4,6 +4,11 @@
 //! collect the results, and link `latest` on the host. The read-only scripts of `--check` are in
 //! `vm_scripts`, and only they run before the setup checks pass.
 //!
+//! For a run with a test that loads a driver there are three more: `archive` hashes the zipped
+//! WinDivert archive on the host, `payload` copies it into the guest and unpacks it there, and
+//! `policy` runs the read-only `policy-report.ps1` in the guest. The archive is never unpacked
+//! on the host.
+//!
 //! On the host the scripts change only the VM (restore, turn off, start) and files under
 //! `target/`; none changes a host network setting. Values enter a script only through [`quote`].
 //! Every script that talks to the guest builds its credential with
@@ -27,6 +32,13 @@ pub(crate) const GUEST_BIN: &str = "C:\\badwire-test\\bin";
 /// The guest folder of the results, copied back at the end of a run.
 pub(crate) const GUEST_RESULTS: &str = "C:\\badwire-test\\results";
 
+/// The guest folder of the WinDivert payload: the archive, and what the guest unpacked from it.
+/// It is outside [`GUEST_RESULTS`], so nothing of WinDivert is ever copied back to the host.
+pub(crate) const GUEST_WINDIVERT: &str = "C:\\badwire-test\\windivert";
+
+/// The folder under [`GUEST_WINDIVERT`] that the archive is unpacked into.
+pub(crate) const GUEST_UNPACKED: &str = "C:\\badwire-test\\windivert\\unpacked";
+
 /// The name of the firewall rule the harness adds in the guest after each restore.
 pub(crate) const FIREWALL_RULE: &str = "badwire-test-probe-from-host";
 
@@ -38,6 +50,9 @@ pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Time limit of copying the binaries in, or the results out.
 pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Time limit of the policy report in the guest. The report itself gives `CiTool.exe` 60 s.
+pub(crate) const POLICY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// What the restore did.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -94,6 +109,30 @@ pub(crate) struct PrepareReport {
     pub(crate) host: Vec<FileHash>,
     /// The files in the guest's bin folder.
     pub(crate) guest: Vec<FileHash>,
+}
+
+/// The WinDivert archive as the host holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ArchiveReport {
+    /// The file exists.
+    pub(crate) exists: bool,
+    /// Its SHA-256 in hex; empty if it does not exist.
+    pub(crate) sha256: String,
+    /// Its length in bytes.
+    pub(crate) length: u64,
+}
+
+/// The WinDivert archive as copied into the guest and unpacked there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PayloadReport {
+    /// The archive's SHA-256 on the host, read again just before the copy.
+    pub(crate) host_sha256: String,
+    /// The SHA-256 of the copy in the guest.
+    pub(crate) guest_sha256: String,
+    /// The guest unpacked the copy, which it does only when its hash is the pinned one.
+    pub(crate) unpacked: bool,
+    /// Every unpacked folder named `x64` that holds both `WinDivert.dll` and `WinDivert64.sys`.
+    pub(crate) x64: Vec<String>,
 }
 
 /// One network connection profile in the guest.
@@ -352,6 +391,109 @@ try {{
     Script { name: "prepare", body, timeout: COPY_TIMEOUT }
 }
 
+/// Reads, on the host, whether the WinDivert archive at `path` exists, and its SHA-256 and
+/// length. It changes nothing and does not open the archive as an archive.
+pub(crate) fn archive(path: &Path) -> Script {
+    let body = format!(
+        r#"$path = {path}
+if (Test-Path -LiteralPath $path -PathType Leaf) {{
+    [pscustomobject]@{{
+        exists = $true
+        sha256 = [string](Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        length = [long](Get-Item -LiteralPath $path).Length
+    }}
+}} else {{
+    [pscustomobject]@{{ exists = $false; sha256 = ''; length = [long]0 }}
+}}"#,
+        path = quote(&path.display().to_string())
+    );
+    Script { name: "archive", body, timeout: DIRECT_TIMEOUT }
+}
+
+/// Copies the zipped WinDivert archive at `archive` into [`GUEST_WINDIVERT`] and unpacks it
+/// there, inside the guest. `sha256` is the pinned hash: the host's file must still have it, or
+/// nothing is copied, and the guest unpacks its copy only if the copy has it too. Returns both
+/// hashes and every unpacked `x64` folder that holds the two WinDivert files.
+pub(crate) fn payload(vm_id: &str, target: &str, archive: &Path, sha256: &str) -> Script {
+    let body = format!(
+        r#"{credential}$archive = {archive}
+$pin = {pin}
+$folder = {folder}
+$into = {into}
+$session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
+$credential = $null
+try {{
+    $hostHash = [string](Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($hostHash -ne $pin) {{
+        throw ('The archive ' + $archive + ' has the SHA-256 ' + $hostHash + ', not the pinned ' + $pin + ': it changed since the check; nothing was copied.')
+    }}
+    Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $folder -ScriptBlock {{
+        param($folder)
+        $ErrorActionPreference = 'Stop'
+        if (Test-Path -LiteralPath $folder) {{ Remove-Item -LiteralPath $folder -Recurse -Force }}
+        $null = New-Item -ItemType Directory -Path $folder
+    }}
+    Copy-Item -LiteralPath $archive -Destination $folder -ToSession $session -ErrorAction Stop
+    $name = [System.IO.Path]::GetFileName($archive)
+    $guest = Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $folder, $into, $name, $pin -ScriptBlock {{
+        param($folder, $into, $name, $pin)
+        $ErrorActionPreference = 'Stop'
+        $zip = Join-Path $folder $name
+        $hash = [string](Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        $unpacked = $false
+        $x64 = @()
+        if ($hash -eq $pin) {{
+            Expand-Archive -LiteralPath $zip -DestinationPath $into
+            $unpacked = $true
+            $x64 = @(foreach ($directory in @(Get-ChildItem -LiteralPath $into -Recurse -Directory)) {{
+                if ($directory.Name -eq 'x64' -and
+                    (Test-Path -LiteralPath (Join-Path $directory.FullName 'WinDivert.dll') -PathType Leaf) -and
+                    (Test-Path -LiteralPath (Join-Path $directory.FullName 'WinDivert64.sys') -PathType Leaf)) {{
+                    [string]$directory.FullName
+                }}
+            }})
+        }}
+        [pscustomobject]@{{ sha256 = $hash; unpacked = $unpacked; x64 = $x64 }}
+    }}
+    [pscustomobject]@{{
+        host_sha256 = $hostHash
+        guest_sha256 = [string]$guest.sha256
+        unpacked = [bool]$guest.unpacked
+        x64 = @(foreach ($directory in @($guest.x64)) {{ [string]$directory }})
+    }}
+}} finally {{
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+}}"#,
+        credential = guest_credential(target),
+        archive = quote(&archive.display().to_string()),
+        pin = quote(sha256),
+        folder = quote(GUEST_WINDIVERT),
+        into = quote(GUEST_UNPACKED),
+        id = quote(vm_id),
+    );
+    Script { name: "payload", body, timeout: COPY_TIMEOUT }
+}
+
+/// Runs the read-only policy report at `script` (`spikes/driver-probe/policy-report.ps1`)
+/// inside the guest and returns what it printed: one JSON document, as text.
+///
+/// The host reads the file and hands its text to the guest as the script block of the call, so
+/// no script file runs in the guest and no execution policy is read or changed there. The
+/// result is a string, not an object: the envelope's `ConvertTo-Json -Depth 10` would cut an
+/// object as deep as the report.
+pub(crate) fn policy(vm_id: &str, target: &str, script: &Path) -> Script {
+    let body = format!(
+        r#"{credential}$text = [string](Get-Content -LiteralPath {script} -Raw -Encoding UTF8)
+$answer = @(Invoke-Command -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop -ScriptBlock ([scriptblock]::Create($text)))
+$credential = $null
+[string]($answer -join [string][char]10)"#,
+        credential = guest_credential(target),
+        script = quote(&script.display().to_string()),
+        id = quote(vm_id),
+    );
+    Script { name: "policy", body, timeout: POLICY_TIMEOUT }
+}
+
 /// Adds, in the guest, the inbound rule that lets the host reach `program` on `local`: TCP only,
 /// from `remote` only, for every profile, because a test adapter without a gateway is put in
 /// the Public profile. The guest's network profiles are returned as evidence.
@@ -556,6 +698,7 @@ mod tests {
 
     const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
     const CHECKPOINT_ID: &str = "8c659387-1111-2222-3333-444455556666";
+    const PIN: &str = "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15";
 
     fn sample_launch() -> Launch {
         Launch {
@@ -612,6 +755,8 @@ mod tests {
             read(VM_ID, "badwire-vm", "C:\\f.txt", 4096),
             stop(VM_ID, "badwire-vm"),
             collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
+            payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN),
+            policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
         ];
         for script in scripts {
             assert!(script.body.starts_with(&guest_credential("badwire-vm")), "{}", script.name);
@@ -682,6 +827,51 @@ mod tests {
         assert!(script.body.contains("-Direction Inbound -Action Allow -Protocol TCP -Program $program -LocalAddress $local -RemoteAddress $remote"));
     }
 
+    #[test]
+    fn the_archive_is_hashed_on_the_host_and_unpacked_only_in_the_guest() {
+        let host = archive(Path::new("C:\\repo\\it's.zip"));
+        assert!(host.body.starts_with("$path = 'C:\\repo\\it''s.zip'\n"), "{}", host.body);
+        for word in ["Credential", "Invoke-Command", "PSSession", "Expand-Archive", "Copy-Item"] {
+            assert!(!host.body.contains(word), "archive contains {word}");
+        }
+
+        let script =
+            payload(VM_ID, "badwire-vm", Path::new("C:\\repo\\WinDivert-2.2.2-A.zip"), PIN);
+        let body = &script.body;
+        assert!(body.contains(&format!("$pin = '{PIN}'")), "{body}");
+        assert!(body.contains("$folder = 'C:\\badwire-test\\windivert'"), "{body}");
+        assert!(body.contains("$into = 'C:\\badwire-test\\windivert\\unpacked'"), "{body}");
+        // The host's file is hashed again and compared with the pin before anything is copied.
+        let host_check = body.find("if ($hostHash -ne $pin) {").unwrap();
+        let copy = body.find("Copy-Item -LiteralPath $archive").unwrap();
+        // The guest unpacks its copy only if the copy has the pinned hash.
+        let guest_hash = body.find("$hash = [string](Get-FileHash -LiteralPath $zip").unwrap();
+        let guest_check = body.find("if ($hash -eq $pin) {").unwrap();
+        let unpack = body.find("Expand-Archive -LiteralPath $zip -DestinationPath $into").unwrap();
+        assert!(host_check < copy && copy < guest_hash && guest_hash < guest_check);
+        assert!(guest_check < unpack);
+        assert_eq!(body.matches("Expand-Archive").count(), 1);
+        assert_eq!(body.matches("Copy-Item").count(), 1);
+        // Nothing of the archive comes back to the host.
+        assert!(!body.contains("-FromSession"), "{body}");
+    }
+
+    #[test]
+    fn the_policy_report_runs_as_a_script_block_and_touches_no_execution_policy() {
+        let script = policy(VM_ID, "badwire-vm", Path::new("C:\\repo\\policy-report.ps1"));
+        let body = &script.body;
+        assert!(body.contains("Get-Content -LiteralPath 'C:\\repo\\policy-report.ps1' -Raw"));
+        assert!(body.contains(&format!(
+            "Invoke-Command -VMId ([guid]'{VM_ID}') -Credential $credential -ErrorAction Stop \
+             -ScriptBlock ([scriptblock]::Create($text))"
+        )));
+        assert_eq!(body.matches("[scriptblock]::Create(").count(), 1);
+        for word in ["ExecutionPolicy", "Set-", "-File", "Invoke-Expression", "Copy-Item"] {
+            assert!(!body.contains(word), "policy contains {word}");
+        }
+        assert_eq!(script.timeout, POLICY_TIMEOUT);
+    }
+
     /// These parse each script with the real Windows PowerShell parser, without running it,
     /// and check every command against the list of what this module may run.
     #[cfg(windows)]
@@ -726,6 +916,7 @@ mod tests {
                     "Invoke-CimMethod",
                     "Stop-Process",
                     "Set-Content",
+                    "Expand-Archive",
                 ]
                 .contains(&command)
         }
@@ -766,13 +957,14 @@ mod tests {
 
         /// The commands that change a network setting, processes or files, which the allow-list
         /// admits only for the guest.
-        const GUEST_ONLY: [&str; 6] = [
+        const GUEST_ONLY: [&str; 7] = [
             "New-NetFirewallRule",
             "Remove-NetFirewallRule",
             "Stop-Process",
             "Remove-Item",
             "Invoke-CimMethod",
             "Set-Content",
+            "Expand-Archive",
         ];
 
         #[derive(Debug, Deserialize)]
@@ -1028,6 +1220,7 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "Invoke-Command -VMId ([guid]'x') -ScriptBlock { 1 }; Remove-Item x",
                 "Invoke-CimMethod -ClassName Win32_Process -MethodName Create",
                 "'x' | Set-Content -LiteralPath 'C:\\x'",
+                "Expand-Archive -LiteralPath 'C:\\x.zip' -DestinationPath 'C:\\x'",
                 // A session that is not the VM's, or not known to be: its script block runs on
                 // the host, or on another computer.
                 "$s = Get-PSSession; Invoke-Command -Session $s -ScriptBlock { Stop-Process -Id 1 }",
@@ -1194,6 +1387,9 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 stop(VM_ID, "badwire-vm"),
                 collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
+                archive(Path::new("C:\\x\\WinDivert.zip")),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN),
+                policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
             ];
             let mut seen = Vec::new();
             let mut with_sessions = Vec::new();
@@ -1230,10 +1426,84 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 seen.extend(found.inside);
             }
             // The session rule saw the sessions the scripts open.
-            assert_eq!(with_sessions, ["ping", "prepare", "collect"]);
+            assert_eq!(with_sessions, ["ping", "prepare", "collect", "payload"]);
             // The check saw every one of them where the scripts use it.
             for name in GUEST_ONLY {
                 assert!(seen.iter().any(|found| found == name), "{name} was not found: {seen:?}");
+            }
+        }
+
+        /// `policy` hands `spikes/driver-probe/policy-report.ps1` to the guest, so what that
+        /// file runs matters as much as a script of this module. It is parsed here, never run:
+        /// it must parse, run only commands that read, start no program but
+        /// `CiTool.exe -lp -json` (list policies), and write no file.
+        #[test]
+        fn the_policy_report_parses_and_runs_only_commands_that_read() {
+            let file = crate::vm_build::workspace_root()
+                .join("spikes")
+                .join("driver-probe")
+                .join("policy-report.ps1");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let body = format!(
+                r#"$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({}, [ref]$null, [ref]$errors)
+$functions = @(foreach ($f in @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true))) {{ [string]$f.Name }})
+$found = $ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true)
+$commands = @(foreach ($command in @($found)) {{
+    $name = $command.GetCommandName()
+    if ($null -eq $name) {{ $name = '<' + $command.CommandElements[0].GetType().Name + '>' }}
+    if ($functions -notcontains $name) {{ [string]$name }}
+}})
+$redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.FileRedirectionAst] }}, $true)).Count
+[pscustomobject]@{{ errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }}); commands = $commands; functions = $functions; redirections = [int]$redirections }}"#,
+                quote(&file.display().to_string())
+            );
+            #[derive(Deserialize)]
+            struct Report {
+                errors: Vec<String>,
+                commands: Vec<String>,
+                functions: Vec<String>,
+                redirections: u32,
+            }
+            let parser = Script { name: "parse", body, timeout: Duration::from_secs(60) };
+            let report: Report = call(&WindowsPowerShell::new(), &parser).unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.redirections, 0);
+            // Everything else the file calls is one of its own functions, defined in it.
+            let reading = [
+                "Confirm-SecureBootUEFI",
+                "ConvertFrom-Json",
+                "ConvertTo-Json",
+                "ForEach-Object",
+                "Join-Path",
+                "New-Object",
+                "Select-Object",
+                "Set-StrictMode",
+                "Sort-Object",
+                "Test-Path",
+                "Where-Object",
+                "Write-Output",
+            ];
+            for command in &report.commands {
+                assert!(
+                    command.starts_with("Get-") || reading.contains(&command.as_str()),
+                    "policy-report.ps1 runs {command}"
+                );
+            }
+            // None of its functions stands for a command that changes something.
+            for function in &report.functions {
+                assert!(!GUEST_ONLY.contains(&function.as_str()), "{function}");
+                for verb in ["Set-", "Remove-", "Stop-", "Start-", "Restart-", "Clear-", "Disable-"]
+                {
+                    assert!(!function.starts_with(verb), "{function}");
+                }
+            }
+            // The one program it starts is CiTool, to list policies.
+            assert_eq!(text.matches("[Diagnostics.Process]::Start(").count(), 1);
+            assert_eq!(text.matches("Invoke-Program $").count(), 1);
+            assert!(text.contains("Invoke-Program $citool '-lp -json' $CiToolTimeoutMs"));
+            for word in ["Set-ExecutionPolicy", "Invoke-Expression", "Add-Type", "::WriteAll"] {
+                assert!(!text.contains(word), "policy-report.ps1 contains {word}");
             }
         }
 
@@ -1258,6 +1528,9 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 stop(VM_ID, "badwire-vm"),
                 collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
+                archive(Path::new("C:\\x\\WinDivert.zip")),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN),
+                policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
             ];
             for script in scripts {
                 let body = format!(

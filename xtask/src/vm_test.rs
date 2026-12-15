@@ -31,6 +31,23 @@
 //! rule or the launch, a clock that stays off, a session that is not elevated) restores
 //! nothing, since the next run restores anyway, but still runs step 11 before the run ends.
 //!
+//! A run whose selected tests include one that loads a driver has more steps, and ends as it
+//! began, with the VM running from the checkpoint:
+//!
+//! - `archive`, after `check` and before `build`: the zipped WinDivert archive of
+//!   `xtask.toml`'s `[windivert]` table exists on the host and has the pinned SHA-256. If not,
+//!   the run stops here, before the VM is touched, and says what to download.
+//! - `payload`, after `copy`: the archive is copied into the guest, checked there against the
+//!   same pin and unpacked there. It is never unpacked on the host. `badwire-vmtests` gets the
+//!   unpacked `x64` folder as `--windivert`.
+//! - `policy-before`, just before `run`, and `policy-after`, after `run` and a settle wait:
+//!   the read-only `spikes/driver-probe/policy-report.ps1` runs in the guest and its JSON is
+//!   saved in the run folder. A failure is a warning and a skipped step, never a failed one.
+//! - `final-restore` and `final-start`, after everything else, whatever happened once the
+//!   first restore and start had succeeded: the checkpoint is restored again and the VM
+//!   started, so no driver stays loaded in it. If that fails, the run fails and says that the
+//!   VM may still hold the driver.
+//!
 //! The run passes when no step failed and every implemented test that was selected passed. It
 //! fails too when `results.json` does not say that `badwire-vmtests` ran elevated, when it holds
 //! a failed or errored entry that no verdict used, or when `badwire-vmtests` exited with 1 while
@@ -53,14 +70,15 @@ use badwire_vmtests::smoke;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, WindivertConfig};
 use crate::powershell::{
     CallError, Recorder, RunError, Runner, Script, WindowsPowerShell, call, quote,
 };
 use crate::process::{self, Ended};
 use crate::vm_actions::{
-    self, Collected, FirewallReport, GUEST_BIN, GUEST_RESULTS, Launch, Launched, Linked,
-    PingReport, PollReport, PrepareReport, RestoreReport, StartReport, Stopped,
+    self, ArchiveReport, Collected, FirewallReport, GUEST_BIN, GUEST_RESULTS, GUEST_UNPACKED,
+    GUEST_WINDIVERT, Launch, Launched, Linked, PayloadReport, PingReport, PollReport,
+    PrepareReport, RestoreReport, StartReport, Stopped,
 };
 use crate::vm_build::{self, Built};
 use crate::vm_setup::{self, Status};
@@ -103,6 +121,17 @@ const RESULTS_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// The most bytes read from a guest file in one call.
 const READ_LIMIT: u32 = 1024 * 1024;
+
+/// How long the harness waits after a driver test before the second policy report: Code
+/// Integrity can log its events a little after the load it judged.
+pub(crate) const POLICY_SETTLE: Duration = Duration::from_secs(15);
+
+/// Where the WinDivert 2.2.2-A archive is published, for the message of a missing archive.
+const WINDIVERT_URL: &str =
+    "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip";
+
+/// The policy report the harness runs in the guest, relative to the repository root.
+const POLICY_SCRIPT: [&str; 3] = ["spikes", "driver-probe", "policy-report.ps1"];
 
 /// How long `badwire-vmtests` may run in each suite before it is stopped.
 pub(crate) fn suite_timeout(suite: Option<Suite>) -> Duration {
@@ -158,6 +187,13 @@ impl Plan {
     /// True if a selected test has a part the host runs across the internal switch.
     fn has_host_part(&self) -> bool {
         self.selection.run.iter().any(|entry| entry.parts == Parts::GuestAndHost)
+    }
+
+    /// True if a test that will run loads a driver: the run then needs the WinDivert archive,
+    /// reports the guest's driver policy around the tests and restores the checkpoint again at
+    /// its end.
+    pub(crate) fn loads_driver(&self) -> bool {
+        self.selection.run.iter().any(|entry| entry.loads_driver)
     }
 }
 
@@ -327,6 +363,15 @@ struct Run<'a> {
     vmtests_exit: Option<Option<i32>>,
     switch: Option<Part>,
     host_probe: Option<PathBuf>,
+    /// The WinDivert archive on the host, once the `archive` step found it with the pinned
+    /// hash, and that hash.
+    archive: Option<(PathBuf, String)>,
+    /// The guest folder with the unpacked x64 WinDivert files, once the `payload` step put
+    /// them there.
+    windivert_dir: Option<String>,
+    /// The first restore and start succeeded, so the VM ran this run's guest steps: a run with
+    /// a driver test owes it a final restore.
+    restored: bool,
 }
 
 /// Runs `plan` against the VM of `config`, writing into the run folder `dir`. `stale` is what
@@ -362,6 +407,9 @@ pub(crate) fn run(
         vmtests_exit: None,
         switch: None,
         host_probe: None,
+        archive: None,
+        windivert_dir: None,
+        restored: false,
     };
     if let Some(stale) = stale {
         run.say(stale);
@@ -373,19 +421,23 @@ pub(crate) fn run(
         Some(Halt::Refused(reason)) => Some(format!("{reason}; nothing was changed")),
         Some(Halt::Failed(reason)) => Some(reason),
         Some(Halt::Unresponsive(reason)) => {
-            let watchdog = run.watchdog(&reason);
+            let watchdog = run.watchdog(&reason, plan.loads_driver() && run.restored);
             Some(match run.earlier.take() {
                 Some(first) => format!("{first}; then {watchdog}"),
                 None => watchdog,
             })
         }
     };
+    // A run that could have loaded a driver ends as it began: from the checkpoint, running.
+    let final_restore =
+        if plan.loads_driver() && run.restored { run.final_restore() } else { None };
     let guest = if run.tests_started { Some(run.guest_results()) } else { None };
     let tests = run.tests(plan, guest.as_ref(), reason.as_deref());
     let mut reasons: Vec<String> = reason.into_iter().collect();
     if let Some(Ok(results)) = &guest {
         reasons.extend(run.result_problems(plan, results));
     }
+    reasons.extend(final_restore);
     let reason = if reasons.is_empty() { None } else { Some(reasons.join("; ")) };
     let failed = reason.is_some()
         || run.steps.iter().any(|step| step.result == StepResult::Failed)
@@ -449,6 +501,12 @@ impl Run<'_> {
         halt(reason)
     }
 
+    /// Records step `name` as failed with `reason` and returns the reason.
+    fn fail_step(&mut self, name: &'static str, since: Duration, reason: String) -> String {
+        self.step(name, since, StepResult::Failed, reason.clone());
+        reason
+    }
+
     /// Runs a guest script. A good answer resets the watchdog.
     fn guest<T: DeserializeOwned>(&mut self, what: &str, script: &Script) -> Result<T, GuestError> {
         match call::<T>(self.runner, script) {
@@ -473,8 +531,9 @@ impl Run<'_> {
     }
 
     /// The watchdog: restores the checkpoint after the VM stopped answering, and returns the
-    /// run's reason.
-    fn watchdog(&mut self, reason: &str) -> String {
+    /// run's reason. `restored_again` says that a final restore and start follow, so a VM this
+    /// restore leaves saved or off needs no start by hand.
+    fn watchdog(&mut self, reason: &str, restored_again: bool) -> String {
         let since = self.host.now();
         let checkpoint = quote(&self.config.vm.checkpoint);
         let script =
@@ -486,7 +545,7 @@ impl Run<'_> {
                     report.state
                 );
                 self.step("watchdog", since, StepResult::Ok, detail);
-                let next = if report.state == "Running" {
+                let next = if report.state == "Running" || restored_again {
                     String::new()
                 } else {
                     format!(
@@ -518,8 +577,12 @@ impl Run<'_> {
         let (vm_id, checkpoint_id) = self.preflight()?;
         self.vm_id = vm_id;
         self.checkpoint_id = checkpoint_id;
+        if plan.loads_driver() {
+            self.check_archive()?;
+        }
         let built = self.build()?;
         self.restore_and_start()?;
+        self.restored = true;
         let first = match self.in_guest(plan, &built) {
             Ok(()) => None,
             // The watchdog restores a VM that stopped answering; there is nothing to collect.
@@ -547,6 +610,9 @@ impl Run<'_> {
         let ping = self.wait_for_guest()?;
         self.wait_for_clock(&ping)?;
         self.copy_in(built)?;
+        if plan.loads_driver() {
+            self.copy_payload()?;
+        }
         if plan.has_host_part() {
             self.add_firewall_rule()?;
         } else {
@@ -568,8 +634,167 @@ impl Run<'_> {
                  service, which is not built yet",
             ),
         );
-        self.run_tests(plan)?;
+        if plan.loads_driver() {
+            self.policy_report("policy-before", Duration::ZERO);
+        }
+        let ran = self.run_tests(plan);
+        // The second report comes whatever the tests did, unless the VM stopped answering:
+        // then the watchdog restores it, and nothing can be read from it.
+        if plan.loads_driver() && !matches!(ran, Err(Halt::Unresponsive(_))) {
+            self.policy_report("policy-after", POLICY_SETTLE);
+        }
+        ran?;
         if plan.has_host_part() { self.switch_part() } else { Ok(()) }
+    }
+
+    /// The `archive` step: the zipped WinDivert archive of `xtask.toml` is on the host and has
+    /// the pinned SHA-256. Nothing has touched the VM yet, and the archive is only hashed,
+    /// never opened.
+    fn check_archive(&mut self) -> Result<(), Halt> {
+        let since = self.host.now();
+        let Some(WindivertConfig { archive, sha256 }) = self.config.windivert.clone() else {
+            let reason = format!(
+                "a selected test loads a driver, and xtask.toml has no [windivert] table: add \
+                 one with `archive`, the path of the zipped WinDivert archive ({WINDIVERT_URL}), \
+                 and `sha256`, its SHA-256"
+            );
+            return Err(self.fail("archive", since, reason, Halt::Refused));
+        };
+        let path =
+            if archive.is_absolute() { archive } else { vm_build::workspace_root().join(archive) };
+        let shown = path.display().to_string();
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let name = name.unwrap_or_else(|| shown.clone());
+        let how = format!(
+            "download {name} (WinDivert 2.2.2-A is at {WINDIVERT_URL}), put it at {shown} \
+             without unpacking it, since the harness unpacks it only inside the VM, and run \
+             again; its SHA-256 must be {sha256}, the value of windivert.sha256 in xtask.toml"
+        );
+        let report: ArchiveReport = match call(self.runner, &vm_actions::archive(&path)) {
+            Ok(report) => report,
+            Err(error) => {
+                let reason = format!("the WinDivert archive at {shown} could not be read: {error}");
+                return Err(self.fail("archive", since, reason, Halt::Refused));
+            }
+        };
+        if !report.exists {
+            let reason = format!("the WinDivert archive is missing: {how}");
+            return Err(self.fail("archive", since, reason, Halt::Refused));
+        }
+        if !report.sha256.eq_ignore_ascii_case(&sha256) {
+            let reason = format!(
+                "the WinDivert archive at {shown} ({} bytes) has the SHA-256 {}, not the pinned \
+                 one: {how}",
+                report.length,
+                report.sha256.to_ascii_lowercase()
+            );
+            return Err(self.fail("archive", since, reason, Halt::Refused));
+        }
+        let detail = format!(
+            "{shown}: {} bytes, SHA-256 {sha256} as windivert.sha256 pins it; still zipped",
+            report.length
+        );
+        self.step("archive", since, StepResult::Ok, detail);
+        self.archive = Some((path, sha256));
+        Ok(())
+    }
+
+    /// The `payload` step: the archive into the guest, checked there against the pin and
+    /// unpacked there. Sets the folder `badwire-vmtests` gets as `--windivert`.
+    fn copy_payload(&mut self) -> Result<(), Halt> {
+        let since = self.host.now();
+        let Some((archive, pin)) = self.archive.clone() else {
+            let reason = String::from("the archive step did not run before the payload step");
+            return Err(self.fail("payload", since, reason, Halt::Failed));
+        };
+        let script = vm_actions::payload(&self.vm_id, &self.config.vm.credential, &archive, &pin);
+        let report: PayloadReport = match self.guest("copying the WinDivert archive", &script) {
+            Ok(report) => report,
+            Err(error) => return Err(self.halt_on("payload", since, error)),
+        };
+        let folder = match payload_folder(&report, &pin) {
+            Ok(folder) => folder,
+            Err(reason) => return Err(self.fail("payload", since, reason, Halt::Failed)),
+        };
+        let detail = format!(
+            "the archive was copied to {GUEST_WINDIVERT} (SHA-256 equal to the pin on both \
+             sides) and unpacked in the VM; WinDivert.dll and WinDivert64.sys are in {folder}"
+        );
+        self.step("payload", since, StepResult::Ok, detail);
+        self.windivert_dir = Some(folder);
+        Ok(())
+    }
+
+    /// The `policy-before` and `policy-after` steps: the read-only policy report runs in the
+    /// guest, after waiting `settle`, and its JSON is saved in the run folder as `<name>.json`.
+    /// Evidence only: whatever goes wrong is a warning and a skipped step, and the run goes
+    /// on.
+    fn policy_report(&mut self, name: &'static str, settle: Duration) {
+        let since = self.host.now();
+        if !settle.is_zero() {
+            self.host.sleep(settle);
+        }
+        let script_path =
+            POLICY_SCRIPT.iter().fold(vm_build::workspace_root(), |path, part| path.join(part));
+        let script = vm_actions::policy(&self.vm_id, &self.config.vm.credential, &script_path);
+        let outcome = match self.guest::<String>("the policy report", &script) {
+            Ok(text) => self.save_policy_report(name, &text),
+            Err(GuestError::NoAnswer(reason) | GuestError::Failed(reason)) => Err(reason),
+        };
+        match outcome {
+            Ok(detail) => self.step(name, since, StepResult::Ok, detail),
+            Err(problem) => {
+                let warning = format!(
+                    "{name}: the policy report was not collected ({problem}); it is evidence \
+                     only, so the run went on"
+                );
+                self.warnings.push(warning.clone());
+                self.step(name, since, StepResult::Skipped, warning);
+            }
+        }
+    }
+
+    /// Saves the policy report's text and returns the step's detail. Text that is not a JSON
+    /// object is kept too, as `<file>.txt`, and is an error.
+    fn save_policy_report(&self, file: &str, text: &str) -> Result<String, String> {
+        let text = text.trim_start_matches('\u{feff}').trim();
+        let save = |name: &str| {
+            fs::write(self.dir.join(name), text)
+                .map_err(|error| format!("{name} could not be written: {error}"))
+        };
+        let report = match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(report) if report.is_object() => report,
+            _ => {
+                save(&format!("{file}.txt"))?;
+                return Err(format!(
+                    "what the script printed is not a JSON document; it is kept as {file}.txt"
+                ));
+            }
+        };
+        save(&format!("{file}.json"))?;
+        let mode = report["driver_policy"]["mode"].as_str().unwrap_or("not reported");
+        let incomplete: Vec<&str> = report["incomplete_sections"]
+            .as_array()
+            .map(|sections| sections.iter().filter_map(|section| section.as_str()).collect())
+            .unwrap_or_default();
+        let incomplete =
+            if incomplete.is_empty() { String::from("none") } else { incomplete.join(", ") };
+        Ok(format!(
+            "saved as {file}.json; Windows Driver Policy mode: {mode}; incomplete sections: \
+             {incomplete}"
+        ))
+    }
+
+    /// The end of a run with a driver test: restores the checkpoint again and starts the VM,
+    /// so that no driver stays loaded in it. Returns why the run fails if that did not work.
+    fn final_restore(&mut self) -> Option<String> {
+        self.say("restoring the checkpoint again: a selected test loads a driver");
+        let failed = self.restore_then_start("final-restore", "final-start").err()?;
+        Some(format!(
+            "the final restore failed ({failed}): the VM may still hold the WinDivert driver; \
+             restore the checkpoint {} and start the VM before anything else uses it",
+            quote(&self.config.vm.checkpoint)
+        ))
     }
 
     /// Step 1: the setup checks. Returns the VM's ID and the ID of the checkpoint that was
@@ -654,9 +879,19 @@ impl Run<'_> {
 
     /// Step 3: restore, then start the VM if the restore left it saved or off.
     fn restore_and_start(&mut self) -> Result<(), Halt> {
-        let since = self.host.now();
         self.events_since_ms = self.host.utc_ms();
-        self.last_answer = since;
+        self.last_answer = self.host.now();
+        self.restore_then_start("restore", "start").map_err(Halt::Failed)
+    }
+
+    /// Restores the checkpoint, then starts the VM if the restore left it saved or off,
+    /// recording the two steps under the names given. Returns why it failed.
+    fn restore_then_start(
+        &mut self,
+        restore: &'static str,
+        start: &'static str,
+    ) -> Result<(), String> {
+        let since = self.host.now();
         let checkpoint = quote(&self.config.vm.checkpoint);
         self.say(&format!("restoring {checkpoint}"));
         let script =
@@ -673,7 +908,7 @@ impl Run<'_> {
                     ""
                 };
                 let reason = format!("restoring {checkpoint} failed: {error}{unknown}");
-                return Err(self.fail("restore", since, reason, Halt::Failed));
+                return Err(self.fail_step(restore, since, reason));
             }
         };
         let turned_off = if report.turned_off { ", turned off first" } else { "" };
@@ -688,25 +923,25 @@ impl Run<'_> {
                  checkpoint again",
                 quote(&self.config.vm.name)
             );
-            return Err(self.fail("restore", since, reason, Halt::Failed));
+            return Err(self.fail_step(restore, since, reason));
         }
-        self.step("restore", since, StepResult::Ok, detail);
+        self.step(restore, since, StepResult::Ok, detail);
         let since = self.host.now();
         match report.state.as_str() {
             "Running" => {
-                self.step("start", since, StepResult::Skipped, String::from("the VM runs"));
+                self.step(start, since, StepResult::Skipped, String::from("the VM runs"));
                 Ok(())
             }
             "Saved" | "Off" => {
                 match call::<StartReport>(self.runner, &vm_actions::start(&self.vm_id)) {
                     Ok(started) if started.state == "Running" => {
                         let detail = format!("started from {}; the VM is Running", report.state);
-                        self.step("start", since, StepResult::Ok, detail);
+                        self.step(start, since, StepResult::Ok, detail);
                         Ok(())
                     }
                     Ok(started) => {
                         let reason = format!("Start-VM left the VM {}", started.state);
-                        Err(self.fail("start", since, reason, Halt::Failed))
+                        Err(self.fail_step(start, since, reason))
                     }
                     Err(error) => {
                         let reason = format!(
@@ -714,14 +949,14 @@ impl Run<'_> {
                              not be running",
                             report.state
                         );
-                        Err(self.fail("start", since, reason, Halt::Failed))
+                        Err(self.fail_step(start, since, reason))
                     }
                 }
             }
             other => {
                 let reason =
                     format!("the restore left the VM {other}, which the harness does not start");
-                Err(self.fail("start", since, reason, Halt::Failed))
+                Err(self.fail_step(start, since, reason))
             }
         }
     }
@@ -986,6 +1221,10 @@ impl Run<'_> {
             String::from("--vm-id"),
             self.vm_id.clone(),
         ]);
+        if let Some(folder) = &self.windivert_dir {
+            // The unpacked x64 WinDivert files, for the tests that load the driver.
+            arguments.extend([String::from("--windivert"), folder.clone()]);
+        }
         let launch = Launch {
             program: format!("{GUEST_BIN}\\badwire-vmtests.exe"),
             arguments,
@@ -1453,6 +1692,55 @@ pub(crate) fn scrub_lines(text: &str) -> String {
     text.lines().map(scrub).collect::<Vec<_>>().join("\n")
 }
 
+/// The one unpacked `x64` folder of a payload, after checking what the `payload` script
+/// reported: both hashes are the pinned one, the guest unpacked the archive, and exactly one
+/// folder holds the two files. The folder comes from the guest, so it must be a plain path
+/// under [`GUEST_UNPACKED`] before it goes onto a command line.
+pub(crate) fn payload_folder(report: &PayloadReport, pin: &str) -> Result<String, String> {
+    if !report.host_sha256.eq_ignore_ascii_case(pin) {
+        return Err(format!(
+            "the WinDivert archive on the host has the SHA-256 {}, not the pinned {pin}",
+            scrub(&report.host_sha256)
+        ));
+    }
+    if !report.guest_sha256.eq_ignore_ascii_case(pin) {
+        return Err(format!(
+            "the WinDivert archive differs in the VM after the copy: its SHA-256 there is {}, \
+             not the pinned {pin}; it was not unpacked",
+            scrub(&report.guest_sha256)
+        ));
+    }
+    if !report.unpacked {
+        return Err(String::from("the VM did not unpack the WinDivert archive"));
+    }
+    let [folder] = report.x64.as_slice() else {
+        return Err(format!(
+            "the unpacked WinDivert archive holds {} folders named x64 with WinDivert.dll and \
+             WinDivert64.sys; exactly one is expected",
+            report.x64.len()
+        ));
+    };
+    let prefix = format!("{GUEST_UNPACKED}\\");
+    let inside =
+        folder.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix));
+    let plain = folder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    let parts_ok = folder.get(prefix.len()..).is_some_and(|rest| {
+        rest.split('\\').all(|part| !part.is_empty() && part != ".." && part != ".")
+    });
+    let named = folder.to_ascii_lowercase().ends_with("\\x64");
+    // WinDivert builds the driver's path from this folder in a 260-unit buffer.
+    if !(inside && plain && parts_ok && named) || folder.len() > 200 {
+        return Err(format!(
+            "the VM reported the unpacked folder {:?}, which is not a plain path under \
+             {GUEST_UNPACKED} that ends in x64",
+            scrub(folder)
+        ));
+    }
+    Ok(folder.clone())
+}
+
 /// The guest's artefact paths, under `vm/`. Each must be relative and stay inside the results
 /// folder, since an agent opens them.
 pub(crate) fn guest_artefacts(paths: &[String]) -> Result<Vec<String>, String> {
@@ -1661,6 +1949,10 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
         "powershell.log",
         "setup-check.txt",
         "build.log",
+        "policy-before.json",
+        "policy-before.txt",
+        "policy-after.json",
+        "policy-after.txt",
         "vm/eventlog.json",
         "vm/vmtests.stdout.txt",
         "vm/vmtests.stderr.txt",

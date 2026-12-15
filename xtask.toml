@@ -20,3 +20,13 @@ switch = "badwire-test"
 host_address = "192.168.77.1/24"
 # Static IPv4 address, with prefix length, of the VM's adapter on that switch.
 vm_address = "192.168.77.2/24"
+
+[windivert]
+# The official WinDivert release archive that a run with a test that loads a driver copies
+# into the VM. It stays zipped on the host: the harness unpacks it only inside the VM. The
+# folder is git-ignored; download the file from
+#   https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+# A relative path is relative to the repository root.
+archive = "spikes/driver-probe/variants/WinDivert-2.2.2-A.zip"
+# SHA-256 of that archive. The run stops before it touches the VM unless the file has it.
+sha256 = "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"

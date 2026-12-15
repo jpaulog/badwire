@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::config;
 
+mod driver;
+
 const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 const BASE_MS: i64 = 1_797_260_645_678;
 
