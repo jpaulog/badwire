@@ -1199,7 +1199,8 @@ What was added:
   500 ms until both are gone or the 30 s are over. One `sc.exe` call may take 10 s (it was
   30 s), plus the 5 s the command runner gives a program's output. Outside `WinDivert.dll`
   the test is bounded at 185 s (`drv::WORST_CASE_OUTSIDE_THE_DRIVER`, with a test that adds
-  it up from the constants).
+  it up from the constants). The second slice and the review raised that bound: see the
+  fourth and the fifth part.
 - **A time limit per test in the catalog** (`Entry::time_limit`; T-SMOKE-1 15 minutes,
   T-DRV-1 6 minutes, 10 minutes as a placeholder for tests not built). The harness waits for
   one process, `badwire-vmtests`, and cannot tell which test is running, so it applies the
@@ -1574,3 +1575,32 @@ What is still not covered, and is now written as the precondition of the safe `l
 - **An earlier `load_unpinned` of the same path.** The loader returns the module that is
   already loaded for a path, whatever file is there now. That is part of the safety contract
   of `load_unpinned`, since the safe `load` cannot see it.
+
+### The removal's verdict comes from a look made after the last command
+
+The review's point: `remove_service` looked at the service, sent `stop` or `delete` if the
+state called for it, and then checked the clock. When the 30 s had passed in that pass, the
+verdict came from the look made before the command, so a `delete` that worked was reported
+as "still listed", and a `stop` that worked as "still RUNNING".
+
+Now a command sent in the pass in which the 30 s end is followed by one pause of 500 ms and
+one more `sc.exe query`, and the verdict comes from that look. It is one look, not a second
+wait:
+
+- Nothing is sent after it. A service that the late `stop` left stopped and still registered
+  is reported as it is, with "delete sent: false".
+- A service that is still `STOP_PENDING` at that look fails the test. A stop takes a moment
+  to show, so a look 500 ms after a late stop may come too early. That is accepted: the case
+  needs `sc.exe` calls or a state that take the whole 30 s, and then the removal was not in
+  time.
+- An answer that names no state is the same error as in any other pass.
+- The registry key got one look whatever the clock said, and still does; a key that is found
+  after the 30 s is not waited for.
+
+The bound grew by that pause and that look: the wait ends within 75.5 s at worst (it was
+60 s), and `drv::WORST_CASE_OUTSIDE_THE_DRIVER` is 405.5 s (it was 390 s). The catalog's
+10 minutes still leave more than three minutes for the load, the open and the close, so the
+limit did not change. The test that locked the old count in
+(`the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it`) now expects the extra
+look, and five new tests cover a late `stop`, a late `delete`, a service still stopping, an
+unreadable last look, the lingering key, and that no command follows the last look.

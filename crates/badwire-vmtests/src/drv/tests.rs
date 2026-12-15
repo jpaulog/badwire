@@ -85,6 +85,10 @@ struct State {
     sc_problem_after: Option<String>,
     /// `sc.exe query` exits with this code and names no state.
     query_exit: Option<i32>,
+    /// `sc.exe query` names no state once a `stop` or a `delete` has been sent.
+    query_fails_after_a_command: bool,
+    /// A `stop` or a `delete` has been sent.
+    commanded: bool,
     /// What the registry says instead of what the model holds, before the load and after it.
     key_before: Option<KeyState>,
     key_after: Option<KeyState>,
@@ -134,6 +138,8 @@ impl State {
             sc_problem_before: None,
             sc_problem_after: None,
             query_exit: None,
+            query_fails_after_a_command: false,
+            commanded: false,
             key_before: None,
             key_after: None,
             loaded: false,
@@ -183,10 +189,14 @@ impl State {
     }
 
     fn sc(&mut self, verb: &str) -> Tool {
+        self.commanded |= matches!(verb, "stop" | "delete");
         match verb {
             "query" => {
                 if let Some(exit) = self.query_exit {
                     return Self::failed("OpenService", exit);
+                }
+                if self.commanded && self.query_fails_after_a_command {
+                    return Self::failed("OpenService", 5);
                 }
                 // A stopping service stops, and a stopped service that is marked for deletion
                 // goes once nothing holds it.
@@ -1264,7 +1274,7 @@ fn a_registry_key_that_goes_a_little_after_the_service_is_waited_for() {
 fn the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it() {
     // Every sc.exe call takes its whole 10 s, and the service never goes. Counting 60 looks
     // would take more than ten minutes; the bound is 30 s on the clock, plus the look and
-    // the command that were under way when it passed.
+    // the command that were under way when it passed, and the one look that follows a command.
     let fake = Fake::with(|state| {
         state.held = true;
         state.stop_polls = 0;
@@ -1274,32 +1284,144 @@ fn the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it() {
     assert_eq!(evidence.result, Some(TestResult::Failed));
     let cleanup = evidence.cleanup.as_ref().unwrap();
     assert_eq!(cleanup.outcome, Outcome::StoppedAndMarkedForDeletion);
+    // The 30 s passed while the delete ran: its effect is still looked at, once.
     assert_eq!(
         seen(cleanup),
-        ["query: RUNNING", "stop: STOP_PENDING", "query: STOPPED", "delete: 1072"]
+        [
+            "query: RUNNING",
+            "stop: STOP_PENDING",
+            "query: STOPPED",
+            "delete: 1072",
+            "query: STOPPED"
+        ]
     );
-    assert!(cleanup.waited_ms >= 30_000, "{}", cleanup.waited_ms);
-    assert!(cleanup.waited_ms <= 30_000 + 2 * 10_000 + 500, "{}", cleanup.waited_ms);
-    assert_eq!(fake.count("sc query"), 1 + 2);
+    assert_eq!(cleanup.waited_ms, 5 * 10_000 + 2 * 500);
+    assert!(cleanup.waited_ms <= 30_000 + 3 * 10_000 + 2 * 500, "{}", cleanup.waited_ms);
+    assert_eq!(fake.count("sc query"), 1 + 3);
+    assert_eq!((fake.count("sc stop"), fake.count("sc delete")), (1, 1));
+    assert_eq!(cleanup.registry_key_looks, 1);
     assert_eq!(evidence.reasons.len(), 1);
-    assert!(evidence.reasons[0].contains("still listed after 40 s"), "{}", evidence.reasons[0]);
+    assert!(evidence.reasons[0].contains("still listed after 51 s"), "{}", evidence.reasons[0]);
+}
+
+#[test]
+fn a_command_sent_as_the_wait_ends_is_judged_by_a_look_made_after_it() {
+    // The first look takes the whole 30 s, so the wait is over when the stop has been sent.
+    // The stop works at once: the look before it, which found the service running, is not the
+    // verdict.
+    let fake = Fake::with(|state| {
+        state.stop_polls = 0;
+        state.sc_takes_ms = 30_000;
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert_eq!(seen(cleanup), ["query: RUNNING", "stop: STOP_PENDING", "query: 1060"]);
+    assert_eq!(cleanup.waited_ms, 3 * 30_000 + 500);
+    // One pause comes before that look: a command needs a moment to show. The registry key
+    // gets its look although the 30 s are over.
+    let log = fake.log();
+    let stop = log.iter().position(|call| call == "sc stop WinDivert").unwrap();
+    assert_eq!(log[stop + 1..stop + 4], ["sleep 500", "sc query WinDivert", "key"]);
+    assert_eq!(cleanup.registry_key_looks, 1);
+    assert_eq!(cleanup.registry_key_after.as_ref().unwrap().exists, Some(false));
+
+    // The same for a delete: a start that failed left the service stopped.
+    let fake = Fake::with(|state| {
+        state.open_error = Some(Win32Error::DRIVER_BLOCKED);
+        state.sc_takes_ms = 30_000;
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert_eq!(seen(cleanup), ["query: STOPPED", "delete: 0", "query: 1060"]);
+}
+
+#[test]
+fn a_last_look_that_names_no_state_is_an_error() {
+    let fake = Fake::with(|state| {
+        state.sc_takes_ms = 30_000;
+        state.query_fails_after_a_command = true;
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(
+        evidence.reasons,
+        ["whether the service WinDivert is gone could not be told: sc.exe query exited with 5 \
+          and named no state"]
+    );
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Unknown);
+    assert_eq!(seen(cleanup), ["query: RUNNING", "stop: STOP_PENDING", "query: 5"]);
+}
+
+#[test]
+fn a_service_still_stopping_at_the_last_look_fails() {
+    // One look follows a command sent as the wait ends, not a second wait: a service that is
+    // still on its way out then was not removed in time.
+    let fake = Fake::with(|state| state.sc_takes_ms = 30_000);
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(
+        evidence.reasons,
+        ["the service WinDivert was not removed: after 90 s it is still STOP_PENDING (stop sent: \
+          true, delete sent: false)"]
+    );
+    assert_eq!(fake.count("sc query"), 1 + 2);
+}
+
+#[test]
+fn nothing_more_is_sent_once_the_wait_is_over() {
+    // The stop is sent as the wait ends, and the look after it finds the service stopped and
+    // still listed, because something holds it. That look is the last: no delete follows.
+    let fake = Fake::with(|state| {
+        state.held = true;
+        state.stop_polls = 0;
+        state.sc_takes_ms = 30_000;
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(seen(cleanup), ["query: RUNNING", "stop: STOP_PENDING", "query: STOPPED"]);
+    assert_eq!((fake.count("sc query"), fake.count("sc stop"), fake.count("sc delete")), (3, 1, 0));
+    assert_eq!(cleanup.outcome, Outcome::StoppedAndMarkedForDeletion);
+    assert!(evidence.reasons[0].contains("still listed after 90 s"), "{}", evidence.reasons[0]);
+}
+
+#[test]
+fn a_registry_key_found_after_the_wait_ended_is_not_waited_for() {
+    // The service goes with the look after the 30 s; its key gets one look and no more.
+    let fake = Fake::with(|state| {
+        state.stop_polls = 0;
+        state.sc_takes_ms = 30_000;
+        state.key_lingers = 1;
+    });
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::GoneButKeyRemains);
+    assert_eq!(cleanup.registry_key_looks, 1);
 }
 
 #[test]
 fn the_worst_case_outside_the_driver_adds_up_from_the_limits() {
     // What bounds the test outside WinDivert.dll, with the 5 s that the command runner gives
     // a program's output after its own limit: two sc.exe calls before, the signers, the wait
-    // for the service with the look and the command under way when it ends, and half a
-    // minute for reading and hashing two small files and writing the evidence; and doctor,
-    // run while the handle is open.
+    // for the service with the look and the command under way when it ends and the look that
+    // follows that command, and half a minute for reading and hashing two small files and
+    // writing the evidence; and doctor, run while the handle is open.
     let grace = Duration::from_secs(5);
     assert_eq!(OUTPUT_GRACE, grace);
     let sc = SC_TIMEOUT + grace;
+    // After the 30 s: the look and the command under way, then one pause and one more look.
     let expected = 2 * sc
         + (SIGNERS_TIMEOUT + grace)
         + (DOCTOR_TIMEOUT + grace)
         + GONE_WAIT
         + 2 * sc
+        + (POLL + sc)
         + LOCAL_WORK;
     assert_eq!(WORST_CASE_OUTSIDE_THE_DRIVER, expected);
     // Doctor's own limits add up to less than the limit it is given here: whoami, sc.exe,

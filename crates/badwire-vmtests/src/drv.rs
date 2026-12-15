@@ -89,7 +89,9 @@ const SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 const POLL: Duration = Duration::from_millis(500);
 
 /// How long the service and its registry key are waited for, on the clock, before the test
-/// gives up. The look and the command that are under way when it passes still finish.
+/// gives up. The look and the command that are under way when it passes still finish, and a
+/// command that was sent then is followed by one pause and one last look: the look before a
+/// command says nothing of what the command did.
 const GONE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long `Get-AuthenticodeSignature` may take for the two files. It may build a certificate
@@ -107,9 +109,10 @@ const LOCAL_WORK: Duration = Duration::from_secs(30);
 
 /// The longest the test can take outside `WinDivert.dll`: two `sc.exe` calls before, the
 /// signers, doctor, the wait for the service with the look and the command under way when it
-/// ends, and [`LOCAL_WORK`]. Each program gets [`OUTPUT_GRACE`] after its own limit. The load, the
-/// open and the close have no limit of their own: the harness stops the test when the time
-/// limit in the catalog passes, which is this and some minutes more.
+/// ends and the pause and the look that follow that command, and [`LOCAL_WORK`]. Each program
+/// gets [`OUTPUT_GRACE`] after its own limit. The load, the open and the close have no limit of
+/// their own: the harness stops the test when the time limit in the catalog passes, which is
+/// this and some minutes more.
 pub const WORST_CASE_OUTSIDE_THE_DRIVER: Duration = Duration::from_secs(
     2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
         + SIGNERS_TIMEOUT.as_secs()
@@ -117,9 +120,10 @@ pub const WORST_CASE_OUTSIDE_THE_DRIVER: Duration = Duration::from_secs(
         + DOCTOR_TIMEOUT.as_secs()
         + OUTPUT_GRACE.as_secs()
         + GONE_WAIT.as_secs()
-        + 2 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
+        + 3 * (SC_TIMEOUT.as_secs() + OUTPUT_GRACE.as_secs())
         + LOCAL_WORK.as_secs(),
-);
+)
+.saturating_add(POLL);
 
 /// Windows PowerShell, under `System32`.
 const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
@@ -874,9 +878,32 @@ fn doctor_during<M: Machine>(
     evidence.doctor = Some(found);
 }
 
+/// Lists what `sc.exe` answered. The same answer to the same command as the entry before is
+/// counted there, not listed again.
+fn note(commands: &mut Vec<ScCall>, call: &ScCall) {
+    match commands.last_mut() {
+        Some(previous)
+            if previous.command == call.command
+                && (previous.exit_code, previous.state_code, &previous.problem)
+                    == (call.exit_code, call.state_code, &call.problem) =>
+        {
+            previous.repeated += 1;
+        }
+        _ => commands.push(call.clone()),
+    }
+}
+
+/// Why nothing can be decided from an answer of `sc.exe query` that names no state.
+fn no_state(query: &ScCall) -> String {
+    query.problem.clone().unwrap_or_else(|| {
+        format!("sc.exe query exited with {} and named no state", exit_text(query.exit_code))
+    })
+}
+
 /// Step 5: stops and deletes the service with `sc.exe` and waits until it is gone, and its
-/// registry key with it, for at most [`GONE_WAIT`] on the clock. WinDivert is never opened
-/// here: that would install the service again.
+/// registry key with it, for at most [`GONE_WAIT`] on the clock. A command sent as that time
+/// passes is still followed by one look, and the registry key always gets one. WinDivert is
+/// never opened here: that would install the service again.
 fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict: &mut Verdict) {
     let started_ms = machine.elapsed_ms();
     let deadline_ms =
@@ -894,22 +921,14 @@ fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict:
     let mut unreadable: Option<String> = None;
     let last = loop {
         let query = sc(machine, "query");
-        match cleanup.commands.last_mut() {
-            // The same answer to the same command as the entry before: counted, not listed.
-            Some(previous)
-                if previous.command == query.command
-                    && (previous.exit_code, previous.state_code, &previous.problem)
-                        == (query.exit_code, query.state_code, &query.problem) =>
-            {
-                previous.repeated += 1;
-            }
-            _ => cleanup.commands.push(query.clone()),
-        }
+        note(&mut cleanup.commands, &query);
+        let mut sent = false;
         match (query.exit_code, query.state_code) {
             (Some(SERVICE_DOES_NOT_EXIST), _) => break query,
             // Stopped: delete it, once. A start that failed leaves it like this.
             (Some(0), Some(1)) if !cleanup.delete_sent => {
                 cleanup.delete_sent = true;
+                sent = true;
                 let delete = sc(machine, "delete");
                 marked = matches!(delete.exit_code, Some(0 | SERVICE_MARKED_FOR_DELETE));
                 cleanup.commands.push(delete);
@@ -919,30 +938,41 @@ fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict:
             // Running, or in a state on the way there: stop it, once.
             (Some(0), Some(_)) if !cleanup.stop_sent => {
                 cleanup.stop_sent = true;
+                sent = true;
                 let stop = sc(machine, "stop");
                 cleanup.commands.push(stop);
             }
             (Some(0), Some(_)) => {}
             // No answer that names a state: nothing can be decided from it.
             _ => {
-                unreadable = Some(query.problem.clone().unwrap_or_else(|| {
-                    format!(
-                        "sc.exe query exited with {} and named no state",
-                        exit_text(query.exit_code)
-                    )
-                }));
+                unreadable = Some(no_state(&query));
                 break query;
             }
         }
         // The bound is time on the clock, whatever the calls above took.
         if machine.elapsed_ms() >= deadline_ms {
-            break query;
+            if !sent {
+                break query;
+            }
+            // A command went out in this pass, and the look above was made before it: the
+            // verdict comes from one more look, after the pause a command needs to show.
+            // Nothing more is sent after it.
+            machine.sleep(POLL);
+            let after = sc(machine, "query");
+            note(&mut cleanup.commands, &after);
+            if !matches!(
+                (after.exit_code, after.state_code),
+                (Some(SERVICE_DOES_NOT_EXIST), _) | (Some(0), Some(_))
+            ) {
+                unreadable = Some(no_state(&after));
+            }
+            break after;
         }
         machine.sleep(POLL);
     };
     let gone = last.exit_code == Some(SERVICE_DOES_NOT_EXIST);
     // The registry key of a service that is gone may take a moment longer: it is waited for
-    // within the same bound.
+    // within the same bound, and looked at once even when that bound has passed.
     let mut key = machine.service_key();
     cleanup.registry_key_looks = 1;
     while gone && key.exists != Some(false) && machine.elapsed_ms() < deadline_ms {

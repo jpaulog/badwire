@@ -115,7 +115,7 @@ pub const CATALOG: &[Entry] = &[
         implemented: true,
         parts: Parts::Guest,
         loads_driver: true,
-        // Its own worst case outside the driver is six and a half minutes
+        // Its own worst case outside the driver is six and three quarter minutes
         // (`drv::WORST_CASE_OUTSIDE_THE_DRIVER`), more than half of it the limit of the doctor
         // run; the rest is for the load, the open and the close, which have no limit of their
         // own.
