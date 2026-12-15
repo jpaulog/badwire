@@ -10,7 +10,9 @@ use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
 
-use badwire_divert::windivert::{FolderError, Sha256Digest};
+use badwire_divert::windivert::{
+    FolderError, Sha256Digest, WINDIVERT_2_2_0_A, WINDIVERT_2_2_0_B, WINDIVERT_2_2_1_A,
+};
 use badwire_doctor::error::RegistryError;
 use badwire_doctor::host::service::STATES;
 use badwire_doctor::report::{self as doctor_report, Check as DoctorCheck, Report, Status};
@@ -119,6 +121,10 @@ struct State {
     /// What the open with NO_INSTALL does while no driver is loaded.
     no_install: NoInstall,
     digests_match: bool,
+    /// The release the two files in the folder are, when their digests match one.
+    files: DriverPins,
+    /// The pin policy of each verification, in order.
+    policies: Vec<PinPolicy<'static>>,
     digest_problem: Option<String>,
     /// What `WinVerifyTrust` says of the library and of the driver file.
     trust_dll: Result<(), Win32Error>,
@@ -174,6 +180,8 @@ impl State {
             refusal_key: false,
             no_install: NoInstall::Refuses,
             digests_match: true,
+            files: WINDIVERT_2_2_2_A,
+            policies: Vec::new(),
             digest_problem: None,
             // As the official files are: the library carries no signature, the driver does.
             trust_dll: Err(Win32Error::NO_SIGNATURE),
@@ -308,7 +316,29 @@ impl Fake {
 
     fn run_with(&self, folder: Option<&Path>, badwire: Option<&Path>) -> Evidence {
         let mut machine = self;
-        run_steps(&mut machine, folder, badwire)
+        run_steps(&mut machine, folder, badwire, false)
+    }
+
+    /// A variant run, as `--variant` asks for it: no `badwire.exe` is given.
+    fn run_variant(&self) -> Evidence {
+        self.run_variant_with(Some(Path::new(FOLDER)), None)
+    }
+
+    fn run_variant_with(&self, folder: Option<&Path>, badwire: Option<&Path>) -> Evidence {
+        let mut machine = self;
+        run_steps(&mut machine, folder, badwire, true)
+    }
+
+    /// A machine whose two files are those of `release`.
+    fn holding(release: DriverPins) -> Self {
+        Self::with(|state| state.files = release)
+    }
+
+    /// The pin policy the one verification of the run was made with.
+    fn policy(&self) -> PinPolicy<'static> {
+        let state = self.0.borrow();
+        assert_eq!(state.policies.len(), 1, "{:?}", state.policies);
+        state.policies[0]
     }
 
     fn log(&self) -> Vec<String> {
@@ -338,8 +368,23 @@ impl Fake {
     }
 }
 
-/// The fake's proof that the files were verified.
-struct Proof;
+/// The fake's proof that the files were verified: the pinned release the policy said they are.
+struct Proof(Option<&'static str>);
+
+impl State {
+    /// What the two files hash to.
+    fn digests(&self) -> (FileDigest, FileDigest) {
+        if self.digests_match {
+            (
+                FileDigest { len: 47616, sha256: self.files.dll },
+                FileDigest { len: 94144, sha256: self.files.sys },
+            )
+        } else {
+            let other = FileDigest { len: 5, sha256: Sha256Digest::new([7; 32]) };
+            (other, other)
+        }
+    }
+}
 
 /// The fake's loaded library.
 struct FakeLibrary<'m>(&'m RefCell<State>);
@@ -416,13 +461,8 @@ impl<'m> Machine for &'m Fake {
         if let Some(problem) = &state.digest_problem {
             return Err(problem.clone());
         }
-        Ok(if !state.digests_match {
-            FileDigest { len: 5, sha256: Sha256Digest::new([7; 32]) }
-        } else if name == "WinDivert.dll" {
-            FileDigest { len: 47616, sha256: WINDIVERT_2_2_2_A.dll }
-        } else {
-            FileDigest { len: 94144, sha256: WINDIVERT_2_2_2_A.sys }
-        })
+        let (dll, sys) = state.digests();
+        Ok(if name == "WinDivert.dll" { dll } else { sys })
     }
 
     fn authenticode(&mut self, path: &Path) -> Result<(), Win32Error> {
@@ -439,15 +479,28 @@ impl<'m> Machine for &'m Fake {
         state.signers.clone()
     }
 
-    fn verify(&mut self, folder: &Path) -> Result<Proof, VerifyError> {
+    fn verify(&mut self, folder: &Path, policy: &PinPolicy<'static>) -> Result<Proof, VerifyError> {
         let mut state = self.0.borrow_mut();
         assert_eq!(folder, Path::new(FOLDER));
         state.log.push(String::from("verify"));
-        state.verify_error.take().map_or(Ok(Proof), Err)
+        state.policies.push(*policy);
+        if let Some(error) = state.verify_error.take() {
+            return Err(error);
+        }
+        // The pin check of `badwire-divert`, with the policy the steps passed.
+        let (dll, sys) = state.digests();
+        match policy.check(&dll.sha256, &sys.sha256) {
+            Ok(release) => Ok(Proof(release.map(|pins| pins.name))),
+            Err(file) => Err(VerifyError::PinMismatch {
+                file,
+                path: folder.join(file.file_name()),
+                found: if file == DriverFile::Dll { dll } else { sys },
+            }),
+        }
     }
 
-    fn release(&self, _verified: &Proof) -> Option<&'static str> {
-        Some(WINDIVERT_2_2_2_A.name)
+    fn release(&self, verified: &Proof) -> Option<&'static str> {
+        verified.0
     }
 
     fn dll_signature(&self, _verified: &Proof) -> Result<(), Win32Error> {
@@ -724,6 +777,7 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     let first = &state.saves[0];
     assert_eq!(first["test"], "T-DRV-1");
     assert_eq!(first["schema_version"], 2);
+    assert_eq!(first["variant"], false);
     assert_eq!(first["badwire"], BADWIRE);
     assert_eq!(first["doctor"], Value::Null);
     assert_eq!(first["complete"], false);
@@ -732,6 +786,7 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     let last = state.saves.last().unwrap();
     assert_eq!(last["complete"], true);
     assert_eq!(last["result"], "passed");
+    assert_eq!(last["variant"], false);
     assert_eq!(last["open"]["ok"], true);
     assert_eq!(last["open"]["layer"], "NETWORK");
     assert_eq!(last["cleanup"]["outcome"], "gone");
@@ -776,7 +831,13 @@ fn doctor_runs_while_the_handle_is_open_and_its_report_is_saved_and_judged() {
         "{message}"
     );
     assert!(!message.contains("not built yet") && !message.contains("not checked"), "{message}");
+    assert!(message.starts_with("the pinned WinDivert files verified, "), "{message}");
+    assert!(!message.contains("variant"), "{message}");
     assert_eq!(told.artefacts, ["T-DRV-1/evidence.json"]);
+    // The files were verified with the default pins, which hold the one release badwire ships.
+    drop(state);
+    assert_eq!(fake.policy(), PinPolicy::default());
+    assert!(!passed.variant);
 }
 
 #[test]
@@ -1552,6 +1613,311 @@ fn another_version_than_the_pinned_one_is_a_warning_and_fails_through_doctor() {
     assert!(evidence.reasons[0].contains("the version 2.3"), "{}", evidence.reasons[0]);
 }
 
+/// The log of a clean variant run: the clean run's, without doctor and the save after it.
+const CLEAN_VARIANT_LOG: [&str; 28] = [
+    "save",
+    // 1. Before: the service, and no look for `badwire.exe`.
+    "sc query WinDivert",
+    "key",
+    "save",
+    // 2. The files, the signers, the verification.
+    "digest WinDivert.dll",
+    "authenticode WinDivert.dll",
+    "digest WinDivert64.sys",
+    "authenticode WinDivert64.sys",
+    "save",
+    "signers",
+    "save",
+    "verify",
+    "save",
+    // 3. Load, the open that must be refused with the look that follows it, and the open.
+    "load",
+    "save",
+    "no-install",
+    "sc query WinDivert",
+    "key",
+    "save",
+    "open",
+    "save",
+    // 4. The version and the close: no doctor.
+    "major",
+    "minor",
+    "save",
+    "close",
+    "save",
+    // 5. Afterwards (shortened here: the removal is the clean run's).
+    "sc query WinDivert",
+    "sc stop WinDivert",
+];
+
+#[test]
+fn a_clean_variant_run_passes_without_the_badwire_program_and_without_doctor() {
+    let fake = Fake::holding(WINDIVERT_2_2_1_A);
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert!(evidence.reasons.is_empty() && evidence.warnings.is_empty() && evidence.complete);
+    assert!(evidence.variant);
+    let log = fake.log();
+    assert_eq!(log[..CLEAN_VARIANT_LOG.len()], CLEAN_VARIANT_LOG);
+    // Doctor was never run, and nothing was written as its report.
+    assert_eq!(fake.count("doctor"), 0, "{log:?}");
+    assert_eq!(fake.count("write-doctor"), 0, "{log:?}");
+    assert!(fake.0.borrow().doctor_saved.is_none());
+    assert!(evidence.doctor.is_none());
+    assert_eq!(evidence.badwire, None);
+    assert!(evidence.doctor_note.starts_with("doctor was not run: "), "{}", evidence.doctor_note);
+    assert!(evidence.doctor_note.contains("variant run"), "{}", evidence.doctor_note);
+    assert!(!evidence.doctor_note.contains("doctor-before.json"), "{}", evidence.doctor_note);
+
+    // The files were verified with the known releases as pins, and are named as what they are.
+    assert_eq!(fake.policy(), PinPolicy::Pinned(KNOWN_RELEASES));
+    let verification = evidence.verification.as_ref().unwrap();
+    assert!(verification.passed);
+    assert_eq!(verification.release, Some("WinDivert 2.2.1-A x64"));
+    assert_eq!(evidence.files[0].sha256, Some(WINDIVERT_2_2_1_A.dll.to_string()));
+    assert_eq!(evidence.files[0].pinned_sha256, WINDIVERT_2_2_1_A.dll.to_string());
+    assert_eq!(evidence.files[1].pinned_sha256, WINDIVERT_2_2_1_A.sys.to_string());
+    assert!(evidence.files.iter().all(|file| file.pin_matches == Some(true)));
+
+    // Everything else is the normal run's: the refusal was proven, the driver loaded, reported
+    // its version, closed and was removed.
+    let refusal = evidence.no_install.as_ref().unwrap();
+    assert!(refusal.refused && refusal.service_absent);
+    assert!(evidence.load.as_ref().unwrap().ok && evidence.open.as_ref().unwrap().call.ok);
+    let version = evidence.version.as_ref().unwrap();
+    assert_eq!((version.major, version.minor), (Some(2), Some(2)));
+    assert!(evidence.close.as_ref().unwrap().ok);
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert!(cleanup.stop_sent && !cleanup.delete_sent);
+
+    let state = fake.0.borrow();
+    assert_eq!(state.saves[0]["variant"], true);
+    assert_eq!(state.saves[0]["schema_version"], 2);
+    assert_eq!(state.saves[0]["badwire"], Value::Null);
+    let last = state.saves.last().unwrap();
+    assert_eq!(last["variant"], true);
+    assert_eq!(last["doctor"], Value::Null);
+    assert_eq!(last["result"], "passed");
+    assert_eq!(last["verification"]["release"], "WinDivert 2.2.1-A x64");
+    drop(state);
+
+    let told = report(&evidence, 1.5, vec![String::from("T-DRV-1/evidence.json")]);
+    assert_eq!((told.id.as_str(), told.result), ("T-DRV-1", TestResult::Passed));
+    let message = told.message.unwrap();
+    assert!(message.starts_with("variant run of WinDivert 2.2.1-A x64: "), "{message}");
+    assert!(message.contains("reports version 2.2"), "{message}");
+    assert!(message.contains("`badwire doctor` was not run"), "{message}");
+    assert!(!message.contains("is clean"), "{message}");
+    assert!(!message.contains("the pinned WinDivert files"), "{message}");
+}
+
+#[test]
+fn a_release_that_is_only_known_verifies_in_a_variant_run_and_is_refused_in_a_normal_one() {
+    let others: Vec<&DriverPins> =
+        KNOWN_RELEASES.iter().filter(|pins| **pins != WINDIVERT_2_2_2_A).collect();
+    assert_eq!(others.len(), 4);
+    for release in others {
+        // A variant run takes it for what it is.
+        let fake = Fake::holding(*release);
+        let evidence = fake.run_variant();
+        assert_eq!(evidence.result, Some(TestResult::Passed), "{}", release.name);
+        assert_eq!(evidence.verification.as_ref().unwrap().release, Some(release.name));
+        assert_eq!(fake.policy(), PinPolicy::Pinned(KNOWN_RELEASES));
+
+        // A normal run verifies with the default pins, which hold only the release badwire
+        // ships: these files fail it, and nothing is loaded.
+        let fake = Fake::holding(*release);
+        let evidence = fake.run();
+        assert_eq!(evidence.result, Some(TestResult::Failed), "{}", release.name);
+        assert_eq!(fake.policy(), PinPolicy::default());
+        assert!(!evidence.variant);
+        assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+        let reason = &evidence.reasons[0];
+        assert!(reason.starts_with("the driver was not loaded: "), "{reason}");
+        assert!(reason.contains(&release.dll.to_string()), "{reason}");
+        let verification = evidence.verification.as_ref().unwrap();
+        assert!(!verification.passed && verification.release.is_none());
+        assert_eq!(verification.failed_check.as_deref(), Some("SHA-256 pin"));
+        assert_eq!(verification.failed_file, Some("WinDivert.dll"));
+        assert!(fake.loaded_nothing() && fake.removed_nothing());
+        assert_eq!(fake.count("doctor"), 0);
+        // The files are compared with the pins of the release badwire ships.
+        assert_eq!(evidence.files[0].pinned_sha256, WINDIVERT_2_2_2_A.dll.to_string());
+        assert!(evidence.files.iter().all(|file| file.pin_matches == Some(false)));
+        let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+        assert!(message.starts_with("the driver was not loaded: "), "{message}");
+    }
+}
+
+#[test]
+fn the_release_badwire_ships_runs_as_a_variant_like_any_other() {
+    let fake = Fake::clean();
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert!(evidence.variant && evidence.doctor.is_none());
+    assert_eq!(fake.count("doctor"), 0);
+    assert_eq!(fake.policy(), PinPolicy::Pinned(KNOWN_RELEASES));
+    assert_eq!(evidence.verification.as_ref().unwrap().release, Some("WinDivert 2.2.2-A x64"));
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.starts_with("variant run of WinDivert 2.2.2-A x64: "), "{message}");
+}
+
+#[test]
+fn the_driver_file_tells_the_three_2_2_0_releases_apart() {
+    assert_eq!(WINDIVERT_2_2_0_A.dll, WINDIVERT_2_2_0_B.dll);
+    let fake = Fake::holding(WINDIVERT_2_2_0_B);
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert_eq!(evidence.verification.as_ref().unwrap().release, Some("WinDivert 2.2.0-B x64"));
+    assert_eq!(evidence.files[1].pinned_sha256, WINDIVERT_2_2_0_B.sys.to_string());
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.starts_with("variant run of WinDivert 2.2.0-B x64: "), "{message}");
+}
+
+#[test]
+fn a_blocked_open_in_a_variant_run_fails_with_its_code_and_the_service_is_deleted() {
+    let fake = Fake::with(|state| {
+        state.files = WINDIVERT_2_2_0_A;
+        state.open_error = Some(Win32Error::DRIVER_BLOCKED);
+    });
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    let reason = &evidence.reasons[0];
+    assert!(reason.starts_with("WinDivertOpen failed: "), "{reason}");
+    assert!(reason.contains("1275") && reason.contains("ERROR_DRIVER_BLOCKED"), "{reason}");
+    assert!(reason.ends_with("(the driver was blocked from loading, as Code Integrity does)"));
+    let error = evidence.open.as_ref().unwrap().call.error.as_ref().unwrap();
+    assert_eq!((error.code, error.name), (1275, Some("ERROR_DRIVER_BLOCKED")));
+    assert!(evidence.version.is_none() && evidence.close.is_none() && evidence.doctor.is_none());
+    // The start that failed left the service registered and stopped: it is deleted.
+    let cleanup = evidence.cleanup.as_ref().unwrap();
+    assert_eq!(cleanup.outcome, Outcome::Gone);
+    assert!(cleanup.delete_sent && !cleanup.stop_sent);
+    assert_eq!(seen(cleanup), ["query: STOPPED", "delete: 0", "query: 1060"]);
+    assert_eq!((fake.count("open"), fake.count("load"), fake.count("doctor")), (1, 1, 0));
+    let state = fake.0.borrow();
+    assert_eq!(state.saves.last().unwrap()["open"]["error"]["code"], 1275);
+    assert_eq!(state.saves.last().unwrap()["variant"], true);
+    drop(state);
+    // The message names the release, so the failure is not read as the shipped release's.
+    let told = report(&evidence, 1.0, Vec::new());
+    assert_eq!(told.result, TestResult::Failed);
+    let message = told.message.unwrap();
+    assert!(
+        message.starts_with("variant run of WinDivert 2.2.0-A x64: WinDivertOpen failed: "),
+        "{message}"
+    );
+    assert!(message.contains("1275"), "{message}");
+}
+
+#[test]
+fn in_a_variant_run_another_version_than_2_2_fails_the_test_itself() {
+    // No doctor report is taken that could fail the test for it.
+    let fake = Fake::with(|state| {
+        state.files = WINDIVERT_2_2_1_A;
+        state.minor = Ok(1);
+    });
+    let evidence = fake.run_variant();
+    assert_eq!(
+        evidence.warnings,
+        ["the driver reports version 2.1, and the pinned files are WinDivert 2.2"]
+    );
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    assert!(
+        evidence.reasons[0].starts_with("the driver reports version 2.1, not 2.2"),
+        "{}",
+        evidence.reasons[0]
+    );
+    let version = evidence.version.as_ref().unwrap();
+    assert_eq!((version.major, version.minor), (Some(2), Some(1)));
+    // The handle is closed and the service removed all the same, and doctor is still not run.
+    assert_eq!((fake.count("close"), fake.count("doctor")), (1, 0));
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+
+    // A version that cannot be read fails as it does in a normal run.
+    let fake = Fake::with(|state| state.major = Err(Win32Error::new(87)));
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+    assert!(evidence.reasons[0].starts_with("the major version could not be read: "));
+}
+
+#[test]
+fn a_variant_run_keeps_the_rules_of_the_service_and_of_the_refusal() {
+    // A service that is already there is neither loaded over nor removed.
+    let fake = Fake::with(|state| state.service = Some(4));
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(evidence.reasons[0].contains("already exists"), "{}", evidence.reasons[0]);
+    assert!(fake.touched_no_file() && fake.removed_nothing());
+    assert!(evidence.cleanup.is_none());
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.starts_with("variant run of no verified release: a service"), "{message}");
+
+    // The open with NO_INSTALL must be refused: one that opens fails, and the open is not made.
+    let fake = Fake::with(|state| {
+        state.files = WINDIVERT_2_2_0_B;
+        state.no_install = NoInstall::Opens;
+    });
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(fake.count("open"), 0);
+    assert!(evidence.reasons[0].contains("WINDIVERT_FLAG_NO_INSTALL opened a handle"));
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+
+    // Without the folder nothing is loaded, with or without `--badwire`.
+    let fake = Fake::clean();
+    let evidence = fake.run_variant_with(None, None);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(evidence.reasons[0].contains("needs --windivert"), "{}", evidence.reasons[0]);
+    assert!(fake.touched_no_file());
+}
+
+#[test]
+fn files_of_no_known_release_and_files_of_two_releases_fail_a_variant_run() {
+    // Neither file is that of a known release.
+    let fake = Fake::with(|state| state.digests_match = false);
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert!(fake.loaded_nothing());
+    let verification = evidence.verification.as_ref().unwrap();
+    assert_eq!(verification.failed_check.as_deref(), Some("SHA-256 pin"));
+    assert_eq!(verification.failed_file, Some("WinDivert.dll"));
+    assert!(evidence.files.iter().all(|file| file.pin_matches == Some(false)));
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(
+        message.starts_with("variant run of no verified release: the driver was not loaded: "),
+        "{message}"
+    );
+
+    // The library of 2.2.0 beside the driver file of 2.2.2: the driver file is refused.
+    let mixed =
+        DriverPins { name: "mixed", dll: WINDIVERT_2_2_0_A.dll, sys: WINDIVERT_2_2_2_A.sys };
+    let fake = Fake::holding(mixed);
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert!(fake.loaded_nothing());
+    let verification = evidence.verification.as_ref().unwrap();
+    assert_eq!(verification.failed_file, Some("WinDivert64.sys"));
+    assert!(verification.release.is_none());
+}
+
+#[test]
+fn a_variant_run_does_not_use_a_badwire_program_it_is_given() {
+    // Given all the same, it is recorded and neither judged nor run.
+    for given in [BADWIRE, "badwire.exe"] {
+        let fake = Fake::holding(WINDIVERT_2_2_1_A);
+        let evidence = fake.run_variant_with(Some(Path::new(FOLDER)), Some(Path::new(given)));
+        assert_eq!(evidence.result, Some(TestResult::Passed), "{given}: {:?}", evidence.reasons);
+        assert_eq!(evidence.badwire.as_deref(), Some(given));
+        assert_eq!(fake.count("doctor"), 0);
+        assert!(evidence.doctor.is_none());
+    }
+}
+
 #[test]
 fn a_service_that_stays_marked_for_deletion_fails_when_the_wait_ends() {
     let fake = Fake::with(|state| {
@@ -2017,7 +2383,7 @@ fn the_evidence_is_written_as_json_and_written_over() {
     write_evidence(&path, &passed).unwrap();
     let long = std::fs::read_to_string(&path).unwrap();
     // A shorter document replaces a longer one whole.
-    let short = Evidence::new(None, None);
+    let short = Evidence::new(None, None, false);
     write_evidence(&path, &short).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.len() < long.len());
@@ -2062,10 +2428,15 @@ fn the_evidence_is_written_as_json_and_written_over() {
 fn in_a_test_binary_the_test_reports_an_error_and_loads_nothing() {
     let vm = crate::guest::test_proof();
     let out = std::env::temp_dir().join(format!("badwire-vmtests-drv-none-{}", std::process::id()));
-    let report = t_drv_1(&vm, Some(Path::new(FOLDER)), Some(Path::new(BADWIRE)), &out);
+    let report = t_drv_1(&vm, Some(Path::new(FOLDER)), Some(Path::new(BADWIRE)), false, &out);
     assert_eq!((report.id.as_str(), report.result), ("T-DRV-1", TestResult::Error));
     assert!(report.message.unwrap().contains("never into the library's own tests"));
     // It wrote nothing, not even its folder.
+    assert!(!out.exists());
+    // Nor does a variant run.
+    let report = t_drv_1(&vm, Some(Path::new(FOLDER)), None, true, &out);
+    assert_eq!((report.id.as_str(), report.result), ("T-DRV-1", TestResult::Error));
+    assert!(report.message.unwrap().contains("never into the library's own tests"));
     assert!(!out.exists());
 }
 

@@ -27,8 +27,11 @@ pub struct Context<'a> {
     /// if one was given. A test that needs it reports an error without it.
     pub windivert: Option<&'a Path>,
     /// `badwire.exe` (`--badwire`), if one was given: T-DRV-1 runs its `doctor` while its
-    /// handle is open, and reports an error without it.
+    /// handle is open, and reports an error without it, unless the run is a variant run.
     pub badwire: Option<&'a Path>,
+    /// `--variant`: T-DRV-1 runs as a variant run, which verifies the files against the five
+    /// official releases the binding knows and takes no doctor report ([`crate::drv`]).
+    pub variant: bool,
 }
 
 /// The report of one test: an error, without running it, if it loads a driver and `guest`, the
@@ -64,7 +67,9 @@ fn run(test: &Admitted<'_>, context: &Context<'_>) -> TestReport {
     match entry.id {
         smoke::ID => smoke::loopback(context.probe, context.out),
         drv::ID => match test.in_test_vm() {
-            Some(vm) => drv::t_drv_1(vm, context.windivert, context.badwire, context.out),
+            Some(vm) => {
+                drv::t_drv_1(vm, context.windivert, context.badwire, context.variant, context.out)
+            }
             None => TestReport {
                 id: entry.id.to_owned(),
                 result: TestResult::Error,
@@ -106,7 +111,13 @@ mod tests {
 
     /// A command line whose paths lead nowhere.
     fn context() -> Context<'static> {
-        Context { probe: Path::new("x"), out: Path::new("y"), windivert: None, badwire: None }
+        Context {
+            probe: Path::new("x"),
+            out: Path::new("y"),
+            windivert: None,
+            badwire: None,
+            variant: false,
+        }
     }
 
     #[test]

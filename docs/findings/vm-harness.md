@@ -2725,3 +2725,44 @@ What the identical header does not show, and no run has shown for 2.2.0 and 2.2.
   from is at most `MAX_FOLDER_UTF16` units: both read from the 2.2.2 source.
 - That each archive's header describes the library beside it. That was the ground for
   2.2.2-A too; nobody compared a library's exports with the header.
+
+### `badwire-vmtests --variant`
+
+- A flag without a value. With it `drv::run_steps` runs T-DRV-1 as a variant run: it passes
+  `PinPolicy::Pinned(KNOWN_RELEASES)` to the verification in place of the default policy,
+  asks for no `--badwire` and runs no doctor. The load, the open that must be refused, the
+  open, the version, the close and the removal are the code they were. Without the flag the
+  steps, the evidence but for one new key, and the message are what they were; the log of
+  calls of the clean run on the fake machine is unchanged.
+- The policy is chosen in the steps and handed to `Machine::verify`, so the real machine
+  (`real.rs`, which no test compiles) only passes it on, and the fake machine runs the real
+  `PinPolicy::check` on the hashes of the files it is told to hold. A test holds that each of
+  the four other releases verifies in a variant run and is refused, with nothing loaded, in
+  a normal one.
+- `evidence.json` has a new key, `variant` (true or false), at `schema_version` 2.
+  `doctor` is null and `doctor_note` says that doctor was not run and why. No doctor result
+  is made up.
+
+Decisions where the spec and the task were silent:
+
+- **`pinned_sha256` and `pin_matches` of a file.** They were the hash of the shipped release
+  and the comparison with it, written before the verification. A variant that verifies would
+  have been shown as two mismatches. Now both come from the release the pin policy says the
+  two files are, and from the shipped release when it names none. In a normal run that is
+  the shipped release in every case, as before. In a variant run with files of two releases
+  (a 2.2.0 library, a 2.2.2 driver file) the comparison is with the shipped release, and
+  `verification.failed_file` is what says which file was refused.
+- **A `--badwire` given to a variant run** is recorded in the evidence and neither judged
+  (the drive-path rule) nor run. Refusing it would have made the harness's command line the
+  only valid one for no gain.
+- **`--variant` with any selection but T-DRV-1 alone is a usage error** of
+  `badwire-vmtests` (exit code 2), so that no other test runs under the flag and no suite's
+  result holds a variant result of T-DRV-1. The harness has the same rule on its side.
+- **The version.** A normal run warns on a version other than 2.2 and fails through the
+  doctor report. A variant run has no such report, so the same warning is followed by a
+  failure of the test's own. The five known releases are all 2.2.x; the driver reports major
+  and minor only.
+- **The message when no release was verified** starts `variant run of no verified release:`,
+  so every message of a variant run starts with the same three words.
+- **`results.json` is unchanged.** It does not say that the run was a variant run; the
+  test's message and its evidence do, and on the host `summary.json` does.

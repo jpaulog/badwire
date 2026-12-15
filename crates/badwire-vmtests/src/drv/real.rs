@@ -64,8 +64,13 @@ impl Machine for Windows {
         collect_signers(folder)
     }
 
-    fn verify(&mut self, folder: &Path) -> Result<Verified, VerifyError> {
-        windivert::verify(folder, &PinPolicy::default())
+    fn verify(
+        &mut self,
+        folder: &Path,
+        policy: &PinPolicy<'static>,
+    ) -> Result<Verified, VerifyError> {
+        // The steps choose the pins; nothing is decided here.
+        windivert::verify(folder, policy)
     }
 
     fn release(&self, verified: &Verified) -> Option<&'static str> {
@@ -135,8 +140,14 @@ impl Opened for Handle<'_> {
 }
 
 /// Runs the test and writes its evidence to `out/T-DRV-1/evidence.json`, and what doctor
-/// printed while the handle was open to `out/T-DRV-1/doctor-during.json`.
-pub(super) fn run(windivert: Option<&Path>, badwire: Option<&Path>, out: &Path) -> TestReport {
+/// printed while the handle was open to `out/T-DRV-1/doctor-during.json`. A variant run
+/// (`variant`) runs no doctor and writes no such report.
+pub(super) fn run(
+    windivert: Option<&Path>,
+    badwire: Option<&Path>,
+    variant: bool,
+    out: &Path,
+) -> TestReport {
     let started = Instant::now();
     let dir = out.join(ID);
     if let Err(error) = fs::create_dir_all(&dir) {
@@ -155,7 +166,7 @@ pub(super) fn run(windivert: Option<&Path>, badwire: Option<&Path>, out: &Path) 
     let during = Moment::During.file();
     let mut machine =
         Windows { started, evidence: dir.join(EVIDENCE_FILE), doctor: dir.join(during) };
-    let evidence = run_steps(&mut machine, windivert, badwire);
+    let evidence = run_steps(&mut machine, windivert, badwire, variant);
     let mut artefacts = Vec::new();
     if machine.evidence.is_file() {
         artefacts.push(format!("{ID}/{EVIDENCE_FILE}"));
