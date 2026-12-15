@@ -1368,8 +1368,10 @@ says what was built, how, and what is unverified; it holds no result of a run.
   unchanged in what they do, and the new `host::service` (`sc.exe query`),
   `host::architecture` and `host::event_log`. The crate table had no place for code that both
   the CLI and the VM tests use, and the task forbade copying it, so this is the smallest
-  structural change that was found. `badwire-cli` and `badwire-vmtests` depend on it; nothing
-  else does. No new third-party dependency: `winreg` moved with the registry code.
+  structural change that was found. `badwire-cli` and `badwire-vmtests` depend on it, and
+  `xtask` names it as a dev-dependency, for the tests that build the doctor reports the
+  harness judges (`xtask` also links it through `badwire-vmtests`); nothing else does. No
+  new third-party dependency: `winreg` moved with the registry code.
 - **The checks run against a trait** (`checks::Host`), and the machine behind it
   (`real.rs`) is compiled only into the Windows library outside `cfg(test)`, like the real
   machine of T-DRV-1. So the tests of the checks inject every fact: CiTool's output, the
@@ -1641,7 +1643,8 @@ wait:
   after the 30 s is not waited for.
 
 The bound grew by that pause and that look: the wait ends within 75.5 s at worst (it was
-60 s), and `drv::WORST_CASE_OUTSIDE_THE_DRIVER` is 405.5 s (it was 390 s). The catalog's
+60 s), and `drv::WORST_CASE_OUTSIDE_THE_DRIVER` is 405.5 s (it was 390 s; the seventh part
+adds one `sc.exe` call, which makes it 420.5 s). The catalog's
 10 minutes still leave more than three minutes for the load, the open and the close, so the
 limit did not change. The test that locked the old count in
 (`the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it`) now expects the extra
@@ -1785,7 +1788,11 @@ Not changed, and for the owner:
   evidence schema 2 of T-DRV-1, the steps `doctor-before` and `doctor-after` and their
   artefacts, and the answer of the guest's `stop` script.
 - **Spec section 2.** "Only the service opens WinDivert handles" now makes an exception for
-  the one read-only handle of `badwire doctor`.
+  the one read-only handle of `badwire doctor`. Section 3 on `main` already asks doctor for
+  the loaded driver's version, which can only be read through a handle, so the handle is
+  needed; the sentence in section 2 that allows it is new in this task and is the owner's
+  to accept or reword. Since the seventh part it says what exists now (one SNIFF handle to
+  read the version) and points at section 3 for doctor's Reflect handle, which is not built.
 - **Section 10.** Not touched; the install-directory control still points at section 3.
 
 ## Seventh part: corrections asked by the owner's coordinator
@@ -2114,3 +2121,76 @@ the product starts. Reading the path needs the Service Control Manager or the re
   `WinDivert64.sys` fails the verification with a read error that says "reparse point". It
   fails closed; whether an install directory can ever hold such files (a compressed system
   volume, for one) has not been looked at.
+
+### Wording corrected, with no change in behaviour
+
+Found by the spec review; each sentence said more, or less, than the code does.
+
+- **Section 2, doctor's handle.** "Opens one handle of its own" read as if doctor would
+  never open another, while section 3's handle table gives doctor a Reflect handle. The
+  sentence now says what exists (one SNIFF handle, to read the version) and that the
+  Reflect handle is not built yet.
+- **Section 2, the `xtask` row, and "nothing else does" in the fourth part.** `xtask` has
+  `badwire-doctor` as a dev-dependency (its tests build the reports the harness judges) and
+  links it through `badwire-vmtests`. Both places say so now. `cargo xtask check-deps` does
+  not look at this edge; `badwire_doctor::run`, the one function that reads the machine, is
+  still called only by `badwire doctor`, which clippy guards.
+- **Section 12, `warnings` in `summary.json`.** The list left out what the run's steps add:
+  doctor's Code Integrity warnings, a policy report that was not collected, and processes
+  that outlived a stop. The first was new with doctor; the other two were already in the
+  code and described elsewhere in section 12.
+- **Section 7, `driver_policy` and `code_integrity_events`.** Both are also `skipped` when
+  the process's elevation could not be read; the rows say so, as the `loaded_driver` row
+  did.
+- **"Doctor changes nothing on the machine"** (section 7, the documentation of
+  `badwire-doctor`, and the help text of `badwire`). Doctor starts `whoami.exe`, `sc.exe`,
+  `CiTool.exe` and `powershell.exe`, which may leave traces of their own (PowerShell's
+  script block logging, for one). The three places now say that it changes no setting and
+  writes no file of its own. The help text is program output, so this one is visible to a
+  user; nothing reads it.
+- **The 200 s of the doctor run and the test's bound.** "More than half of it the limit of
+  the doctor run" was wrong: the limit, 200 s, was just under half of 405.5 s (with the 5 s
+  its output is given, just over), and it is under half of the 420.5 s the bound is now
+  either way. The spec and the catalog's comment say "about seven minutes, just under half"
+  (changed with the commit that added the `sc.exe` call).
+
+### For the owner after this round
+
+Rulings asked for:
+
+1. **The section 2 sentence on doctor's handle** ("Needs human review", above): section 3
+   on `main` needs the handle, the wording in section 2 is this task's.
+2. **Whether `AGENTS.md` should say that `badwire doctor` must not run on a development
+   host.** `badwire.exe` can load `WinDivert.dll` when a driver already runs. The one host
+   run during the second slice is disclosed above and was not repeated. `AGENTS.md` was not
+   edited.
+3. **Links and substituted drives on the path of the WinDivert files** are now refused, as
+   the Rust review asked. Its open points are listed under "`verify` refuses a folder that
+   is reached through a link": the race that needs an `unsafe` call to close, the belief
+   about renaming a folder, mount points, and the case of letters outside ASCII.
+4. **The new criterion of T-DRV-1** (the `NO_INSTALL` refusal) in the catalog row, and
+   whether a state that cannot be read after the refusal should be `failed` instead of
+   `error`.
+5. **For M1:** the service should check a registered `WinDivert` service's image path
+   before it opens; and whether `WinVerifyTrust` should be given the held handle.
+
+Needs human review (`AGENTS.md`), added in this round:
+
+- **`unsafe`.** No `unsafe` block was added or changed. In
+  `crates/badwire-divert/src/windivert/sys.rs` only comments and documentation changed: the
+  `// SAFETY:` comment of the safe `WinDivert::load`, the `# Safety` section of
+  `load_unpinned`, and the documentation of `WinDivert`. The argument they state changed
+  (the path is checked at verification time; what rests on the system is named), so they
+  need the same review as code.
+- **Interfaces.** `VerifyError::Redirected` (a new variant of a public enum, so a match on
+  it elsewhere needs an arm), and `verify` refusing what it accepted before;
+  `badwire_doctor::error` and the typed results of `badwire_doctor::host` and
+  `checks::Host`; `badwire_doctor::host::service` offering only `query`;
+  `badwire_vmtests::doctor::judge` returning `NotClean`, and `POLICY_MODES`; the exit code 3
+  of an unelevated `badwire doctor` and its `elevation` check being `fail`; the `warning`
+  of `code_integrity_events` for a read that stopped at its limit; the key `no_install` in
+  T-DRV-1's evidence, the new step and criterion of T-DRV-1, and its step 1 order; a
+  `doctor-before` that fails ending the run; the guest's `stop` script, which reads each
+  process again before it stops it and refuses a folder argument that is no folder (its
+  answer has the same fields as before).
+- **Section 10** was not touched.

@@ -20,7 +20,8 @@ usage: badwire doctor [--json]
 
   doctor    Environment checks: elevation, architecture, the WinDivert files and their
             signature, the loaded driver's version, the Windows Driver Policy mode, and
-            Code Integrity events that name WinDivert. It changes nothing on the machine.
+            Code Integrity events that name WinDivert. It changes no setting and writes
+            no file of its own.
   --json    Print the result as one JSON document.
 
 Exit codes: 0 no check failed or ended in an error (a warning and a skipped check are

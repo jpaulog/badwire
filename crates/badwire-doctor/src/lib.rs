@@ -12,10 +12,12 @@
 //!
 //! # What doctor does to the machine
 //!
-//! Nothing. It reads: the registry, its own token (`whoami.exe`), the two WinDivert files
-//! beside the program, the state of the `WinDivert` service (`sc.exe query`), the list of App
-//! Control policies (`CiTool.exe -lp -json`) and an event log. It loads `WinDivert.dll` and
-//! opens a handle only when a WinDivert driver already runs, and then with
+//! It changes no setting and writes no file of its own. It reads: the registry, its own token
+//! (`whoami.exe`), the two WinDivert files beside the program, the state of the `WinDivert`
+//! service (`sc.exe query`), the list of App Control policies (`CiTool.exe -lp -json`) and an
+//! event log (`Get-WinEvent` through `powershell.exe`). The programs it starts may leave
+//! their own traces, such as an event that logs the script PowerShell was given. It loads
+//! `WinDivert.dll` and opens a handle only when a WinDivert driver already runs, and then with
 //! `WINDIVERT_FLAG_NO_INSTALL`, so it never installs or starts a driver (see [`checks`]).
 //!
 //! This crate has no `unsafe` code; the WinDivert calls are `badwire-divert`'s.
@@ -36,7 +38,8 @@ pub use report::{Check, Report, Status, Verdict};
 
 /// Runs every check on this machine and returns the document.
 ///
-/// It changes nothing on the machine: see the crate's documentation. Only on Windows.
+/// It changes no setting and writes no file of its own: see the crate's documentation. Only
+/// on Windows.
 #[cfg(all(windows, not(test)))]
 pub fn run() -> Report {
     checks::run(&mut real::Windows)

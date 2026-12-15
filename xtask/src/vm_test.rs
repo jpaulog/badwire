@@ -310,9 +310,11 @@ pub(crate) struct Summary {
     pub(crate) windows_build: Option<String>,
     /// The VM and checkpoint.
     pub(crate) vm: VmSummary,
-    /// The warnings of the setup checks, after the `latest is STALE` message when `latest` could
-    /// not be removed as the run opened. [`finish`] replaces that message with
-    /// [`STALE_REPLACED`] when it then makes `latest` show this run.
+    /// The warnings of the setup checks and then of the run's steps (doctor's Code Integrity
+    /// warnings, a policy report that was not collected, processes that outlived a stop),
+    /// after the `latest is STALE` message when `latest` could not be removed as the run
+    /// opened. [`finish`] replaces that message with [`STALE_REPLACED`] when it then makes
+    /// `latest` show this run.
     pub(crate) warnings: Vec<String>,
     /// The steps, in order.
     pub(crate) steps: Vec<Step>,
