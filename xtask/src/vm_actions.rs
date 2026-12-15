@@ -791,9 +791,12 @@ mod tests {
             /// The text of each redirection to a file anywhere else, which would write on the
             /// host.
             redirections_outside: Vec<String>,
+            /// Each definition that could change what a checked command name runs: a function
+            /// named like one, or any alias definition. Any of them fails the whole script.
+            shadows: Vec<String>,
         }
 
-        /// Parses `text` with the real PowerShell parser, without running it, and checks three
+        /// Parses `text` with the real PowerShell parser, without running it, and checks four
         /// things by the syntax tree alone.
         ///
         /// Every `New-PSSession` must name the VM with `-VMId` and take no parameter but
@@ -812,18 +815,30 @@ mod tests {
         /// array, scoped, `+=`, an index or member), `++` or `--`, a `param` or function
         /// parameter, a `foreach` variable, `[ref]$v`, a `data` section, or the value of
         /// `-OutVariable`, `-PipelineVariable`, `-ErrorVariable`, `-WarningVariable` or
-        /// `-InformationVariable` (any prefix, their aliases, a leading `+`). A name that is not
-        /// a constant there, or any `Set-Variable` or `New-Variable` (`sv`, `nv`), makes no
-        /// variable a VM session. Anything else, such as `Invoke-Command` with no target or a
+        /// `-InformationVariable` (any prefix, their aliases, a leading `+`), or of `-Variable`
+        /// of `Tee-Object` (`tee`, any prefix). A name that is not a constant there, any
+        /// `Set-Variable` or `New-Variable` (`sv`, `nv`, `set`), or any string in the script
+        /// that starts with `Variable:` (a path on the Variable: drive, which `New-Item`,
+        /// `Set-Item`, `Copy-Item` or `Set-Location` could use to set any variable) makes no
+        /// variable a VM session. The automatic variables `$_`, `$PSItem` and `$input` are
+        /// never VM sessions. Anything else, such as `Invoke-Command` with no target or a
         /// session from `Get-PSSession`, runs on the host.
         ///
         /// Each redirection to a file (`>`, `>>`, `2>`, `*>`) is sorted the same way, since it
         /// writes a file wherever it runs; `2>&1` writes none and is not counted.
         ///
+        /// Anything that could change what a checked name runs is a shadow, and any shadow
+        /// fails the whole script: a function or filter, anywhere, named `Invoke-Command`,
+        /// `New-PSSession` or one of [`GUEST_ONLY`] (with or without a scope qualifier), and any
+        /// alias definition at all (`New-Alias`, `Set-Alias`, `Import-Alias`, `nal`, `sal`,
+        /// `ipal`), since the alias's name is not resolved.
+        ///
         /// What it does not check: commands other than those named, so .NET method calls such
         /// as `[IO.File]::Delete(...)` or `$process.Kill()` pass unseen; a variable set by other
         /// means, such as `$ExecutionContext.SessionState.PSVariable.Set(...)`,
-        /// `Invoke-Expression` or a splatted `-OutVariable`; and abbreviated parameter names of
+        /// `Invoke-Expression`, a splatted `-OutVariable` or `-Variable`, or a `Variable:` path
+        /// built at run time; a function or alias made through the `Function:` or `Alias:`
+        /// drive, a module or a dot-sourced file; and abbreviated parameter names of
         /// `Invoke-Command` and `New-PSSession`, which simply fail the check. Host-level
         /// `Copy-Item` and `New-Item` are by design and not in [`GUEST_ONLY`]: `prepare` copies
         /// into the guest through its session, `collect` copies into the run folder on the host,
@@ -868,9 +883,26 @@ foreach ($command in $commands) {{
 # The map is keyed by the name without its scope qualifier; `$state.unknown` means that some
 # binding could have named any variable.
 $variableType = [System.Management.Automation.Language.VariableExpressionAst]
-$vmSession = @{{}}
+# The automatic variables `$_`, `$PSItem` and `$input` are set by PowerShell itself: never a VM
+# session.
+$vmSession = @{{ '_' = $false; 'PSItem' = $false; 'input' = $false }}
 $state = @{{ unknown = $false }}
 $bare = {{ param($path) $path.Substring($path.LastIndexOf(':') + 1) }}
+# A function named like a checked command, or any alias definition, could change what that name
+# runs: the whole script fails.
+$shadowable = @('Invoke-Command', 'New-PSSession') + $guarded
+$shadows = New-Object 'System.Collections.Generic.List[string]'
+foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true))) {{
+    if ($shadowable -contains (& $bare $node.Name)) {{ $shadows.Add('function ' + $node.Name) }}
+}}
+foreach ($command in $commands) {{
+    if (@('New-Alias', 'Set-Alias', 'Import-Alias', 'nal', 'sal', 'ipal') -contains $command.GetCommandName()) {{ $shadows.Add($command.Extent.Text) }}
+}}
+# A path on the Variable: drive, given to any cmdlet, can set any variable.
+$stringTypes = @([System.Management.Automation.Language.StringConstantExpressionAst], [System.Management.Automation.Language.ExpandableStringExpressionAst])
+foreach ($node in @($ast.FindAll({{ param($n) $n -is $stringTypes[0] -or $n -is $stringTypes[1] }}, $true))) {{
+    if ($node.Value.TrimStart().StartsWith('variable:', [System.StringComparison]::OrdinalIgnoreCase)) {{ $state.unknown = $true }}
+}}
 $bind = {{
     param($name, $good)
     if ($vmSession.ContainsKey($name)) {{ $vmSession[$name] = $vmSession[$name] -and $good }} else {{ $vmSession[$name] = $good }}
@@ -904,13 +936,15 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
 $setters = @('OutVariable', 'PipelineVariable', 'ErrorVariable', 'WarningVariable', 'InformationVariable')
 $setterAliases = @('ov', 'pv', 'ev', 'wv', 'iv')
 foreach ($command in $commands) {{
-    if (@('Set-Variable', 'New-Variable', 'sv', 'nv') -contains $command.GetCommandName()) {{ $state.unknown = $true }}
+    if (@('Set-Variable', 'New-Variable', 'sv', 'nv', 'set') -contains $command.GetCommandName()) {{ $state.unknown = $true }}
+    $tee = @('Tee-Object', 'tee') -contains $command.GetCommandName()
     $elements = @($command.CommandElements)
     for ($i = 1; $i -lt $elements.Count; $i++) {{
         $e = $elements[$i]
         if ($e -isnot $parameterType) {{ continue }}
         $p = $e.ParameterName
-        $sets = ($setterAliases -contains $p) -or @($setters | Where-Object {{ $_.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0
+        $sets = ($setterAliases -contains $p) -or @($setters | Where-Object {{ $_.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase) }}).Count -gt 0 -or
+            ($tee -and 'Variable'.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase))
         if (-not $sets) {{ continue }}
         $value = if ($null -ne $e.Argument) {{ $e.Argument }} elseif ($i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot $parameterType) {{ $elements[$i + 1] }} else {{ $null }}
         if ($value -is [System.Management.Automation.Language.StringConstantExpressionAst]) {{
@@ -963,6 +997,7 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
     bad_sessions = @($badSessions)
     redirections_inside = [int]$redirectionsInside
     redirections_outside = @($redirectionsOutside)
+    shadows = @($shadows)
 }}"#,
                 file = quote(&file.display().to_string()),
                 guarded = guarded.join(", ")
@@ -1023,6 +1058,19 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "Get-PSSession -pv s | ForEach-Object { 1 }",
                 // A name that is not a constant could be any variable's.
                 "Get-PSSession -OutVariable $name",
+                // The Variable: drive, with any cmdlet that takes a path.
+                "New-Item -Path Variable:\\s -Value (Get-PSSession) -Force",
+                "New-Item -Path:variable:s -Value (Get-PSSession)",
+                "$t = Get-PSSession; Copy-Item Variable:\\t Variable:\\s",
+                "Set-Item 'Variable:/s' (Get-PSSession)",
+                "Set-Location Variable:; Set-Item s (Get-PSSession)",
+                // `set` is an alias of Set-Variable.
+                "set s (Get-PSSession)",
+                // Tee-Object sets the variable its -Variable names.
+                "Get-PSSession | Tee-Object -Variable s",
+                "Get-PSSession | Tee-Object -Var s",
+                "Get-PSSession | tee -Variable:s",
+                "Get-PSSession | Tee-Object -Variable $name",
             ];
             for rebind in rebinds {
                 let text = format!(
@@ -1033,6 +1081,41 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 assert_eq!(found.outside, ["Remove-Item"], "{text}: {found:?}");
                 assert!(found.inside.is_empty(), "{text}: {found:?}");
             }
+            // An automatic variable is never a VM session: PowerShell sets it itself.
+            for auto in ["$_", "$PSItem", "$psitem", "$input"] {
+                let text = format!(
+                    "{auto} = New-PSSession -VMId ([guid]'x') -Credential $c -ErrorAction Stop\n\
+                     Invoke-Command -Session {auto} -ScriptBlock {{ Remove-Item x }}"
+                );
+                let found = placed(&text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.outside, ["Remove-Item"], "{text}: {found:?}");
+                assert!(found.inside.is_empty(), "{text}: {found:?}");
+            }
+            // A function or alias that could stand for Invoke-Command, New-PSSession or a
+            // guest-only command fails the whole script, wherever it is.
+            let shadowing = [
+                "function Invoke-Command { param($Session, $ScriptBlock) & $ScriptBlock }",
+                "function global:Invoke-Command { }",
+                "function New-PSSession { Get-PSSession }",
+                "function script:Stop-Process { }",
+                "filter Remove-Item { }",
+                "Invoke-Command -VMId ([guid]'x') -ScriptBlock { function Set-Content { } }",
+                "New-Alias Invoke-Command ForEach-Object",
+                "Set-Alias -Name New-PSSession -Value Get-PSSession",
+                "nal -Name:Remove-Item -Value:Write-Output",
+                "sal Set-Content Out-Null",
+                "Set-Alias $name Write-Output",
+            ];
+            for shadow in shadowing {
+                let text = format!(
+                    "{shadow}\n{vm_session}\nInvoke-Command -Session $s -ScriptBlock {{ Remove-Item x }}"
+                );
+                let found = placed(&text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert_eq!(found.shadows.len(), 1, "{text}: {found:?}");
+            }
+            assert!(placed("function f { }").shadows.is_empty());
             // A good session used under a scope qualifier may be another variable.
             let text = format!(
                 "{vm_session}\nInvoke-Command -Session $global:s -ScriptBlock {{ Remove-Item x }}"
@@ -1082,13 +1165,15 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 assert_eq!(found.inside.len(), 1, "{text}: {found:?}");
                 assert!(found.outside.is_empty(), "{text}: {found:?}");
                 assert!(found.bad_sessions.is_empty(), "{text}: {found:?}");
+                assert!(found.shadows.is_empty(), "{text}: {found:?}");
             }
         }
 
         /// The allow-list below admits commands that change network settings, processes and
         /// files. Each of [`GUEST_ONLY`] may run only in the guest, and every session must be
-        /// the VM's: a host-level use or another session fails this test. [`placed`] says what
-        /// this does not check.
+        /// the VM's: a host-level use, another session, a redirection to a file on the host or
+        /// a function or alias that could stand for a checked command fails this test.
+        /// [`placed`] says what this does not check.
         #[test]
         fn network_process_and_file_changes_run_only_in_the_guest() {
             let launched = Launched { pid: 7, created: String::new() };
@@ -1129,6 +1214,12 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                     "{} redirects to a file on the host: {:?}",
                     script.name,
                     found.redirections_outside
+                );
+                assert!(
+                    found.shadows.is_empty(),
+                    "{} defines a function or alias that could stand for a checked command: {:?}",
+                    script.name,
+                    found.shadows
                 );
                 if found.sessions > 0 {
                     with_sessions.push(script.name);

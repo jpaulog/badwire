@@ -9,14 +9,15 @@
 //! passes that VM's ID (`Get-VM`'s `Id`) as `--vm-id`, and Hyper-V's Data Exchange integration
 //! service (KVP) gives a guest the values under
 //! `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters`; Microsoft's documentation spells
-//! the key `...\Guest\Parameter`, so both are read, in that order. The guest's
-//! [`VM_ID_VALUE`] there must equal `--vm-id`, compared as GUIDs (case and braces do not
-//! matter). The development host has neither key.
+//! the key `...\Guest\Parameter`, so that one is read second, only when the first does not
+//! exist or holds no ID. The first key that holds an ID decides, and a key that cannot be read
+//! ends the check with a refusal. The guest's [`VM_ID_VALUE`] there must equal `--vm-id`,
+//! compared as GUIDs (case and braces do not matter). The development host has neither key.
 //!
-//! **Not verified:** that Hyper-V writes `VirtualMachineId` under that key, and that it equals
-//! `Get-VM`'s `Id`. Hyper-V is known to write `VirtualMachineName` there (the runs at 8a52d2d
-//! read it in the test VM); the ID has not been read in the VM yet. The next real run shows it
-//! on stderr: if the value is absent, every driver test is refused (fail closed).
+//! **Verified on the real VM** on 14 December 2026 (two smoke runs at 972425b): the key spelled
+//! `Parameters` held a `VirtualMachineId` equal to `Get-VM`'s `Id`; see
+//! `docs/findings/vm-harness.md`. Without the Data Exchange integration service the value is
+//! missing, and every driver test is refused (fail closed).
 //!
 //! The registry is read through the `winreg` crate, in the 64-bit view, without starting a
 //! program and without reading the environment ([`crate::registry`]). The check fails closed: a
@@ -99,7 +100,13 @@ fn judge(read: impl Fn(&str) -> Read, expected: Option<VmId>) -> Result<InTestVm
         match read(key) {
             Read::NoKey => tried.push(format!("HKLM\\{key} does not exist")),
             Read::NoValue => tried.push(format!("HKLM\\{key} holds no {VM_ID_VALUE}")),
-            Read::Failed(why) => tried.push(why),
+            // A key that cannot be read (wrong type, access denied, any other error) is a check
+            // that cannot be made, which counts as not the test VM: the next spelling is read
+            // only when this one does not exist or holds no ID.
+            Read::Failed(why) => {
+                tried.push(why);
+                return Err(not_shown(tried.join("; ")));
+            }
             Read::Text(text) => {
                 let Some(found) = VmId::parse(&text) else {
                     return Err(not_shown(format!(
@@ -240,20 +247,30 @@ mod tests {
         assert!(
             why.ends_with("Parameters answered, and its VirtualMachineId does not match --vm-id")
         );
-        // The first key that holds an ID decides: a match in the second does not count.
+        // The first key that holds an ID decides: a match in the second does not count. The
+        // second is read only when the first does not exist or holds no ID; a first key that
+        // cannot be read refuses (below).
         assert!(refused(text(OTHER), text(ID), id).contains("does not match"));
         // No --vm-id: nothing to compare with.
         assert!(refused(text(ID), Read::NoKey, None).contains("no --vm-id was given"));
         // Not a GUID.
         assert!(refused(text("Win11 test VM"), Read::NoKey, id).contains("is not a GUID"));
-        // The key without the ID (whether Hyper-V writes it there is not verified), no key,
-        // a read that fails.
+        // The key without the ID (Hyper-V writes it there: verified on the real VM on 14
+        // December 2026, two smoke runs at 972425b, where the key spelled `Parameters` held a
+        // VirtualMachineId equal to Get-VM's Id; see docs/findings/vm-harness.md), no key, a
+        // read that fails.
         let why = refused(Read::NoValue, Read::NoKey, id);
         assert!(why.starts_with("it was not shown to run inside the test VM: "), "{why}");
         assert!(why.contains("Parameters holds no VirtualMachineId"), "{why}");
         assert!(why.ends_with("Parameter does not exist"), "{why}");
         let why = refused(Read::NoKey, Read::Failed(String::from("access is denied")), id);
         assert!(why.ends_with("does not exist; access is denied"), "{why}");
+        // A key that exists but cannot be read ends the check: a matching ID under the other
+        // spelling does not count, since the check could not be made.
+        let why = refused(Read::Failed(String::from("access is denied")), text(ID), id);
+        assert!(why.ends_with("the test VM: access is denied"), "{why}");
+        let why = refused(Read::NoValue, Read::Failed(String::from("access is denied")), id);
+        assert!(why.ends_with("holds no VirtualMachineId; access is denied"), "{why}");
         // The reason never names an ID.
         for why in [refused(text(OTHER), Read::NoKey, id), refused(text(ID), Read::NoKey, None)] {
             assert!(!why.contains(ID) && !why.contains(OTHER), "{why}");

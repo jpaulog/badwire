@@ -6,9 +6,9 @@
 //! environment, where whoever starts the process could point `SystemRoot` at a folder of their
 //! own. It must be an absolute drive path whose last folder is `Windows`, and it is read once.
 
-use std::io::Read as _;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -59,9 +59,10 @@ fn windows_folder() -> Result<&'static Path, String> {
 }
 
 /// Runs `<Windows folder>\System32\<program>` with `args`, stdin closed and stderr discarded,
-/// and waits at most `timeout` for it to exit and for its output to end. Returns its exit status
-/// and standard output; a program that does not exit in time is killed and reported as an
-/// error, and so is output that a process it started holds open past the time limit.
+/// and waits at most `timeout` for it to exit, and then up to [`OUTPUT_GRACE`] longer for its
+/// output to end. Returns its exit status and standard output; a program that does not exit in
+/// time is killed and reported as an error, and so is output that a process it started holds
+/// open past that, or output that could not be read.
 pub(crate) fn run_system32(
     program: &str,
     args: &[&str],
@@ -79,47 +80,107 @@ pub(crate) fn run_system32(
     // The output is read on a thread, so a full pipe cannot stall the wait below, and comes back
     // over a channel, so that waiting for it has a time limit too.
     let (sender, output) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stdout.read_to_end(&mut bytes);
-            let _ = sender.send(bytes);
+    if let Some(stdout) = child.stdout.take() {
+        let reader = thread::Builder::new().spawn(move || {
+            let _ = sender.send(read_all(stdout));
         });
+        if let Err(error) = reader {
+            let stopped = stopped(&mut child);
+            return Err(format!(
+                "could not start a thread to read the output of {program}: {error}{stopped}"
+            ));
+        }
     }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{program} gave no answer within {} s", timeout.as_secs()));
+                let stopped = stopped(&mut child);
+                return Err(format!(
+                    "{program} gave no answer within {} s{stopped}",
+                    timeout.as_secs()
+                ));
             }
             Err(error) => {
-                let _ = child.kill();
-                return Err(format!("waiting for {program}: {error}"));
+                let stopped = stopped(&mut child);
+                return Err(format!("waiting for {program}: {error}{stopped}"));
             }
         }
     };
-    let bytes = output_by(&output, deadline, program, timeout)?;
+    let waited = timeout.saturating_add(OUTPUT_GRACE);
+    let bytes = output_by(&output, output_deadline(deadline), program, waited)?;
     Ok((status, bytes))
 }
 
-/// The output that the reader thread sends on `output`, waited for until `deadline`. If it has
-/// not come by then (a process that `program` started may still hold the pipe open), or the
-/// thread ended without sending it, that is an error. The thread is left behind in the first
-/// case; it ends when the pipe closes.
+/// How long the output may still take to end after the program exited, beyond its time limit.
+/// Without it, a program that exits just before the limit could be reported as giving no output.
+const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+
+/// Until when the output is waited for, once the program exited by `deadline`.
+fn output_deadline(deadline: Instant) -> Instant {
+    deadline.checked_add(OUTPUT_GRACE).unwrap_or(deadline)
+}
+
+/// Everything `source` gives until it ends; a read error is an error, never partial output.
+fn read_all(mut source: impl io::Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+/// A process that can be killed and waited for: a [`Child`], or a fake in tests.
+trait Killable {
+    /// Ends the process.
+    fn kill(&mut self) -> io::Result<()>;
+    /// Waits for the process to end.
+    fn wait(&mut self) -> io::Result<()>;
+}
+
+impl Killable for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        Child::wait(self).map(drop)
+    }
+}
+
+/// Kills `child` and, only once the kill succeeded, waits for it to end. After a failed kill
+/// the process may still run and a wait could last forever, so the error is returned and the
+/// handle is left to drop.
+fn stop(child: &mut impl Killable) -> io::Result<()> {
+    child.kill()?;
+    let _ = child.wait();
+    Ok(())
+}
+
+/// [`stop`], as the end of an error message: empty when it worked, otherwise why not.
+fn stopped(child: &mut impl Killable) -> String {
+    match stop(child) {
+        Ok(()) => String::new(),
+        Err(error) => format!("; it could not be stopped: {error}"),
+    }
+}
+
+/// The output that the reader thread sends on `output`, waited for until `until`; `limit` is
+/// how long that was, for the message. If it has not come by then (a process that `program`
+/// started may still hold the pipe open), the thread ended without sending it, or it could not
+/// be read, that is an error. The thread is left behind in the first case; it ends when the
+/// pipe closes.
 fn output_by(
-    output: &Receiver<Vec<u8>>,
-    deadline: Instant,
+    output: &Receiver<Result<Vec<u8>, String>>,
+    until: Instant,
     program: &str,
-    timeout: Duration,
+    limit: Duration,
 ) -> Result<Vec<u8>, String> {
-    match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(bytes) => Ok(bytes),
+    match output.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(why)) => Err(format!("the output of {program} could not be read: {why}")),
         Err(RecvTimeoutError::Timeout) => Err(format!(
             "{program} exited, but its output did not end within {} s",
-            timeout.as_secs()
+            limit.as_secs()
         )),
         Err(RecvTimeoutError::Disconnected) => {
             Err(format!("the output of {program} could not be read"))
@@ -164,17 +225,92 @@ mod tests {
     fn output_that_does_not_end_by_the_deadline_is_an_error() {
         let limit = Duration::from_millis(50);
         // The sender is held and sends nothing, as a pipe that a grandchild keeps open.
-        let (sender, output) = mpsc::channel::<Vec<u8>>();
+        let (sender, output) = mpsc::channel::<Result<Vec<u8>, String>>();
         let started = Instant::now();
         let error = output_by(&output, started + limit, "x.exe", limit).unwrap_err();
         assert!(error.starts_with("x.exe exited, but its output did not end"), "{error}");
         assert!(started.elapsed() >= limit);
         // Sent in time: taken.
-        sender.send(b"out".to_vec()).unwrap();
+        sender.send(Ok(b"out".to_vec())).unwrap();
         assert_eq!(output_by(&output, Instant::now() + limit, "x.exe", limit), Ok(b"out".to_vec()));
+        // A read that failed: an error, not the part read before it.
+        sender.send(Err(String::from("the pipe broke"))).unwrap();
+        let error = output_by(&output, Instant::now() + limit, "x.exe", limit).unwrap_err();
+        assert_eq!(error, "the output of x.exe could not be read: the pipe broke");
         // A reader that ended without sending: an error, not empty output.
         drop(sender);
         assert!(output_by(&output, Instant::now() + limit, "x.exe", limit).is_err());
+    }
+
+    /// A program that exits just before its time limit still has its output taken when the
+    /// output ends a little after the limit.
+    #[test]
+    fn the_output_may_end_shortly_after_the_time_limit() {
+        let deadline = Instant::now();
+        assert!(output_deadline(deadline) >= deadline + OUTPUT_GRACE);
+        let (sender, output) = mpsc::channel::<Result<Vec<u8>, String>>();
+        let late = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            sender.send(Ok(b"late".to_vec())).unwrap();
+        });
+        let limit = Duration::from_secs(1) + OUTPUT_GRACE;
+        assert_eq!(
+            output_by(&output, output_deadline(deadline), "x.exe", limit),
+            Ok(b"late".to_vec())
+        );
+        late.join().unwrap();
+    }
+
+    /// Gives `good` bytes, then fails.
+    struct Broken {
+        good: &'static [u8],
+    }
+
+    impl std::io::Read for Broken {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.good.is_empty() {
+                return Err(std::io::Error::other("the pipe broke"));
+            }
+            let n = self.good.len().min(buffer.len());
+            buffer[..n].copy_from_slice(&self.good[..n]);
+            self.good = &self.good[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_read_error_is_an_error_not_partial_output() {
+        let error = read_all(Broken { good: b"part" }).unwrap_err();
+        assert!(error.contains("the pipe broke"), "{error}");
+        assert_eq!(read_all(&b"whole"[..]), Ok(b"whole".to_vec()));
+    }
+
+    /// A process whose kill succeeds or fails, which records whether it was waited for.
+    struct Fake {
+        kill_fails: bool,
+        waited: bool,
+    }
+
+    impl Killable for Fake {
+        fn kill(&mut self) -> std::io::Result<()> {
+            if self.kill_fails { Err(std::io::Error::other("access is denied")) } else { Ok(()) }
+        }
+
+        fn wait(&mut self) -> std::io::Result<()> {
+            self.waited = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_process_is_waited_for_only_after_it_was_killed() {
+        let mut killed = Fake { kill_fails: false, waited: false };
+        assert_eq!(stopped(&mut killed), "");
+        assert!(killed.waited);
+        // After a failed kill the process may still run: a wait could last forever.
+        let mut alive = Fake { kill_fails: true, waited: false };
+        assert_eq!(stopped(&mut alive), "; it could not be stopped: access is denied");
+        assert!(!alive.waited);
     }
 
     /// The Windows folder of this machine, from the registry. It only reads.

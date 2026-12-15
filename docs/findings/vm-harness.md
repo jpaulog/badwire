@@ -450,9 +450,12 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     the VM whose checkpoint it restored (`--vm-id`, the GUID of `Get-VM`, which the setup check
     reads), and before any test `badwire-vmtests` reads `VirtualMachineId` from
     `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters`, then from `...\Guest\Parameter`
-    (Microsoft's documentation spells the key that way). The first key that holds an ID
-    decides: it must parse as a GUID and equal `--vm-id`, compared as GUIDs (case and braces do
-    not matter). Without `--vm-id`, with neither key, with no ID or a malformed one, with an ID
+    (Microsoft's documentation spells the key that way), but only when the first does not
+    exist or holds no ID. The first key that holds an ID decides: it must parse as a GUID and
+    equal `--vm-id`, compared as GUIDs (case and braces do not matter). A key that exists but
+    cannot be read (a value of another type, access denied, any other error) ends the check:
+    the second spelling is not read, since §12 counts a check that cannot be made as not the
+    test VM. Without `--vm-id`, with neither key, with no ID or a malformed one, with an ID
     that differs, or with a read that fails, the check fails closed: every selected test that
     loads a driver, implemented or not, is `error` with the reason and does not run; tests that
     load none still run. On the harness's side a refused test is a failed entry that no verdict
@@ -470,8 +473,16 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     read the same way, from `SystemRoot` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`,
     must be an absolute drive path whose last folder is `Windows` (no `..`, `.`, empty part,
     `/` or other reserved character), and is read once per process. Waiting for a tool's output
-    now has the same deadline as waiting for it to exit: output that a process it started keeps
-    open past the limit is an error (tier 1 test over a channel; no real grandchild was used).
+    now has a time limit too: the tool's own limit plus 5 s of grace after it exited, so a tool
+    that exits just before its limit is not reported as giving no output; output that a process
+    it started keeps open past that is an error, and so is a read of the output that fails
+    (it is never taken as the whole output). The reader thread is made with
+    `thread::Builder`, so a thread that cannot be made is an error (the tool is killed) rather
+    than a panic; and a tool whose kill fails is not waited for, since that wait could last
+    forever. Tier 1 tests cover the grace (output sent after the limit, within the grace), a
+    read error, and that a process is waited for only after a kill that worked (a fake
+    process); a thread that cannot be made and a kill that fails were not provoked, and no
+    real grandchild was used.
     **In code.** The check returns a proof, `guest::InTestVm`, that has no public constructor.
     A test is run only as a `guest::Admitted`, which only `guest::admit` makes, and only with
     the proof for a test that loads a driver; `dispatch::run`, now in the library, takes an
@@ -499,8 +510,12 @@ All three have `SnapshotType` `Standard`. The VM's own settings read `IsSaved` f
     the row, rather than the row the code: the sender's document is parsed like the others
     (`checks::udp_sender`), and its `packets_sent` must be the 1,000 the row says `udp` sends.
     This is stricter, at no cost, and keeps one rule for every probe run. It passed on the host
-    (loopback) and in the VM, on the two runs at 8a52d2d: their
-    `vm/T-SMOKE-1/loopback-udp-send.json` reads `status` `completed` and `packets_sent` 1000.
+    (loopback) and in the VM. The evidence that `checks::udp_sender` itself ran in the VM is
+    the two runs at 972425b, whose code certainly includes it: both passed T-SMOKE-1, and
+    their `vm/T-SMOKE-1/loopback-udp-send.json` (`2026-12-14T23-51-47Z` and
+    `2026-12-14T23-53-40Z`, read again for this revision) reads `status` `completed` and
+    `packets_sent` 1000. The same file of the runs at 8a52d2d reads the same, but whether that
+    code already judged the document is not what that file shows.
     No tier 1 test fails if the call to `checks::udp_sender` is removed from the loopback part;
     `checks::udp_sender` itself is tested.
 
@@ -618,9 +633,16 @@ Firewall design (the spec is silent):
   `param` or function parameter, a `foreach` variable, `[ref]$v`, a `data` section, or the
   value of `-OutVariable`, `-PipelineVariable`, `-ErrorVariable`, `-WarningVariable` or
   `-InformationVariable` (any prefix, the aliases `ov`, `pv`, `ev`, `wv`, `iv`, a leading
-  `+`); a name there that is not a constant, or any `Set-Variable`/`New-Variable`, makes no
-  variable a VM session. A redirection to a file (`>`, `>>`, `2>`, `*>`) outside such a
-  script block fails it too. The same test requires
+  `+`), or of `Tee-Object -Variable` (`tee`, any prefix); a name there that is not a
+  constant, any `Set-Variable`/`New-Variable` (`sv`, `nv`, `set`), or any string that starts
+  with `Variable:` (a path on the Variable: drive, as `New-Item -Path Variable:\s`,
+  `Copy-Item Variable:\t Variable:\s`, `Set-Item Variable:\s` or `Set-Location Variable:`
+  would use) makes no variable a VM session. The automatic variables `$_`, `$PSItem` and
+  `$input` are never VM sessions. A redirection to a file (`>`, `>>`, `2>`, `*>`) outside such
+  a script block fails it too, and so does any function or filter named `Invoke-Command`,
+  `New-PSSession` or one of the named cmdlets (with or without a scope qualifier, anywhere in
+  the script) and any alias definition at all (`New-Alias`, `Set-Alias`, `Import-Alias` and
+  their aliases; the alias's name is not resolved). The same test requires
   every `New-PSSession` in every action script to carry `-VMId` and no parameter other than
   `-VMId`, `-Credential` and `-ErrorAction` (so no `-ComputerName`, positional or splatted
   argument), and checks that it saw the sessions of `ping`, `prepare` and `collect`. Negative
@@ -630,11 +652,16 @@ Firewall design (the spec is silent):
   session rebound in each of the forms above (the typed, array, `$global:`/`$script:`,
   `param`, `foreach`, `-OutVariable` and `-PipelineVariable` forms were confirmed bypasses of
   the earlier version, and the first of them was seen to pass it before the fix), a good
-  session used as `$global:s`, and a host-level redirection. What it does not check: .NET
-  method calls such as `[IO.File]::Delete(...)` or `$process.Kill()`, which are not cmdlets;
-  a variable set by other means (`$ExecutionContext.SessionState.PSVariable`,
-  `Invoke-Expression`, a splatted `-OutVariable`); abbreviated parameter names of
-  `Invoke-Command` and `New-PSSession`, which simply fail the check; and the host-level
+  session used as `$global:s`, and a host-level redirection. The controls added after 972425b
+  (the `Variable:` paths, `set`, `Tee-Object -Variable`, the automatic variables, and the
+  functions and aliases named like a checked command) were each seen to pass the earlier
+  version, all 25 of them, before the fix. What it does not check: .NET method calls such as
+  `[IO.File]::Delete(...)` or `$process.Kill()`, which are not cmdlets; a variable set by
+  other means (`$ExecutionContext.SessionState.PSVariable`, `Invoke-Expression`, a splatted
+  `-OutVariable` or `-Variable`, a `Variable:` path built at run time); a function or alias
+  made through the `Function:` or `Alias:` drive, a module or a dot-sourced file; abbreviated
+  parameter names of `Invoke-Command` and `New-PSSession`, which simply fail the check; and
+  the host-level
   `Copy-Item` and `New-Item`, which write on the host by design: `collect` copies into the
   run folder, the junction `latest` is made under the results folder, and `prepare`'s
   `Copy-Item -ToSession` writes into the guest from the host.
@@ -698,14 +725,20 @@ Run twice while the user was still setting the VM up; both runs only read.
 
 ### Real runs (14 December 2026)
 
+**Not yet run on the VM:** the changes made after 972425b (the driver guard refusing at once
+when a key cannot be read, the output grace and the kill and reader-thread handling of
+`command.rs`, and the guard test's new rules, a host-side test that changes no action script)
+have passed the tier 1 tests only. The owner's agent runs the smoke suite after these commits.
+
 The smoke suite (`cargo xtask vm-test --suite smoke`) has passed nine times against the real
 VM (two at 74b39d5, one at da4485d, two at 25d7a14, two at 8a52d2d, two at 972425b), and refused once, as
 intended, with the VM off. The VM: Windows build 26300, 16 virtual processors and dynamic
 memory on, hence two setup warnings.
 
-- **Ninth and tenth runs**, at commit 972425b, the branch's final code (the driver guard
-  pinned to the VM's ID, the registry read through `winreg`, `--vm-id`, the new guard-test
-  rules, the `junit.xml` removal), back to back with nothing in between:
+- **Ninth and tenth runs**, at commit 972425b, the last code that ran on the VM: the driver
+  guard pinned to the VM's ID, the registry read through `winreg`, `--vm-id`, the new
+  guard-test rules, the `junit.xml` removal. The commit is as the owner's agent reported it; no
+  file in a run folder records the commit. Back to back with nothing in between:
   `2026-12-14T23-51-47Z` passed in 106 s and `2026-12-14T23-53-40Z` in 100 s; T-SMOKE-1 in
   52.8 s and 52.6 s; guest clock -1 ms and -3 ms (at most 15 ms each with the round trip);
   `"elevated": true` both times, so reading `SystemRoot` from the registry to find
@@ -742,7 +775,8 @@ memory on, hence two setup warnings.
   which changed nothing, and the VM was turned off (`Stop-VM -TurnOff`) and started again
   (`Start-VM`) by hand. Each run restores the checkpoint first, but whether these two count as
   "passes twice in a row" is for the owner to decide.
-- **Seventh and eighth runs**, at commit 8a52d2d, the branch's final code, back to back with
+- **Seventh and eighth runs**, at commit 8a52d2d, then the branch's latest code (972425b came
+  after it and is the last code that ran on the VM), back to back with
   nothing in between: `2026-12-14T23-13-01Z` and `2026-12-14T23-14-41Z`, both passed, in about
   99 s each, T-SMOKE-1 in 52.6 s each, `"elevated": true` both times. This meets "passes twice
   in a row" at 8a52d2d without the question above. On both runs `badwire-vmtests`
@@ -754,7 +788,7 @@ memory on, hence two setup warnings.
 Not exercised by any real run so far: the exit-code rule of decision 15, the reworked
 process-tree kill (no call timed out), the refusal of a changed checkpoint, the collection
 after a quick error, the STALE message, and the results no verdict used. The elevation check
-was exercised on the fourth, sixth, seventh and eighth runs, and passed each time.
+was exercised on the fourth, sixth, seventh, eighth, ninth and tenth runs, and passed each time.
 
 Observed on the seven passing runs (two at 74b39d5, one at da4485d, two at 25d7a14, two at
 8a52d2d), on all seven unless values are given per run. The step details and test times are
@@ -795,10 +829,9 @@ reading and `latest` are as stated in their bullets:
   results folder at `vm/` and not at `vm/results/`.
 - **`latest`** was created as a junction on the first three runs, as they reported; after the
   last run at 25d7a14 it was a junction to `2026-12-14T22-35-15Z` (read afterwards with
-  `Get-Item`). After the eighth run, the last so far, it is a junction to
-  `2026-12-14T23-14-41Z`, that run's folder (read with `Get-ChildItem` when these findings
-  were last revised). Whether the runs in between made a junction or a copy is not recorded on
-  disk.
+  `Get-Item`). After the tenth run, the last so far, it is a junction to
+  `2026-12-14T23-53-40Z`, that run's folder (read with `dir /AL` when these findings were last
+  revised). Whether the runs in between made a junction or a copy is not recorded on disk.
 
 ### Still unverified after the real runs
 
@@ -852,7 +885,9 @@ Not observed on those runs:
    with `elevated`), the §12 catalog as `badwire_vmtests::catalog` (IDs, suites,
    `implemented`, and the public `Entry::loads_driver` and `Entry::parts`), `badwire-vmtests`'s
    command line (now with `--vm-id <guid>`, which the harness always passes), the driver
-   guard's types (`guest::InTestVm`, `guest::Admitted`, `dispatch::report_for`, decision 25)
+   guard's public items (`guest::InTestVm`, `guest::Admitted`, `guest::test_vm`,
+   `guest::admit`, `guest::VmId`, `guest::VM_ID_VALUE`, `guest::DATA_EXCHANGE_KEYS`,
+   `dispatch::report_for`, decision 25)
    and the extra `harness` test case of `junit.xml` (decision 18) are interfaces that later
    tasks and agents will read. They are not on AGENTS.md's list of interfaces to freeze, so
    they are listed here for review.
@@ -881,7 +916,11 @@ Not observed on those runs:
     `--vm-id`), but no driver test exists yet to be admitted; and every
     planned test **defaults to `loads_driver` true**, so whoever implements one decides whether
     to clear it, and a wrong `false` would let that test run anywhere. The guard also does not
-    stop a caller who passes its own machine's ID on purpose.
+    stop a caller who passes its own machine's ID on purpose. Two more points: `winreg` brings
+    unsafe FFI into the dependency graph (the calls into the registry API), though not into
+    `badwire-vmtests`, which keeps `forbid(unsafe_code)`; and the rule that every driver test
+    function takes `&InTestVm` is a documented convention of `dispatch::run`, which nothing
+    enforces, so M0-09's review must check it for each driver test it adds.
 
 Smaller points:
 
