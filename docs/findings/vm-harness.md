@@ -1754,11 +1754,9 @@ points above. Its gaps, and what was done with each.
 
 Not changed, and for the owner:
 
-- **Typed errors.** `AGENTS.md` asks library code for typed errors. The `Host` trait of
-  `badwire-doctor`, `Report::json` and the host helpers return `String` problems, as the
-  `Machine` trait of T-DRV-1 and the helpers did before they moved. They end up as text in a
-  report and nothing matches on them. Should they get an error type now, or when a second
-  caller needs to tell them apart?
+- **Typed errors (changed since, see the seventh part).** `AGENTS.md` asks library code for
+  typed errors. The `Host` trait of `badwire-doctor`, `Report::json` and the host helpers
+  returned `String` problems. They now return typed errors.
 - **The fourth "Done when" item** (`vm-test --filter T-DRV-1` passes) is open: nothing of the
   second slice or of the review fixes has run in the VM.
 
@@ -1783,7 +1781,7 @@ Not changed, and for the owner:
   the one read-only handle of `badwire doctor`.
 - **Section 10.** Not touched; the install-directory control still points at section 3.
 
-## Seventh part: five corrections asked by the owner's coordinator
+## Seventh part: corrections asked by the owner's coordinator
 
 ### The stop script refuses a folder that cannot be one
 
@@ -1845,3 +1843,44 @@ One detail of the collection: when the tests did not start, the `collect` step s
 the files under `vm/` may come from the checkpoint. After a doctor run that is not true of
 `vm/doctor/` (doctor's stderr and exit code, of this run), and the step's detail now says
 so. Those files are not listed under `artefacts`, as before.
+
+### Typed errors in `badwire-doctor`, and for the "clean" rule
+
+`AGENTS.md` asks library code for `Result` with a typed error. `badwire-doctor` returned
+`Result<_, String>` from its `Host` trait, its host helpers and `Report::json`. It now has
+`badwire_doctor::error`, with one documented type per kind of failure, each with `Display`
+and `std::error::Error` and no new dependency:
+
+- `RegistryError`: a key that could not be opened, a value of another type than `REG_SZ`, a
+  value that could not be read, no registry outside Windows. `Read::Failed` and
+  `Presence::Failed` carry it.
+- `CommandError`: an unknown or refused Windows folder, a program that could not be started,
+  that did not exit in time (with why it could not be killed, if it could not), whose wait
+  failed, or whose output could not be read or did not end.
+- `ElevationError`, `ArchitectureError`, `FileError` (the program's folder and the two
+  files), `EventLogError` (the query and the reading of its answer), `PolicyError` (the
+  output of `CiTool.exe`) and `JsonError` (`Report::json`).
+
+`VersionRead::NotLoaded` carries `badwire-divert`'s `LoadError`, and `CiTool::Failed` a
+`CommandError`. A system error (`std::io::Error`, an exit status, the parser's reason) is
+kept as its text inside these types, because they are cloned (the Windows folder is read
+once and its error handed out again) and compared in tests. The messages of a report did
+not change: each `Display` gives the text the `String` held before, and the details of a
+check hold that text. No function of the crate outside its tests returns
+`Result<_, String>` any more.
+
+`badwire_vmtests::doctor::judge` returned `Result<Clean, Vec<String>>`; it now returns
+`Result<Clean, NotClean>`, a documented struct that holds the problems and prints them
+joined with `; `. The `Machine` trait of T-DRV-1 in `badwire-vmtests` keeps its `String`
+problems, which go into the evidence file as text: the typed errors are turned into text
+where that trait's real machine calls the doctor crate. Whether that trait should be typed
+too is open; the task named the doctor crate.
+
+### The doctor library can only query services
+
+`badwire_doctor::host::service::sc_exe` ran `sc.exe` with any arguments, `stop` and
+`delete` included, and `badwire.exe` links that crate. The crate now makes and offers one
+`sc.exe` call: `query(name)`, with the verb fixed. The general runner moved to
+`badwire-vmtests` (`drv::sc_exe`, crate-private), with its test, and calls the doctor
+crate's bounded program runner. That runner, `command::run`, still starts whatever absolute
+path it is given; it is how every helper works, and it is not specific to services.

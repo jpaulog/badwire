@@ -7,7 +7,17 @@ use std::io;
 use badwire_divert::windivert::{FolderError, Sha256Digest};
 
 use super::*;
+use crate::error::RegistryError;
 use crate::report::{CHECK_IDS, Verdict};
+
+/// A program that gave no answer within `seconds` and was killed.
+fn no_answer(program: &str, seconds: u64) -> CommandError {
+    CommandError::TimedOut {
+        program: program.to_owned(),
+        limit: Duration::from_secs(seconds),
+        kill: None,
+    }
+}
 
 /// The folder of the fake program.
 const FOLDER: &str = "C:\\Program Files\\badwire";
@@ -24,20 +34,20 @@ enum Files {
 
 /// A host whose every fact is set by the test, and that records what was asked of it.
 struct Fake {
-    elevated: Result<bool, String>,
-    architecture: Result<String, String>,
-    folder: Result<PathBuf, String>,
+    elevated: Result<bool, ElevationError>,
+    architecture: Result<String, ArchitectureError>,
+    folder: Result<PathBuf, FileError>,
     files: Files,
-    service: Result<Tool, String>,
+    service: Result<Tool, CommandError>,
     version: VersionRead,
     citool: CiTool,
-    events: Result<String, String>,
+    events: Result<String, EventLogError>,
     /// Every call, in order.
     log: Vec<&'static str>,
 }
 
 /// The output of `sc.exe query` for a service in the state `code`.
-fn sc_state(code: u32, name: &str) -> Result<Tool, String> {
+fn sc_state(code: u32, name: &str) -> Result<Tool, CommandError> {
     Ok(Tool {
         exit_code: Some(0),
         output: format!(
@@ -48,7 +58,7 @@ fn sc_state(code: u32, name: &str) -> Result<Tool, String> {
 }
 
 /// The output of `sc.exe query` for a service that does not exist.
-fn sc_missing() -> Result<Tool, String> {
+fn sc_missing() -> Result<Tool, CommandError> {
     Ok(Tool {
         exit_code: Some(1060),
         output: String::from("[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\r\n"),
@@ -63,7 +73,7 @@ const EVALUATION: &str = r#"{"Policies":[
 ]}"#;
 
 /// The events document with `entries` as its events.
-fn events_json(entries: &[Value]) -> Result<String, String> {
+fn events_json(entries: &[Value]) -> Result<String, EventLogError> {
     Ok(json!({ "status": "ok", "detail": null, "events": entries }).to_string())
 }
 
@@ -100,26 +110,28 @@ impl Fake {
 impl Host for Fake {
     type Verified = &'static str;
 
-    fn elevated(&mut self) -> Result<bool, String> {
+    fn elevated(&mut self) -> Result<bool, ElevationError> {
         self.log.push("elevated");
         self.elevated.clone()
     }
 
-    fn native_architecture(&mut self) -> Result<String, String> {
+    fn native_architecture(&mut self) -> Result<String, ArchitectureError> {
         self.log.push("architecture");
         self.architecture.clone()
     }
 
-    fn program_folder(&mut self) -> Result<PathBuf, String> {
+    fn program_folder(&mut self) -> Result<PathBuf, FileError> {
         self.log.push("folder");
         self.folder.clone()
     }
 
-    fn digest(&mut self, path: &Path) -> Result<FileDigest, String> {
+    fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError> {
         self.log.push("digest");
         let library = path.ends_with("WinDivert.dll");
         match self.files {
-            Files::Missing => Err(String::from("The system cannot find the file specified.")),
+            Files::Missing => {
+                Err(FileError::Read(String::from("The system cannot find the file specified.")))
+            }
             Files::WrongHash if library => {
                 Ok(FileDigest { len: 9, sha256: Sha256Digest::of(b"a library") })
             }
@@ -169,7 +181,7 @@ impl Host for Fake {
         Some(WINDIVERT_2_2_2_A.name)
     }
 
-    fn service(&mut self) -> Result<Tool, String> {
+    fn service(&mut self) -> Result<Tool, CommandError> {
         self.log.push("service");
         self.service.clone()
     }
@@ -184,7 +196,7 @@ impl Host for Fake {
         self.citool.clone()
     }
 
-    fn code_integrity_events(&mut self) -> Result<String, String> {
+    fn code_integrity_events(&mut self) -> Result<String, EventLogError> {
         self.log.push("events");
         self.events.clone()
     }
@@ -271,14 +283,21 @@ fn files_that_do_not_verify_fail_and_keep_the_library_from_being_loaded() {
     assert_eq!(library["sha256"], Value::Null);
     assert_eq!(library["pin_matches"], Value::Null);
     assert_eq!(library["signature_valid"], Value::Null);
-    assert!(library["read_problem"].is_string());
+    assert_eq!(library["read_problem"], "The system cannot find the file specified.");
 }
 
 #[test]
 fn a_program_folder_that_cannot_be_found_is_an_error_and_nothing_is_verified() {
-    let mut host = Fake { folder: Err(String::from("no path")), ..Fake::healthy() };
+    let folder = Err(FileError::NoFolder(PathBuf::from("badwire.exe")));
+    let mut host = Fake { folder, ..Fake::healthy() };
     let report = run(&mut host);
-    assert_eq!(status_of(&report, DRIVER_FILES), Status::Error);
+    let files = report.check(DRIVER_FILES).unwrap();
+    assert_eq!(files.status, Status::Error);
+    assert_eq!(
+        files.message,
+        "the folder of the program could not be found: badwire.exe has no folder"
+    );
+    assert_eq!(files.details["problem"], "badwire.exe has no folder");
     assert!(!host.called("verify") && !host.called("digest"), "{:?}", host.log);
     assert_eq!(report.verdict, Verdict::Error);
     assert_eq!(report.verdict.exit_code(), 3);
@@ -314,9 +333,18 @@ fn another_architecture_fails_too_and_one_that_cannot_be_read_does_not_stop_doct
     // Lower case is the same architecture.
     let report = run(&mut Fake { architecture: Ok(String::from("amd64")), ..Fake::healthy() });
     assert_eq!(status_of(&report, ARCHITECTURE), Status::Ok);
-    let mut host = Fake { architecture: Err(String::from("denied")), ..Fake::healthy() };
+    let denied = RegistryError::Open { key: String::from("K"), error: String::from("denied") };
+    let architecture = Err(ArchitectureError::Registry(denied));
+    let mut host = Fake { architecture, ..Fake::healthy() };
     let report = run(&mut host);
-    assert_eq!(status_of(&report, ARCHITECTURE), Status::Error);
+    let check = report.check(ARCHITECTURE).unwrap();
+    assert_eq!(check.status, Status::Error);
+    assert_eq!(
+        check.message,
+        "the machine's native architecture could not be read: HKLM\\K could not be opened: \
+         denied"
+    );
+    assert_eq!(check.details["problem"], "HKLM\\K could not be opened: denied");
     assert_eq!(status_of(&report, DRIVER_FILES), Status::Ok);
     assert_eq!(report.verdict, Verdict::Error);
 }
@@ -358,12 +386,19 @@ fn without_elevation_doctor_fails_and_still_reports_what_it_can_read() {
 #[test]
 fn elevation_that_cannot_be_read_is_an_error_and_counts_as_not_elevated() {
     let mut host = Fake {
-        elevated: Err(String::from("whoami gave no answer")),
+        elevated: Err(ElevationError::Command(no_answer("whoami.exe", 30))),
         service: sc_state(4, "RUNNING"),
         ..Fake::healthy()
     };
     let report = run(&mut host);
-    assert_eq!(status_of(&report, ELEVATION), Status::Error);
+    let elevation = report.check(ELEVATION).unwrap();
+    assert_eq!(elevation.status, Status::Error);
+    assert_eq!(
+        elevation.message,
+        "whether the process runs elevated could not be read: whoami.exe gave no answer within \
+         30 s"
+    );
+    assert_eq!(elevation.details["problem"], "whoami.exe gave no answer within 30 s");
     assert!(!host.called("citool") && !host.called("open"), "{:?}", host.log);
     assert_eq!(status_of(&report, DRIVER_POLICY), Status::Skipped);
     assert_eq!(status_of(&report, LOADED_DRIVER), Status::Skipped);
@@ -418,7 +453,7 @@ fn only_a_running_service_is_ever_opened() {
     ] {
         cases.push(sc_state(code, name));
     }
-    cases.push(Err(String::from("sc.exe gave no answer within 10 s")));
+    cases.push(Err(no_answer("sc.exe", 10)));
     cases.push(Ok(Tool { exit_code: Some(5), output: String::from("Access is denied.") }));
     cases.push(Ok(Tool { exit_code: Some(0), output: String::from("no state here") }));
     cases.push(Ok(Tool { exit_code: None, output: String::new() }));
@@ -447,7 +482,7 @@ fn a_registered_service_that_does_not_run_is_a_warning() {
 #[test]
 fn a_service_state_that_cannot_be_read_is_an_error_never_not_loaded() {
     for service in [
-        Err(String::from("sc.exe gave no answer within 10 s")),
+        Err(no_answer("sc.exe", 10)),
         Ok(Tool { exit_code: Some(5), output: String::from("Access is denied.") }),
         Ok(Tool { exit_code: Some(0), output: String::from("no state here") }),
     ] {
@@ -457,6 +492,16 @@ fn a_service_state_that_cannot_be_read_is_an_error_never_not_loaded() {
         assert_eq!(loaded.status, Status::Error, "{}", loaded.message);
         assert_eq!(loaded.details["state"], "unknown");
     }
+    // The typed error is worded into the message and kept as text in the details.
+    let mut host = Fake { service: Err(no_answer("sc.exe", 10)), ..Fake::healthy() };
+    let report = run(&mut host);
+    let loaded = report.check(LOADED_DRIVER).unwrap();
+    assert_eq!(
+        loaded.message,
+        "whether a WinDivert driver is loaded could not be read (sc.exe gave no answer within \
+         10 s); nothing was opened"
+    );
+    assert_eq!(loaded.details["service"]["problem"], "sc.exe gave no answer within 10 s");
 }
 
 #[test]
@@ -509,7 +554,14 @@ fn a_loaded_driver_that_the_library_cannot_use_is_the_warning_for_another_versio
 #[test]
 fn a_failed_load_open_read_or_close_is_an_error_with_its_code() {
     let cases = [
-        (VersionRead::NotLoaded(String::from("refused")), "could not be loaded", false),
+        (
+            VersionRead::NotLoaded(LoadError::Symbol {
+                name: "WinDivertOpen",
+                error: Win32Error::new(127),
+            }),
+            "could not be loaded: GetProcAddress(WinDivertOpen) failed: ",
+            false,
+        ),
         (VersionRead::OpenFailed(Win32Error::new(87)), "could not be opened", false),
         (
             VersionRead::Opened { major: Err(Win32Error::new(6)), minor: Ok(2), close: Ok(()) },
@@ -659,7 +711,7 @@ fn a_citool_that_fails_or_is_missing_never_gives_a_mode() {
     let unknown = listing(&[policy(ENFORCE, json!(1), json!(true))]);
     let cases = [
         (CiTool::Missing(String::from("C:\\Windows\\System32\\CiTool.exe")), Status::Skipped),
-        (CiTool::Failed(String::from("CiTool.exe gave no answer within 60 s")), Status::Error),
+        (CiTool::Failed(no_answer("CiTool.exe", 60)), Status::Error),
         (CiTool::Ran { exit_code: Some(5), stdout: String::new() }, Status::Error),
         (CiTool::Ran { exit_code: None, stdout: EVALUATION.to_owned() }, Status::Error),
         (CiTool::Ran { exit_code: Some(0), stdout: String::from("Access denied") }, Status::Error),
@@ -743,7 +795,7 @@ fn a_log_that_could_not_be_read_never_looks_like_no_events() {
     let no_rights = json!({ "status": "no_rights", "detail": "denied", "events": [] }).to_string();
     let failed = json!({ "status": "error", "detail": "the log is corrupt", "events": [] });
     let cases = [
-        (Err(String::from("powershell.exe gave no answer within 60 s")), Status::Error),
+        (Err(EventLogError::Command(no_answer("powershell.exe", 60))), Status::Error),
         (Ok(String::from("not json")), Status::Error),
         (Ok(String::from("{}")), Status::Error),
         (Ok(json!({ "status": "ok" }).to_string()), Status::Error),

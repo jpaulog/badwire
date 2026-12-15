@@ -9,6 +9,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::JsonError;
+
 /// Version of the document.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -176,8 +178,8 @@ impl Report {
     }
 
     /// The document as indented JSON, as `badwire doctor --json` prints it.
-    pub fn json(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(self).map_err(|error| error.to_string())
+    pub fn json(&self) -> Result<String, JsonError> {
+        serde_json::to_string_pretty(self).map_err(|error| JsonError { reason: error.to_string() })
     }
 
     /// The document as text for a person: one line per check, then the verdict.

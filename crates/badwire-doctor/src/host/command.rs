@@ -15,15 +15,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::registry::{self, Read};
+use crate::error::CommandError;
 
 /// The key that holds the Windows folder as `SystemRoot`.
-const CURRENT_VERSION: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+pub(crate) const CURRENT_VERSION: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
 /// `text` as the Windows folder, if it is an absolute drive path (`X:\...`) whose last folder is
 /// `Windows`, in any case, with no empty, `.` or `..` part and none of `/ : * ? " < > |` or a
 /// control character after the drive; otherwise why not.
-pub fn checked_windows_folder(text: &str) -> Result<PathBuf, String> {
-    let refused = || Err(format!("the Windows folder {text:?} is not an absolute path to Windows"));
+pub fn checked_windows_folder(text: &str) -> Result<PathBuf, CommandError> {
+    let refused = || Err(CommandError::WindowsFolder(text.to_owned()));
     let mut chars = text.chars();
     let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.next() == Some(':')
@@ -46,21 +47,19 @@ pub fn checked_windows_folder(text: &str) -> Result<PathBuf, String> {
 }
 
 /// The Windows folder, read from the registry the first time and kept.
-fn windows_folder() -> Result<&'static Path, String> {
-    static FOLDER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+fn windows_folder() -> Result<&'static Path, CommandError> {
+    static FOLDER: OnceLock<Result<PathBuf, CommandError>> = OnceLock::new();
     let folder = FOLDER.get_or_init(|| match registry::hklm_sz(CURRENT_VERSION, "SystemRoot") {
         Read::Text(text) => checked_windows_folder(&text),
-        Read::NoKey | Read::NoValue => Err(format!(
-            "HKLM\\{CURRENT_VERSION} holds no SystemRoot: the Windows folder is unknown"
-        )),
-        Read::Failed(why) => Err(format!("the Windows folder is unknown: {why}")),
+        Read::NoKey | Read::NoValue => Err(CommandError::NoSystemRoot),
+        Read::Failed(why) => Err(CommandError::Registry(why)),
     });
     folder.as_deref().map_err(Clone::clone)
 }
 
 /// The absolute path of `program` under `System32` of the Windows folder that the registry
 /// names. Whether the file exists is not looked at.
-pub fn system32(program: &str) -> Result<PathBuf, String> {
+pub fn system32(program: &str) -> Result<PathBuf, CommandError> {
     Ok(windows_folder()?.join("System32").join(program))
 }
 
@@ -69,7 +68,7 @@ pub fn run_system32(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> Result<(ExitStatus, Vec<u8>), String> {
+) -> Result<(ExitStatus, Vec<u8>), CommandError> {
     run(&system32(program)?, args, timeout)
 }
 
@@ -81,7 +80,11 @@ pub fn run_system32(
 ///
 /// `path` is given to the system as it is: pass an absolute path, so that nothing is looked for
 /// in the current directory or on `PATH`.
-pub fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<(ExitStatus, Vec<u8>), String> {
+pub fn run(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>), CommandError> {
     let program = path
         .file_name()
         .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
@@ -92,7 +95,10 @@ pub fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<(ExitStatus,
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("could not start {}: {error}", path.display()))?;
+        .map_err(|error| CommandError::Start {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        })?;
     let deadline = Instant::now() + timeout;
     // The output is read on a thread, so a full pipe cannot stall the wait below, and comes back
     // over a channel, so that waiting for it has a time limit too.
@@ -102,10 +108,11 @@ pub fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<(ExitStatus,
             let _ = sender.send(read_all(stdout));
         });
         if let Err(error) = reader {
-            let stopped = stopped(&mut child);
-            return Err(format!(
-                "could not start a thread to read the output of {program}: {error}{stopped}"
-            ));
+            return Err(CommandError::Reader {
+                program: program.to_owned(),
+                error: error.to_string(),
+                kill: stopped(&mut child),
+            });
         }
     }
     let status = loop {
@@ -113,15 +120,18 @@ pub fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<(ExitStatus,
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
-                let stopped = stopped(&mut child);
-                return Err(format!(
-                    "{program} gave no answer within {} s{stopped}",
-                    timeout.as_secs()
-                ));
+                return Err(CommandError::TimedOut {
+                    program: program.to_owned(),
+                    limit: timeout,
+                    kill: stopped(&mut child),
+                });
             }
             Err(error) => {
-                let stopped = stopped(&mut child);
-                return Err(format!("waiting for {program}: {error}{stopped}"));
+                return Err(CommandError::Wait {
+                    program: program.to_owned(),
+                    error: error.to_string(),
+                    kill: stopped(&mut child),
+                });
             }
         }
     };
@@ -156,9 +166,9 @@ fn output_deadline(deadline: Instant) -> Instant {
 }
 
 /// Everything `source` gives until it ends; a read error is an error, never partial output.
-fn read_all(mut source: impl io::Read) -> Result<Vec<u8>, String> {
+fn read_all(mut source: impl io::Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    source.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    source.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -189,12 +199,10 @@ fn stop(child: &mut impl Killable) -> io::Result<()> {
     Ok(())
 }
 
-/// [`stop`], as the end of an error message: empty when it worked, otherwise why not.
-fn stopped(child: &mut impl Killable) -> String {
-    match stop(child) {
-        Ok(()) => String::new(),
-        Err(error) => format!("; it could not be stopped: {error}"),
-    }
+/// [`stop`], for the error that reports the program: `None` when it worked, otherwise why
+/// not.
+fn stopped(child: &mut impl Killable) -> Option<String> {
+    stop(child).err().map(|error| error.to_string())
 }
 
 /// The output that the reader thread sends on `output`, waited for until `until`; `limit` is
@@ -203,21 +211,17 @@ fn stopped(child: &mut impl Killable) -> String {
 /// be read, that is an error. The thread is left behind in the first case; it ends when the
 /// pipe closes.
 fn output_by(
-    output: &Receiver<Result<Vec<u8>, String>>,
+    output: &Receiver<io::Result<Vec<u8>>>,
     until: Instant,
     program: &str,
     limit: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CommandError> {
+    let program = program.to_owned();
     match output.recv_timeout(until.saturating_duration_since(Instant::now())) {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(why)) => Err(format!("the output of {program} could not be read: {why}")),
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "{program} exited, but its output did not end within {} s",
-            limit.as_secs()
-        )),
-        Err(RecvTimeoutError::Disconnected) => {
-            Err(format!("the output of {program} could not be read"))
-        }
+        Ok(Err(why)) => Err(CommandError::Output { program, error: Some(why.to_string()) }),
+        Err(RecvTimeoutError::Timeout) => Err(CommandError::OutputTimedOut { program, limit }),
+        Err(RecvTimeoutError::Disconnected) => Err(CommandError::Output { program, error: None }),
     }
 }
 
@@ -250,8 +254,16 @@ mod tests {
             "1:\\Windows",
             "%SystemRoot%",
         ] {
-            assert!(checked_windows_folder(bad).is_err(), "{bad:?}");
+            assert_eq!(
+                checked_windows_folder(bad),
+                Err(CommandError::WindowsFolder(bad.to_owned())),
+                "{bad:?}"
+            );
         }
+        assert_eq!(
+            checked_windows_folder("C:\\Temp").unwrap_err().to_string(),
+            "the Windows folder \"C:\\\\Temp\" is not an absolute path to Windows"
+        );
     }
 
     #[test]
@@ -273,21 +285,24 @@ mod tests {
     fn output_that_does_not_end_by_the_deadline_is_an_error() {
         let limit = Duration::from_millis(50);
         // The sender is held and sends nothing, as a pipe that a grandchild keeps open.
-        let (sender, output) = mpsc::channel::<Result<Vec<u8>, String>>();
+        let (sender, output) = mpsc::channel::<io::Result<Vec<u8>>>();
         let started = Instant::now();
         let error = output_by(&output, started + limit, "x.exe", limit).unwrap_err();
-        assert!(error.starts_with("x.exe exited, but its output did not end"), "{error}");
+        assert_eq!(error, CommandError::OutputTimedOut { program: String::from("x.exe"), limit });
+        assert_eq!(error.to_string(), "x.exe exited, but its output did not end within 0 s");
         assert!(started.elapsed() >= limit);
         // Sent in time: taken.
         sender.send(Ok(b"out".to_vec())).unwrap();
         assert_eq!(output_by(&output, Instant::now() + limit, "x.exe", limit), Ok(b"out".to_vec()));
         // A read that failed: an error, not the part read before it.
-        sender.send(Err(String::from("the pipe broke"))).unwrap();
+        sender.send(Err(io::Error::other("the pipe broke"))).unwrap();
         let error = output_by(&output, Instant::now() + limit, "x.exe", limit).unwrap_err();
-        assert_eq!(error, "the output of x.exe could not be read: the pipe broke");
+        assert_eq!(error.to_string(), "the output of x.exe could not be read: the pipe broke");
         // A reader that ended without sending: an error, not empty output.
         drop(sender);
-        assert!(output_by(&output, Instant::now() + limit, "x.exe", limit).is_err());
+        let error = output_by(&output, Instant::now() + limit, "x.exe", limit).unwrap_err();
+        assert_eq!(error, CommandError::Output { program: String::from("x.exe"), error: None });
+        assert_eq!(error.to_string(), "the output of x.exe could not be read");
     }
 
     /// A program that exits just before its time limit still has its output taken when the
@@ -296,7 +311,7 @@ mod tests {
     fn the_output_may_end_shortly_after_the_time_limit() {
         let deadline = Instant::now();
         assert!(output_deadline(deadline) >= deadline + OUTPUT_GRACE);
-        let (sender, output) = mpsc::channel::<Result<Vec<u8>, String>>();
+        let (sender, output) = mpsc::channel::<io::Result<Vec<u8>>>();
         let late = thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
             sender.send(Ok(b"late".to_vec())).unwrap();
@@ -329,8 +344,8 @@ mod tests {
     #[test]
     fn a_read_error_is_an_error_not_partial_output() {
         let error = read_all(Broken { good: b"part" }).unwrap_err();
-        assert!(error.contains("the pipe broke"), "{error}");
-        assert_eq!(read_all(&b"whole"[..]), Ok(b"whole".to_vec()));
+        assert!(error.to_string().contains("the pipe broke"), "{error}");
+        assert_eq!(read_all(&b"whole"[..]).unwrap(), b"whole".to_vec());
     }
 
     /// A process whose kill succeeds or fails, which records whether it was waited for.
@@ -353,12 +368,23 @@ mod tests {
     #[test]
     fn a_process_is_waited_for_only_after_it_was_killed() {
         let mut killed = Fake { kill_fails: false, waited: false };
-        assert_eq!(stopped(&mut killed), "");
+        assert_eq!(stopped(&mut killed), None);
         assert!(killed.waited);
-        // After a failed kill the process may still run: a wait could last forever.
+        // After a failed kill the process may still run: a wait could last forever. The error
+        // that reports the program says so.
         let mut alive = Fake { kill_fails: true, waited: false };
-        assert_eq!(stopped(&mut alive), "; it could not be stopped: access is denied");
+        let kill = stopped(&mut alive);
+        assert_eq!(kill.as_deref(), Some("access is denied"));
         assert!(!alive.waited);
+        let error = CommandError::TimedOut {
+            program: String::from("x.exe"),
+            limit: Duration::from_secs(60),
+            kill,
+        };
+        assert_eq!(
+            error.to_string(),
+            "x.exe gave no answer within 60 s; it could not be stopped: access is denied"
+        );
     }
 
     /// The Windows folder of this machine, from the registry. It only reads.

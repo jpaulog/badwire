@@ -70,7 +70,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
 /// What `doctor` prints for `report`, and the exit code of its verdict.
 #[cfg(windows)]
 fn printed(report: &badwire_doctor::report::Report, json: bool) -> Result<(String, u8), String> {
-    let text = if json { format!("{}\n", report.json()?) } else { report.text() };
+    let text = if json {
+        format!("{}\n", report.json().map_err(|error| error.to_string())?)
+    } else {
+        report.text()
+    };
     Ok((text, report.verdict.exit_code()))
 }
 

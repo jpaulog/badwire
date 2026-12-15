@@ -7,6 +7,7 @@
 //!   with a fake.
 //! - [`host`]: the queries: a program run by absolute path with a time limit, the registry,
 //!   elevation, a service's state, the native architecture, an event log.
+//! - [`error`]: why a query failed or its answer could not be read, as typed errors.
 //! - [`run`]: the checks on this machine. Windows only.
 //!
 //! # What doctor does to the machine
@@ -22,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checks;
+pub mod error;
 pub mod host;
 pub mod report;
 

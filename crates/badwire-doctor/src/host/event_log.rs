@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use super::command::{run_system32, text};
+use crate::error::EventLogError;
 
 /// Windows PowerShell 5.1, which every supported Windows includes, under `System32`.
 pub const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
@@ -32,14 +33,12 @@ fn plain_log_name(log: &str) -> bool {
 ///
 /// It holds no double quote, so it is passed to `powershell.exe -Command` as one argument
 /// without further escaping.
-pub fn script(log: &str, ids: &[u64], limit: u32) -> Result<String, String> {
+pub fn script(log: &str, ids: &[u64], limit: u32) -> Result<String, EventLogError> {
     if !plain_log_name(log) {
-        return Err(format!(
-            "the log name {log:?} holds a character that is not passed to PowerShell"
-        ));
+        return Err(EventLogError::LogName(log.to_owned()));
     }
     if ids.is_empty() {
-        return Err(String::from("no event ID was given"));
+        return Err(EventLogError::NoEventId);
     }
     let ids: Vec<String> = ids.iter().map(|id| format!("EventID={id}")).collect();
     Ok(format!(
@@ -77,12 +76,12 @@ pub fn script(log: &str, ids: &[u64], limit: u32) -> Result<String, String> {
 }
 
 /// Runs [`script`] and returns what it printed. It only reads the log.
-pub fn query(log: &str, ids: &[u64], limit: u32) -> Result<String, String> {
+pub fn query(log: &str, ids: &[u64], limit: u32) -> Result<String, EventLogError> {
     let script = script(log, ids, limit)?;
     let arguments = ["-NoProfile", "-NonInteractive", "-Command", script.as_str()];
     let (status, bytes) = run_system32(POWERSHELL, &arguments, QUERY_TIMEOUT)?;
     if !status.success() {
-        return Err(format!("powershell.exe exited with {status}"));
+        return Err(EventLogError::Exit(status.to_string()));
     }
     Ok(text(&bytes))
 }
@@ -112,9 +111,13 @@ mod tests {
     #[test]
     fn a_log_name_that_could_leave_its_quotes_is_refused() {
         for bad in ["", "x'; Remove-Item y; '", "a\"b", "a$b", "a`b", "a;b", "a\nb", "a(b)"] {
-            assert!(script(bad, &[1], 1).is_err(), "{bad:?}");
+            assert_eq!(script(bad, &[1], 1), Err(EventLogError::LogName(bad.to_owned())));
         }
-        assert!(script(LOG, &[], 1).is_err());
+        assert_eq!(
+            script("a;b", &[1], 1).unwrap_err().to_string(),
+            "the log name \"a;b\" holds a character that is not passed to PowerShell"
+        );
+        assert_eq!(script(LOG, &[], 1), Err(EventLogError::NoEventId));
         assert!(script("Application", &[1], 1).is_ok());
     }
 

@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use super::command::run_system32;
+use crate::error::CommandError;
 
 /// The name WinDivert gives its driver service.
 pub const WINDIVERT_SERVICE: &str = "WinDivert";
@@ -58,7 +59,7 @@ pub fn service_state(output: &str) -> Option<(u32, &'static str)> {
 /// The state of the service named `name`, read with `sc.exe query` from `System32`, with a
 /// time limit of [`SC_TIMEOUT`]. It changes nothing: the verb is fixed, and `name` is passed
 /// as the one argument after it, so no value of it makes `sc.exe` do anything but query.
-pub fn query(name: &str) -> Result<Tool, String> {
+pub fn query(name: &str) -> Result<Tool, CommandError> {
     let (status, bytes) = run_system32("sc.exe", &["query", name], SC_TIMEOUT)?;
     // The output is in the console's code page; the state names and numbers are ASCII.
     Ok(Tool { exit_code: status.code(), output: String::from_utf8_lossy(&bytes).into_owned() })

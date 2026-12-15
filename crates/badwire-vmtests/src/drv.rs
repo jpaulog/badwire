@@ -865,15 +865,15 @@ fn doctor_during<M: Machine>(
                     found.summary = Some(clean.summary);
                     evidence.warnings.extend(clean.warnings);
                 }
-                Err(problems) => {
+                Err(not_clean) => {
                     verdict.add(
                         TestResult::Failed,
                         format!(
-                            "`badwire doctor`, run while the handle was open, is not clean: {}",
-                            problems.join("; ")
+                            "`badwire doctor`, run while the handle was open, is not clean: \
+                             {not_clean}"
                         ),
                     );
-                    found.problems = problems;
+                    found.problems = not_clean.problems;
                 }
             }
         }
@@ -1045,7 +1045,9 @@ pub(crate) fn key_state(delete_flag: Presence) -> KeyState {
             KeyState { exists: Some(true), delete_flag: Some(false), problem: None }
         }
         Presence::Value => KeyState { exists: Some(true), delete_flag: Some(true), problem: None },
-        Presence::Failed(why) => KeyState { exists: None, delete_flag: None, problem: Some(why) },
+        Presence::Failed(why) => {
+            KeyState { exists: None, delete_flag: None, problem: Some(why.to_string()) }
+        }
     }
 }
 
@@ -1096,7 +1098,8 @@ pub(crate) fn signers_script(folder: &Path) -> Result<String, String> {
 /// service. T-DRV-1 removes its driver service with it; `badwire doctor`, whose library offers
 /// only the query, cannot.
 pub(crate) fn sc_exe(args: &[&str]) -> Result<Tool, String> {
-    let (status, bytes) = run_system32("sc.exe", args, SC_TIMEOUT)?;
+    let (status, bytes) =
+        run_system32("sc.exe", args, SC_TIMEOUT).map_err(|error| error.to_string())?;
     // The output is in the console's code page; the state names and numbers are ASCII.
     Ok(Tool { exit_code: status.code(), output: String::from_utf8_lossy(&bytes).into_owned() })
 }
@@ -1106,7 +1109,8 @@ pub(crate) fn sc_exe(args: &[&str]) -> Result<Tool, String> {
 pub(crate) fn collect_signers(folder: &Path) -> Result<serde_json::Value, String> {
     let script = signers_script(folder)?;
     let arguments = ["-NoProfile", "-NonInteractive", "-Command", script.as_str()];
-    let (status, bytes) = run_system32(POWERSHELL, &arguments, SIGNERS_TIMEOUT)?;
+    let (status, bytes) =
+        run_system32(POWERSHELL, &arguments, SIGNERS_TIMEOUT).map_err(|error| error.to_string())?;
     if !status.success() {
         return Err(format!("powershell.exe exited with {status}"));
     }

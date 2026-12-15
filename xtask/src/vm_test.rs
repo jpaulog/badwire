@@ -876,10 +876,10 @@ impl Run<'_> {
                 self.step(name, since, StepResult::Ok, detail);
                 part(TestResult::Passed, clean.summary, vec![file])
             }
-            Err(problems) => {
+            Err(not_clean) => {
                 let detail = format!(
                     "badwire doctor is not clean (saved as {file}; it {exited}): {}; {stderr}",
-                    scrub(&problems.join("; "))
+                    scrub(&not_clean.to_string())
                 );
                 failed(self, TestResult::Failed, detail, vec![file])
             }

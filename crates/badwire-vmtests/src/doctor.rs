@@ -21,6 +21,8 @@
 //! are all `ok` in doctor. A mode that could not be read is `error` or `skipped`, and so not
 //! clean.
 
+use std::fmt;
+
 use badwire_doctor::checks::EXPECTED_VERSION;
 use badwire_doctor::report::{
     CHECK_IDS, CODE_INTEGRITY_EVENTS, COMMAND, DRIVER_POLICY, LOADED_DRIVER, Report,
@@ -68,19 +70,44 @@ pub struct Clean {
     pub warnings: Vec<String>,
 }
 
+/// Why a report of `badwire doctor` is not clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotClean {
+    /// Every reason, in the order of the checks. At least one.
+    pub problems: Vec<String>,
+}
+
+impl NotClean {
+    /// A report that is not clean for one reason.
+    fn because(problem: String) -> Self {
+        Self { problems: vec![problem] }
+    }
+}
+
+impl fmt::Display for NotClean {
+    /// The reasons, joined with `; `.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.problems.join("; "))
+    }
+}
+
+impl std::error::Error for NotClean {}
+
 /// Judges `text`, what `badwire doctor --json` printed at `moment`. A report that is not clean
 /// gives every reason why, in the order of the checks.
-pub fn judge(text: &str, moment: Moment) -> Result<Clean, Vec<String>> {
+pub fn judge(text: &str, moment: Moment) -> Result<Clean, NotClean> {
     let text = text.trim_start_matches('\u{feff}').trim();
     let report: Report = serde_json::from_str(text).map_err(|error| {
-        vec![format!("what `badwire doctor --json` printed is not its JSON document: {error}")]
+        NotClean::because(format!(
+            "what `badwire doctor --json` printed is not its JSON document: {error}"
+        ))
     })?;
     let mut problems = Vec::new();
     if report.schema_version != SCHEMA_VERSION {
-        return Err(vec![format!(
+        return Err(NotClean::because(format!(
             "the doctor report has schema_version {}, and this harness reads {SCHEMA_VERSION}",
             report.schema_version
-        )]);
+        )));
     }
     if report.tool != TOOL || report.command != COMMAND {
         problems.push(format!(
@@ -159,7 +186,7 @@ pub fn judge(text: &str, moment: Moment) -> Result<Clean, Vec<String>> {
         }
     }
     if !problems.is_empty() {
-        return Err(problems);
+        return Err(NotClean { problems });
     }
     let mode = report
         .check(DRIVER_POLICY)
@@ -181,6 +208,9 @@ mod tests {
 
     use badwire_divert::windivert::{FileDigest, VerifyError, WINDIVERT_2_2_2_A, Win32Error};
     use badwire_doctor::checks::{self, CiTool, Host, VersionRead};
+    use badwire_doctor::error::{
+        ArchitectureError, CommandError, ElevationError, EventLogError, FileError,
+    };
     use badwire_doctor::host::service::Tool;
     use badwire_doctor::report::{
         ARCHITECTURE, Check, DRIVER_FILES, ELEVATION, Report, SCHEMA_VERSION,
@@ -254,7 +284,7 @@ mod tests {
         }
         for status in [Status::Skipped, Status::Error] {
             let unread = with(report(not_installed()), DRIVER_POLICY, status, "not read");
-            let problems = judge(&text(&unread), Moment::Before).unwrap_err();
+            let problems = judge(&text(&unread), Moment::Before).unwrap_err().problems;
             assert_eq!(problems, [format!("driver_policy is {}: not read", status.name())]);
         }
     }
@@ -264,7 +294,7 @@ mod tests {
         for id in CHECK_IDS {
             for status in [Status::Fail, Status::Error, Status::Skipped] {
                 let report = with(report(not_installed()), id, status, "why");
-                let problems = judge(&text(&report), Moment::After).unwrap_err();
+                let problems = judge(&text(&report), Moment::After).unwrap_err().problems;
                 assert!(
                     problems.contains(&format!("{id} is {}: why", status.name())),
                     "{problems:?}"
@@ -286,7 +316,7 @@ mod tests {
         // Any other warning, such as a driver of another version or a stopped service.
         for id in [ELEVATION, ARCHITECTURE, DRIVER_FILES, LOADED_DRIVER, DRIVER_POLICY] {
             let report = with(report(not_installed()), id, Status::Warning, "w");
-            let problems = judge(&text(&report), Moment::Before).unwrap_err();
+            let problems = judge(&text(&report), Moment::Before).unwrap_err().problems;
             assert!(problems.contains(&format!("{id} is warning: w")), "{problems:?}");
         }
     }
@@ -297,14 +327,14 @@ mod tests {
             let mut left = report(not_installed());
             left.checks[3].details = json!({ "state": state, "opened": false });
             for moment in [Moment::Before, Moment::After] {
-                let problems = judge(&text(&left), moment).unwrap_err();
+                let problems = judge(&text(&left), moment).unwrap_err().problems;
                 assert_eq!(problems.len(), 1, "{problems:?}");
                 assert!(problems[0].contains(&format!("reports the state {state}")));
                 assert!(problems[0].starts_with(moment.name()), "{problems:?}");
             }
         }
         // A driver that runs and answers is not clean before or after either.
-        let problems = judge(&text(&report(running(2, 2))), Moment::After).unwrap_err();
+        let problems = judge(&text(&report(running(2, 2))), Moment::After).unwrap_err().problems;
         assert!(problems[0].contains("reports the state running (opened: true)"), "{problems:?}");
         // Details without a state say nothing.
         let mut silent = report(not_installed());
@@ -323,7 +353,8 @@ mod tests {
         let mut open = running(2, 2);
         open["closed"] = json!(false);
         for details in [not_installed(), running(2, 0), running(1, 2), unread, open] {
-            let problems = judge(&text(&report(details.clone())), Moment::During).unwrap_err();
+            let problems =
+                judge(&text(&report(details.clone())), Moment::During).unwrap_err().problems;
             assert_eq!(problems.len(), 1, "{details}: {problems:?}");
             assert!(problems[0].contains("must run and report version 2.2"), "{problems:?}");
         }
@@ -332,12 +363,12 @@ mod tests {
     #[test]
     fn a_document_that_is_not_the_report_is_not_clean() {
         for bad in ["", "not json", "{}", "[]", "{\"schema_version\":1}"] {
-            let problems = judge(bad, Moment::Before).unwrap_err();
+            let problems = judge(bad, Moment::Before).unwrap_err().problems;
             assert!(problems[0].contains("is not its JSON document"), "{bad:?}: {problems:?}");
         }
         let mut newer = report(not_installed());
         newer.schema_version = SCHEMA_VERSION + 1;
-        let problems = judge(&text(&newer), Moment::Before).unwrap_err();
+        let problems = judge(&text(&newer), Moment::Before).unwrap_err().problems;
         assert!(problems[0].contains("schema_version 2"), "{problems:?}");
         let mut other = report(not_installed());
         other.command = String::from("status");
@@ -348,18 +379,21 @@ mod tests {
     fn a_missing_or_repeated_check_and_a_verdict_that_disagrees_are_not_clean() {
         let mut missing = report(not_installed());
         missing.checks.remove(4);
-        let problems = judge(&text(&missing), Moment::Before).unwrap_err();
+        let problems = judge(&text(&missing), Moment::Before).unwrap_err().problems;
         assert_eq!(problems, ["the check driver_policy is missing"]);
         let mut twice = report(not_installed());
         twice.checks.push(twice.checks[0].clone());
-        let problems = judge(&text(&twice), Moment::Before).unwrap_err();
+        let problems = judge(&text(&twice), Moment::Before).unwrap_err().problems;
         assert_eq!(problems, ["the check elevation is listed 2 times"]);
         // No checks at all: every one is missing, and nothing is taken as clean.
         let empty = Report::new(Vec::new());
-        assert_eq!(judge(&text(&empty), Moment::Before).unwrap_err().len(), CHECK_IDS.len());
+        assert_eq!(
+            judge(&text(&empty), Moment::Before).unwrap_err().problems.len(),
+            CHECK_IDS.len()
+        );
         let mut lying = with(report(not_installed()), DRIVER_FILES, Status::Fail, "f");
         lying.verdict = Verdict::Ok;
-        let problems = judge(&text(&lying), Moment::Before).unwrap_err();
+        let problems = judge(&text(&lying), Moment::Before).unwrap_err().problems;
         assert!(problems[0].contains("the verdict ok is not the one the checks give, fail"));
     }
 
@@ -376,19 +410,19 @@ mod tests {
     impl Host for Machine {
         type Verified = ();
 
-        fn elevated(&mut self) -> Result<bool, String> {
+        fn elevated(&mut self) -> Result<bool, ElevationError> {
             Ok(true)
         }
 
-        fn native_architecture(&mut self) -> Result<String, String> {
+        fn native_architecture(&mut self) -> Result<String, ArchitectureError> {
             Ok(String::from("AMD64"))
         }
 
-        fn program_folder(&mut self) -> Result<PathBuf, String> {
+        fn program_folder(&mut self) -> Result<PathBuf, FileError> {
             Ok(PathBuf::from("C:\\badwire-test\\bin"))
         }
 
-        fn digest(&mut self, path: &Path) -> Result<FileDigest, String> {
+        fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError> {
             let sha256 = if path.ends_with("WinDivert.dll") {
                 WINDIVERT_2_2_2_A.dll
             } else {
@@ -409,7 +443,7 @@ mod tests {
             Some(WINDIVERT_2_2_2_A.name)
         }
 
-        fn service(&mut self) -> Result<Tool, String> {
+        fn service(&mut self) -> Result<Tool, CommandError> {
             Ok(if self.running {
                 Tool { exit_code: Some(0), output: String::from("STATE : 4  RUNNING") }
             } else {
@@ -437,7 +471,7 @@ mod tests {
             CiTool::Ran { exit_code: Some(0), stdout: policies.to_string() }
         }
 
-        fn code_integrity_events(&mut self) -> Result<String, String> {
+        fn code_integrity_events(&mut self) -> Result<String, EventLogError> {
             Ok(json!({ "status": "ok", "detail": null, "events": self.events }).to_string())
         }
     }
@@ -469,7 +503,7 @@ mod tests {
             events: json!([]),
         }));
         for moment in [Moment::Before, Moment::During, Moment::After] {
-            let problems = judge(&stopping, moment).unwrap_err();
+            let problems = judge(&stopping, moment).unwrap_err().problems;
             assert!(problems.iter().any(|p| p.contains("stopped_before_open")), "{problems:?}");
         }
         // A driver of another version is a warning of doctor, and not clean.

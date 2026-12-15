@@ -11,6 +11,7 @@ use std::io;
 use std::path::PathBuf;
 
 use badwire_divert::windivert::{FolderError, Sha256Digest};
+use badwire_doctor::error::RegistryError;
 use badwire_doctor::host::service::STATES;
 use badwire_doctor::report::{self as doctor_report, Check as DoctorCheck, Report, Status};
 use serde_json::{Value, json};
@@ -1557,9 +1558,19 @@ fn the_registry_answer_becomes_the_state_of_the_key() {
     assert_eq!((there.exists, there.delete_flag), (Some(true), Some(false)));
     let marked = key_state(Presence::Value);
     assert_eq!((marked.exists, marked.delete_flag), (Some(true), Some(true)));
-    let unknown = key_state(Presence::Failed(String::from("access denied")));
+    let denied = RegistryError::Open {
+        key: SERVICE_KEY.to_owned(),
+        error: String::from("Access is denied."),
+    };
+    let unknown = key_state(Presence::Failed(denied));
     assert_eq!((unknown.exists, unknown.delete_flag), (None, None));
-    assert_eq!(unknown.problem.as_deref(), Some("access denied"));
+    assert_eq!(
+        unknown.problem.as_deref(),
+        Some(
+            "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WinDivert could not be opened: Access is \
+             denied."
+        )
+    );
 }
 
 #[test]

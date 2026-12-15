@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use super::command::run_system32;
+use crate::error::ElevationError;
 
 /// The relative ID of the High mandatory level, the lowest that counts as elevated.
 pub const HIGH_INTEGRITY_RID: u32 = 12_288;
@@ -20,37 +21,35 @@ pub const WHOAMI_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Reads the integrity level from the output of `whoami /groups /fo csv /nh` and says whether
 /// it is High or above. An output without exactly one mandatory label is an error.
-pub fn elevated_from_groups(output: &str) -> Result<bool, String> {
+pub fn elevated_from_groups(output: &str) -> Result<bool, ElevationError> {
     let mut levels = Vec::new();
     for line in output.lines() {
         for field in line.split(',') {
             let field = field.trim().trim_matches('"');
             if let Some(rid) = field.strip_prefix("S-1-16-") {
-                let rid: u32 = rid
-                    .parse()
-                    .map_err(|_| format!("whoami listed the integrity SID {field:?}"))?;
+                let rid: u32 = rid.parse().map_err(|_| ElevationError::Sid(field.to_owned()))?;
                 levels.push(rid);
             }
         }
     }
     match levels.as_slice() {
         [rid] => Ok(*rid >= HIGH_INTEGRITY_RID),
-        [] => Err(String::from("whoami /groups listed no integrity level (S-1-16-*)")),
-        _ => Err(format!("whoami /groups listed {} integrity levels", levels.len())),
+        [] => Err(ElevationError::NoLevel),
+        _ => Err(ElevationError::Levels(levels.len())),
     }
 }
 
 /// Whether this process runs elevated: it runs `whoami /groups /fo csv /nh` from `System32`, by
 /// absolute path under the Windows folder that the registry names (never `%SystemRoot%` from
 /// the environment, see [`super::command`]), and reads its integrity level. Only on Windows.
-pub fn elevated() -> Result<bool, String> {
+pub fn elevated() -> Result<bool, ElevationError> {
     if !cfg!(windows) {
-        return Err(String::from("elevation is read on Windows only"));
+        return Err(ElevationError::NotWindows);
     }
     let (status, bytes) =
         run_system32("whoami.exe", &["/groups", "/fo", "csv", "/nh"], WHOAMI_TIMEOUT)?;
     if !status.success() {
-        return Err(format!("whoami /groups exited with {status}"));
+        return Err(ElevationError::Exit(status.to_string()));
     }
     // The output is in the console's code page; the SIDs are ASCII in every one of them.
     elevated_from_groups(&String::from_utf8_lossy(&bytes))
@@ -79,13 +78,16 @@ mod tests {
 
     #[test]
     fn output_without_one_clear_level_is_an_error() {
-        assert!(elevated_from_groups("").is_err());
-        assert!(
-            elevated_from_groups("\"Everyone\",\"Well-known group\",\"S-1-1-0\",\"\"").is_err()
+        assert_eq!(elevated_from_groups(""), Err(ElevationError::NoLevel));
+        assert_eq!(
+            elevated_from_groups("\"Everyone\",\"Well-known group\",\"S-1-1-0\",\"\""),
+            Err(ElevationError::NoLevel)
         );
-        assert!(elevated_from_groups("\"x\",\"Label\",\"S-1-16-high\",\"\"").is_err());
+        let odd = elevated_from_groups("\"x\",\"Label\",\"S-1-16-high\",\"\"").unwrap_err();
+        assert_eq!(odd, ElevationError::Sid(String::from("S-1-16-high")));
+        assert_eq!(odd.to_string(), "whoami listed the integrity SID \"S-1-16-high\"");
         let twice = format!("{ELEVATED}\"x\",\"Label\",\"S-1-16-8192\",\"\"\r\n");
-        assert!(elevated_from_groups(&twice).is_err());
+        assert_eq!(elevated_from_groups(&twice), Err(ElevationError::Levels(2)));
     }
 
     /// Runs the real `whoami.exe`; it reads only this process's own token.

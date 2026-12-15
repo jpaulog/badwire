@@ -4,6 +4,8 @@
 //! keeps `forbid(unsafe_code)`; the unsafe calls into the registry API are `winreg`'s.
 //! Nothing here writes to the registry.
 
+use crate::error::RegistryError;
+
 /// What reading one value gave. Outside Windows only [`Read::Failed`] is made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Read {
@@ -14,7 +16,7 @@ pub enum Read {
     /// The value's text, a `REG_SZ` without its trailing NULs.
     Text(String),
     /// The value is of another type, or the key or value could not be read: why.
-    Failed(String),
+    Failed(RegistryError),
 }
 
 /// Reads the `REG_SZ` value `value` of `HKLM\<key>`. Only `REG_SZ` is taken: a `REG_EXPAND_SZ`
@@ -30,22 +32,33 @@ pub fn hklm_sz(key: &str, value: &str) -> Read {
     let opened = match hklm.open_subkey_with_flags(key, KEY_QUERY_VALUE | KEY_WOW64_64KEY) {
         Ok(opened) => opened,
         Err(error) if error.kind() == ErrorKind::NotFound => return Read::NoKey,
-        Err(error) => return Read::Failed(format!("HKLM\\{key} could not be opened: {error}")),
+        Err(error) => {
+            return Read::Failed(RegistryError::Open {
+                key: key.to_owned(),
+                error: error.to_string(),
+            });
+        }
     };
     match opened.get_raw_value(value) {
         Ok(raw) if raw.vtype == RegType::REG_SZ => Read::Text(utf16_text(&raw.bytes)),
-        Ok(raw) => {
-            Read::Failed(format!("HKLM\\{key} holds {value} as {:?}, not REG_SZ", raw.vtype))
-        }
+        Ok(raw) => Read::Failed(RegistryError::NotText {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            found: format!("{:?}", raw.vtype),
+        }),
         Err(error) if error.kind() == ErrorKind::NotFound => Read::NoValue,
-        Err(error) => Read::Failed(format!("{value} in HKLM\\{key} could not be read: {error}")),
+        Err(error) => Read::Failed(RegistryError::Read {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            error: error.to_string(),
+        }),
     }
 }
 
 /// Outside Windows there is no registry.
 #[cfg(not(windows))]
 pub fn hklm_sz(_key: &str, _value: &str) -> Read {
-    Read::Failed(String::from("the registry exists on Windows only"))
+    Read::Failed(RegistryError::NotWindows)
 }
 
 /// Whether a key and one of its values exist. Outside Windows only [`Presence::Failed`] is
@@ -59,7 +72,7 @@ pub enum Presence {
     /// The key holds the value, of whatever type.
     Value,
     /// The key or the value could not be read: why.
-    Failed(String),
+    Failed(RegistryError),
 }
 
 /// Reads whether `HKLM\<key>` exists and holds a value named `value`, of any type, in the
@@ -76,22 +89,27 @@ pub fn hklm_presence(key: &str, value: &str) -> Presence {
         Ok(opened) => opened,
         Err(error) if error.kind() == ErrorKind::NotFound => return Presence::NoKey,
         Err(error) => {
-            return Presence::Failed(format!("HKLM\\{key} could not be opened: {error}"));
+            return Presence::Failed(RegistryError::Open {
+                key: key.to_owned(),
+                error: error.to_string(),
+            });
         }
     };
     match opened.get_raw_value(value) {
         Ok(_) => Presence::Value,
         Err(error) if error.kind() == ErrorKind::NotFound => Presence::NoValue,
-        Err(error) => {
-            Presence::Failed(format!("{value} in HKLM\\{key} could not be read: {error}"))
-        }
+        Err(error) => Presence::Failed(RegistryError::Read {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            error: error.to_string(),
+        }),
     }
 }
 
 /// Outside Windows there is no registry, and only a test asks.
 #[cfg(not(windows))]
 pub fn hklm_presence(_key: &str, _value: &str) -> Presence {
-    Presence::Failed(String::from("the registry exists on Windows only"))
+    Presence::Failed(RegistryError::NotWindows)
 }
 
 /// The text of `REG_SZ` data: UTF-16 little-endian, read without `unsafe`, with its trailing
@@ -127,8 +145,11 @@ mod tests {
         }
         assert_eq!(hklm_sz(key, "NoSuchValueOfBadwire"), Read::NoValue);
         assert_eq!(hklm_sz("SOFTWARE\\NoSuchKeyOfBadwire", "x"), Read::NoKey);
-        // A REG_DWORD is not taken.
-        assert!(matches!(hklm_sz(key, "CurrentMajorVersionNumber"), Read::Failed(_)));
+        // A REG_DWORD is not taken, and the error names the type it found.
+        match hklm_sz(key, "CurrentMajorVersionNumber") {
+            Read::Failed(RegistryError::NotText { found, .. }) => assert_eq!(found, "REG_DWORD"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Reads whether keys and values every Windows has, or does not have, exist. It only reads.
@@ -149,6 +170,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn there_is_no_registry_outside_windows() {
-        assert!(matches!(hklm_presence("SOFTWARE", "x"), Presence::Failed(_)));
+        assert_eq!(hklm_presence("SOFTWARE", "x"), Presence::Failed(RegistryError::NotWindows));
+        assert_eq!(hklm_sz("SOFTWARE", "x"), Read::Failed(RegistryError::NotWindows));
     }
 }

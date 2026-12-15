@@ -19,10 +19,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use badwire_divert::windivert::{
-    DriverFile, FileDigest, VerifyError, WINDIVERT_2_2_2_A, Win32Error,
+    DriverFile, FileDigest, LoadError, VerifyError, WINDIVERT_2_2_2_A, Win32Error,
 };
 use serde_json::{Map, Value, json};
 
+use crate::error::{
+    ArchitectureError, CommandError, ElevationError, EventLogError, FileError, PolicyError,
+};
 use crate::host::command::OUTPUT_GRACE;
 use crate::host::elevation::WHOAMI_TIMEOUT;
 use crate::host::event_log::QUERY_TIMEOUT;
@@ -77,7 +80,7 @@ pub const EVENT_LIMIT: u32 = 512;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionRead {
     /// `WinDivert.dll` was not loaded: why.
-    NotLoaded(String),
+    NotLoaded(LoadError),
     /// The handle did not open. [`Win32Error::SERVICE_DOES_NOT_EXIST`] means that no driver
     /// was loaded any more, and that the open installed none; the service may still be
     /// registered.
@@ -106,7 +109,7 @@ pub enum CiTool {
         stdout: String,
     },
     /// It could not be run, or did not end in time: why.
-    Failed(String),
+    Failed(CommandError),
 }
 
 /// Everything doctor reads from the machine. The real one is in `real.rs`.
@@ -115,13 +118,13 @@ pub trait Host {
     type Verified;
 
     /// Whether the process is elevated.
-    fn elevated(&mut self) -> Result<bool, String>;
+    fn elevated(&mut self) -> Result<bool, ElevationError>;
     /// The machine's native architecture as Windows names it: `AMD64`, `ARM64` or `x86`.
-    fn native_architecture(&mut self) -> Result<String, String>;
+    fn native_architecture(&mut self) -> Result<String, ArchitectureError>;
     /// The folder of the running program, where the product ships the WinDivert files.
-    fn program_folder(&mut self) -> Result<PathBuf, String>;
+    fn program_folder(&mut self) -> Result<PathBuf, FileError>;
     /// The length and SHA-256 of the file at `path`.
-    fn digest(&mut self, path: &Path) -> Result<FileDigest, String>;
+    fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError>;
     /// What `WinVerifyTrust` says of the file at `path`.
     fn authenticode(&mut self, path: &Path) -> Result<(), Win32Error>;
     /// The verification of `badwire-divert` with its default pins. It only reads the files.
@@ -129,7 +132,7 @@ pub trait Host {
     /// The pinned release the verified files are.
     fn release(&self, verified: &Self::Verified) -> Option<&'static str>;
     /// `sc.exe query WinDivert`, which only reads.
-    fn service(&mut self) -> Result<Tool, String>;
+    fn service(&mut self) -> Result<Tool, CommandError>;
     /// Loads the verified `WinDivert.dll`, opens a handle on the NETWORK layer with the filter
     /// `false` and the flags SNIFF and NO_INSTALL, reads both version parameters and closes
     /// the handle. With NO_INSTALL the open fails when no driver is loaded; it never installs
@@ -140,7 +143,7 @@ pub trait Host {
     fn citool(&mut self) -> CiTool;
     /// The newest [`EVENT_LIMIT`] events 3076 and 3077 of [`CODE_INTEGRITY_LOG`], as the JSON
     /// document [`events`] reads.
-    fn code_integrity_events(&mut self) -> Result<String, String>;
+    fn code_integrity_events(&mut self) -> Result<String, EventLogError>;
 }
 
 /// Runs every check on `host` and returns the document.
@@ -206,7 +209,7 @@ fn elevation<H: Host>(host: &mut H) -> (Check, Option<bool>) {
                 ELEVATION,
                 Status::Error,
                 format!("whether the process runs elevated could not be read: {problem}"),
-                json!({ "elevated": null, "problem": problem }),
+                json!({ "elevated": null, "problem": problem.to_string() }),
             ),
             None,
         ),
@@ -222,7 +225,11 @@ fn architecture<H: Host>(host: &mut H) -> Check {
                 ARCHITECTURE,
                 Status::Error,
                 format!("the machine's native architecture could not be read: {problem}"),
-                json!({ "native": null, "supported": SUPPORTED_ARCHITECTURE, "problem": problem }),
+                json!({
+                    "native": null,
+                    "supported": SUPPORTED_ARCHITECTURE,
+                    "problem": problem.to_string(),
+                }),
             );
         }
     };
@@ -254,7 +261,7 @@ fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
                 DRIVER_FILES,
                 Status::Error,
                 format!("the folder of the program could not be found: {problem}"),
-                json!({ "folder": null, "verified": false, "problem": problem }),
+                json!({ "folder": null, "verified": false, "problem": problem.to_string() }),
             );
             return (check, None);
         }
@@ -276,7 +283,7 @@ fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
             "sha256": digest.as_ref().ok().map(|digest| digest.sha256.to_string()),
             "pinned_sha256": pinned.to_string(),
             "pin_matches": digest.as_ref().ok().map(|digest| digest.sha256 == pinned),
-            "read_problem": digest.as_ref().err(),
+            "read_problem": digest.as_ref().err().map(ToString::to_string),
             "signature_valid": trust.map(|trust| trust.is_ok()),
             "signature_status": trust.and_then(Result::err).map(error_info),
         }));
@@ -342,7 +349,7 @@ fn loaded_driver<H: Host>(
         "exit_code": queried.as_ref().ok().and_then(|tool| tool.exit_code),
         "state_code": state.map(|(code, _)| code),
         "state": state.map(|(_, name)| name),
-        "problem": queried.as_ref().err(),
+        "problem": queried.as_ref().err().map(ToString::to_string),
     });
     let details = |state: &str, opened: bool, more: Value| {
         let mut details = json!({
@@ -389,7 +396,7 @@ fn loaded_driver<H: Host>(
     };
     if !running {
         let why = match &queried {
-            Err(problem) => problem.clone(),
+            Err(problem) => problem.to_string(),
             Ok(tool) => format!(
                 "sc.exe query exited with {} and named no state",
                 tool.exit_code
@@ -434,7 +441,7 @@ fn loaded_driver<H: Host>(
                 "a WinDivert driver is loaded; its version was not read, because WinDivert.dll \
                  could not be loaded: {problem}"
             ),
-            details("running", false, json!({ "load_problem": problem })),
+            details("running", false, json!({ "load_problem": problem.to_string() })),
         ),
         // The refused open says that no driver is loaded now. It does not say that the
         // service is gone too: a driver that stopped can leave it registered. So this is
@@ -633,20 +640,15 @@ fn flag(value: Option<&Value>) -> Option<bool> {
 /// and authorized is enforcement; otherwise the audit policy enforced and authorized is
 /// evaluation; otherwise neither is in force. Output of another shape is an error, never
 /// "neither".
-pub fn policy_mode(stdout: &str) -> Result<PolicyRead, String> {
+pub fn policy_mode(stdout: &str) -> Result<PolicyRead, PolicyError> {
     let text = stdout.trim_start_matches('\u{feff}').trim();
-    let document: Value = serde_json::from_str(text)
-        .map_err(|error| format!("the output of CiTool.exe is not JSON: {error}"))?;
-    let policies = document
-        .get("Policies")
-        .and_then(Value::as_array)
-        .ok_or("the output of CiTool.exe has no Policies list")?;
+    let document: Value =
+        serde_json::from_str(text).map_err(|error| PolicyError::NotJson(error.to_string()))?;
+    let policies =
+        document.get("Policies").and_then(Value::as_array).ok_or(PolicyError::NoPolicies)?;
     let id_of = |policy: &Value| policy.get("PolicyID").and_then(Value::as_str).map(plain_id);
     if !policies.iter().any(|policy| id_of(policy).is_some()) {
-        return Err(String::from(
-            "the Policies list of CiTool.exe holds no policy with a PolicyID, so the mode \
-             cannot be read",
-        ));
+        return Err(PolicyError::NoPolicyId);
     }
     let state = |id: &str| {
         let found = policies.iter().find(|policy| id_of(policy).as_deref() == Some(id));
@@ -721,7 +723,7 @@ fn driver_policy<H: Host>(host: &mut H, elevated: Option<bool>) -> Check {
                 DRIVER_POLICY,
                 Status::Error,
                 format!("the Windows Driver Policy mode could not be read: {problem}"),
-                unread(json!({ "problem": problem })),
+                unread(json!({ "problem": problem.to_string() })),
             );
         }
         CiTool::Ran { exit_code, stdout } => (exit_code, stdout),
@@ -744,7 +746,7 @@ fn driver_policy<H: Host>(host: &mut H, elevated: Option<bool>) -> Check {
                 DRIVER_POLICY,
                 Status::Error,
                 format!("the Windows Driver Policy mode could not be read: {problem}"),
-                unread(json!({ "exit_code": exit_code, "problem": problem })),
+                unread(json!({ "exit_code": exit_code, "problem": problem.to_string() })),
             );
         }
     };
@@ -819,31 +821,28 @@ pub enum EventsRead {
 /// Reads the document of [`Host::code_integrity_events`]: `{"status": "ok" | "no_rights" |
 /// "error", "detail": ..., "events": [{"id": ..., "time": ..., "record_id": ..., "data":
 /// {...}}]}`. A document of another shape is an error, never an empty list.
-pub fn events(text: &str) -> Result<EventsRead, String> {
+pub fn events(text: &str) -> Result<EventsRead, EventLogError> {
     let text = text.trim_start_matches('\u{feff}').trim();
-    let document: Value = serde_json::from_str(text)
-        .map_err(|error| format!("the answer of the event log query is not JSON: {error}"))?;
+    let document: Value =
+        serde_json::from_str(text).map_err(|error| EventLogError::NotJson(error.to_string()))?;
     let detail =
         || document.get("detail").and_then(Value::as_str).unwrap_or("no reason given").to_owned();
     match document.get("status").and_then(Value::as_str) {
         Some("ok") => {}
         Some("no_rights") => return Ok(EventsRead::NoRights(detail())),
         Some(_) => return Ok(EventsRead::Failed(detail())),
-        None => return Err(String::from("the answer of the event log query has no status")),
+        None => return Err(EventLogError::NoStatus),
     }
-    let listed = document
-        .get("events")
-        .and_then(Value::as_array)
-        .ok_or("the answer of the event log query has no events list")?;
+    let listed = document.get("events").and_then(Value::as_array).ok_or(EventLogError::NoEvents)?;
     let mut found = Vec::new();
     for entry in listed {
-        let id = entry.get("id").and_then(Value::as_u64).ok_or("an event has no numeric id")?;
+        let id = entry.get("id").and_then(Value::as_u64).ok_or(EventLogError::EventId)?;
         let time =
-            entry.get("time").and_then(Value::as_str).ok_or("an event has no time")?.to_owned();
+            entry.get("time").and_then(Value::as_str).ok_or(EventLogError::EventTime)?.to_owned();
         let data = match entry.get("data") {
             Some(Value::Object(data)) => data.clone(),
             Some(Value::Null) | None => Map::new(),
-            Some(_) => return Err(String::from("an event's data is not an object")),
+            Some(_) => return Err(EventLogError::EventData),
         };
         let record_id = entry.get("record_id").and_then(Value::as_u64);
         found.push(Event { id, time, record_id, data });
@@ -869,11 +868,16 @@ fn code_integrity_events<H: Host>(host: &mut H, elevated: Option<bool>) -> Check
         }
         details
     };
-    let read = host.code_integrity_events().and_then(|text| events(&text));
+    // A query that could not be run, and an answer that is not its document, are a log that
+    // could not be read.
+    let read = match host.code_integrity_events().and_then(|text| events(&text)) {
+        Ok(read) => read,
+        Err(why) => EventsRead::Failed(why.to_string()),
+    };
     let found = match read {
-        Ok(EventsRead::Events(found)) => found,
+        EventsRead::Events(found) => found,
         // Without elevation a log that may not be read is what is expected; with it, it is not.
-        Ok(EventsRead::NoRights(why)) if elevated != Some(true) => {
+        EventsRead::NoRights(why) if elevated != Some(true) => {
             return Check::new(
                 CODE_INTEGRITY_EVENTS,
                 Status::Skipped,
@@ -884,7 +888,7 @@ fn code_integrity_events<H: Host>(host: &mut H, elevated: Option<bool>) -> Check
                 unread(json!({ "problem": why })),
             );
         }
-        Ok(EventsRead::NoRights(why) | EventsRead::Failed(why)) | Err(why) => {
+        EventsRead::NoRights(why) | EventsRead::Failed(why) => {
             return Check::new(
                 CODE_INTEGRITY_EVENTS,
                 Status::Error,

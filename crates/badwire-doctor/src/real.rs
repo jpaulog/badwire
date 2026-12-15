@@ -18,6 +18,7 @@ use crate::checks::CITOOL_TIMEOUT;
 use crate::checks::{
     CODE_INTEGRITY_LOG, CiTool, EVENT_AUDITED, EVENT_BLOCKED, EVENT_LIMIT, Host, VersionRead,
 };
+use crate::error::{ArchitectureError, CommandError, ElevationError, EventLogError, FileError};
 use crate::host::service::{self, Tool, WINDIVERT_SERVICE};
 use crate::host::{architecture, command, elevation, event_log};
 
@@ -30,24 +31,25 @@ pub(crate) struct Windows;
 impl Host for Windows {
     type Verified = Verified;
 
-    fn elevated(&mut self) -> Result<bool, String> {
+    fn elevated(&mut self) -> Result<bool, ElevationError> {
         elevation::elevated()
     }
 
-    fn native_architecture(&mut self) -> Result<String, String> {
+    fn native_architecture(&mut self) -> Result<String, ArchitectureError> {
         architecture::native()
     }
 
-    fn program_folder(&mut self) -> Result<PathBuf, String> {
-        let program = std::env::current_exe().map_err(|error| error.to_string())?;
-        program
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| format!("{} has no folder", program.display()))
+    fn program_folder(&mut self) -> Result<PathBuf, FileError> {
+        let program =
+            std::env::current_exe().map_err(|error| FileError::Program(error.to_string()))?;
+        match program.parent() {
+            Some(folder) => Ok(folder.to_path_buf()),
+            None => Err(FileError::NoFolder(program)),
+        }
     }
 
-    fn digest(&mut self, path: &Path) -> Result<FileDigest, String> {
-        windivert::sha256_file(path).map_err(|error| error.to_string())
+    fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError> {
+        windivert::sha256_file(path).map_err(|error| FileError::Read(error.to_string()))
     }
 
     fn authenticode(&mut self, path: &Path) -> Result<(), Win32Error> {
@@ -62,7 +64,7 @@ impl Host for Windows {
         verified.release()
     }
 
-    fn service(&mut self) -> Result<Tool, String> {
+    fn service(&mut self) -> Result<Tool, CommandError> {
         service::query(WINDIVERT_SERVICE)
     }
 
@@ -79,7 +81,7 @@ impl Host for Windows {
         let loaded = WinDivert::load(verified);
         let library = match loaded {
             Ok(library) => library,
-            Err(error) => return VersionRead::NotLoaded(error.to_string()),
+            Err(error) => return VersionRead::NotLoaded(error),
         };
         // SNIFF with a filter that matches nothing: the handle gets no packet and diverts
         // none. `open_existing` adds NO_INSTALL: without a loaded driver the open fails.
@@ -109,7 +111,7 @@ impl Host for Windows {
         }
     }
 
-    fn code_integrity_events(&mut self) -> Result<String, String> {
+    fn code_integrity_events(&mut self) -> Result<String, EventLogError> {
         event_log::query(CODE_INTEGRITY_LOG, &[EVENT_AUDITED, EVENT_BLOCKED], EVENT_LIMIT)
     }
 }

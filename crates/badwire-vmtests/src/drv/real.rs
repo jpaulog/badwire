@@ -87,7 +87,8 @@ impl Machine for Windows {
     }
 
     fn doctor(&mut self, program: &Path) -> Result<Tool, String> {
-        let (status, bytes) = command::run(program, &["doctor", "--json"], DOCTOR_TIMEOUT)?;
+        let (status, bytes) = command::run(program, &["doctor", "--json"], DOCTOR_TIMEOUT)
+            .map_err(|error| error.to_string())?;
         Ok(Tool { exit_code: status.code(), output: command::text(&bytes) })
     }
 
