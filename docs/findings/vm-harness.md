@@ -2844,7 +2844,8 @@ Decisions where the spec and the task were silent:
   not name the variant. A message that `badwire-vmtests` wrote starts with `variant run of`
   and is in both. A message the harness writes for a test that did not run or left no
   result (`not run: ...`) has no such start: it is never a pass, and `summary.json` beside
-  it has the key and the warning.
+  it has the key and the warning. (The second round below changed both: `junit.xml` names
+  the variant in the test case's name, and such a message starts with the words too.)
 - **`latest` shows a variant run** like any other. Whoever reads `latest/summary.json` for
   T-DRV-1 must read `variant`: the result of a variant run says nothing of the shipped
   release. Not making `latest` for a variant run was considered and not done: the task did
@@ -2902,14 +2903,16 @@ No variant run was made. Nothing below is known:
   `badwire doctor` report before and after the tests and stops before any test when the
   first is not clean: that does not hold for a variant run, and section 12 now says so. By
   `AGENTS.md`'s own rule the spec wins and the conflict is reported here. The task did not
-  edit `AGENTS.md`; that is the owner's to do.
+  edit `AGENTS.md`; that is the owner's to do. (Commit `7b113c7` edited it after this was
+  written: the fourth round below lists the edit for the owner.)
 - **A variant run loads a driver without a doctor report before it** (above), in the test
   VM only.
 - **The spec**: section 3 (the binding bullet and the verification bullet) and section 12
   (One command, Runs with a driver test, Payload, Doctor, T-DRV-1, the new Variant runs,
   `summary.json`, Selection). The catalog row of T-DRV-1 is unchanged.
 - **`driver-policy.md`** records the four archives without saying who downloaded or
-  approved them: the task was not told.
+  approved them: the task was not told. (It says both since commit `a028682`: "Who did
+  what, for the four archives".)
 
 ### What the review of this part changed, and what it left
 
@@ -3021,7 +3024,8 @@ For the owner, added by this round to the list above:
 
 ### Third round: the Rust review of `6b4a762..7b113c7`, and two more runs
 
-The review found nothing that had to be fixed first, and four small points. Three are fixed:
+The review found nothing that had to be fixed first, and four small points. Three are
+fixed, the second of them with the tests it asked for, in the first three bullets:
 
 - **An evidence file that cannot be opened** was reported as "there is no such file"
   whatever the error was. `read_variant_evidence` now says that only when the file is not
@@ -3030,8 +3034,10 @@ The review found nothing that had to be fixed first, and four small points. Thre
 - **The release name from the guest's evidence had no length limit** in the message, which
   goes whole into `summary.json` and `junit.xml`; the evidence file may hold 16 MiB. The
   message now shows at most 80 characters of it, after the control characters are removed.
-- **Two cases had no test:** an evidence file over the size limit, and one that is not
-  UTF-8. Both are an error, and both now have a test, with the fake runner only.
+  That limits the name only: what `badwire-vmtests` reported is still appended whole, as
+  the message of a test is in every run.
+- **Two cases of that reading had no test:** an evidence file over the size limit, and one
+  that is not UTF-8. Both are an error, and both now have a test, with the fake runner only.
 - **`driver-policy.md` did not say** that nobody has confirmed the header's hash
   independently, although the SAFETY comment of `WinDivert::load` cites that paragraph for
   it. The paragraph says so now. `sys.rs` is unchanged by this round.
@@ -3049,4 +3055,50 @@ the branch whose safe load knows five releases; and the 2.2.0-B variant passed a
 time. In that run the harness read `vm/T-DRV-1/evidence.json`, found the release the test
 verified equal to the one the variant stands for, and wrote the test case to `junit.xml`
 as `T-DRV-1 (variant WinDivert-2.2.0-B)`. So the evidence check and the mark have each run
-once on the real VM, on their passing path. Their failing paths have not.
+once on the real VM, on their passing path, at `7b113c7`. Their failing paths have not.
+Commit `bb374c1` came after those runs and changed the text of the check's errors; no run
+on the VM was made at it or after it.
+
+### Fourth round: the spec review of the whole branch
+
+The `reviewer` subagent read `bf45014..8ca7ac4` against the prompt of M0-01, sections 3, 10
+and 12 and `AGENTS.md`. It found no safety regression in the code: the default pins and
+`PinPolicy::default()` are unchanged, only T-DRV-1's variant run pins `KNOWN_RELEASES`, the
+proof of the test VM is still required, and section 10 is not weakened. Its findings are
+about the record and about how a variant run can be read. This round changes text only.
+
+Corrected in place, with a note at each: the three statements of the twelfth part that
+later commits made untrue (harness messages and `junit.xml`, the edit of `AGENTS.md`, who
+downloaded the archives), and in `driver-policy.md` the status at its head, the run counts
+above its table and the time the second policy report waits (15 seconds, not half a
+minute).
+
+For the owner, added by this round:
+
+- **This work is outside the files M0-01 names.** Its prompt says to change nothing outside
+  `spikes/driver-probe/` and `docs/findings/`. The branch changes `badwire-divert`,
+  `badwire-vmtests`, `xtask`, `xtask.toml`, the spec and `AGENTS.md`. The owner's answer
+  quoted in `driver-policy.md` approved downloading the four archives and running T-DRV-1
+  with each in the VM; it did not name these changes. They were made because `AGENTS.md`
+  allows a driver run only through `cargo xtask vm-test`, which could not load another
+  release. Whether that was the right way to fill the rows is the owner's to say.
+- **`AGENTS.md` was edited** in commit `7b113c7` and in this round: the command
+  `cargo xtask vm-test --filter T-DRV-1 --variant <name>`, a bullet on `--variant`, and
+  `variant` in the list of `summary.json`'s keys. The bullet now also says that a
+  `summary.json` whose `variant` is set does not show that T-DRV-1 passed. Before this
+  round only the spec said so, and item 4 of the definition of done reads `summary.json`.
+- **A variant run still looks like T-DRV-1 in three places:** `filter` and `tests[].id` in
+  `summary.json` are `T-DRV-1`, `results.json` has no mark, and `latest` points at the run.
+  The `variant` key, the warning, the message and the `junit.xml` name are what tell it
+  apart. Whether that is enough, or a variant run should carry another test ID, is open.
+- **Two public signatures of `badwire-vmtests` changed**, besides the new items listed
+  above: `drv::t_drv_1` takes `variant`, and `dispatch::Context` has the field `variant`.
+- **The independent confirmation of the header's hash is a condition for merging**, not
+  only an open point: the safe load of four releases rests on it.
+- **M0-01 is not done by this branch.** Its "Done when" asks for a go or no-go, and
+  `driver-policy.md` still concludes neither: every enforcement row is not run.
+
+In the spec, section 12 (Variant runs) now says three things the code already did: the
+verdict in `summary.json` is the entry of `results.json` except for the check of the
+release; the error for evidence that is no variant run's names no verified release; and the
+message shows at most 80 characters of a release name from the evidence.

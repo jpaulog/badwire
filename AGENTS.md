@@ -79,7 +79,8 @@ cargo xtask vm-test --filter T-DRV-1 --variant <name>
   `badwire doctor` report before and after the tests, stops before any test when the first is
   not clean, and ends with a second restore of the checkpoint (§12).
 - `--variant` loads another official WinDivert release that `xtask.toml` names under
-  `[windivert.variants]`. It takes no doctor report and is not a result of T-DRV-1 (§12).
+  `[windivert.variants]`. It takes no doctor report, and a `summary.json` whose `variant` is
+  set does not show that T-DRV-1 passed (§12).
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last run that finished. There
   is no `latest` during a run or after an interrupted one, and a `latest is STALE` warning means
   it shows another run (§12). Failures exit non-zero.

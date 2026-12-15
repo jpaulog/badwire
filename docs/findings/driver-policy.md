@@ -24,6 +24,12 @@ Third update of 15 December 2026: the owner has ruled on conflict 8 (a summary m
 recorded, the result files may not), and the 2.2.2-A row for evaluation mode is filled:
 "Results" below.
 
+Fourth update of 15 December 2026: on the owner's approval the four other archives were
+downloaded ("Who did what, for the four archives" below), and each was loaded once in the
+test VM through a variant run of T-DRV-1; their evaluation rows are filled. `run-matrix.ps1`
+has still not run, nothing has run on the host, and no enforcement row is filled. This file
+still holds no go or no-go, so task M0-01 is not done.
+
 ## What was built
 
 `spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task
@@ -480,9 +486,9 @@ as well.
 ## Results
 
 **Run for all five variants in evaluation mode; not run in enforcement.** The 2.2.2-A row is
-filled from four runs of T-DRV-1 through `cargo xtask vm-test` on 15 December 2026 ("What the
+filled from five runs of T-DRV-1 through `cargo xtask vm-test` on 15 December 2026 ("What the
 2.2.2-A runs showed" below). The four other evaluation rows are filled from one variant run
-each, the same day ("What the four variant runs showed" below). Every enforcement row is
+each, and a second of 2.2.0-B, the same day ("What the four variant runs showed" below). Every enforcement row is
 still not run. The rows were meant to come from
 `run-matrix.ps1` and `results/<variant>.json`; that script has not run, and this row comes
 from the harness's `summary.json`, `evidence.json`, the two policy reports and the collected
@@ -626,10 +632,11 @@ What this does and does not show:
   appeared, not even for 2.2.0-C with its cross-certificate name. Either every one of these
   drivers satisfies the policy through its nested Microsoft signature, or the audit policy
   on this build does not log what enforcement will block, or the events come later than the
-  half minute the report waits. WinDivert issue 414 (error 1275 for 2.2.2-A once the policy
+  15 seconds the second policy report waits. WinDivert issue 414 (error 1275 for 2.2.2-A once the policy
   enforces) speaks against the first reading. The runs cannot tell these apart.
 - **Each run fetched root certificates from the network**, as the 2.2.2-A runs did.
-- **One run each**, on one VM and one Insider build. The 2.2.2-A caveats above hold here too.
+- **One run each, two of 2.2.0-B**, on one VM and one Insider build. The 2.2.2-A caveats
+  above hold here too.
 
 ## Conflicts and open questions
 
