@@ -275,10 +275,10 @@ GitHub REST API (`gh api repos/basil00/WinDivert/releases`), which serves the sa
   v2.2.1 and v2.2.2 notes contain only the version title, so what those two releases changed
   was not read. B and C exist only for 2.2.0, the oldest of the three, so "each official variant"
   (T-DRV-2) is taken to mean these five archives (conflict 4).
-- Of the five archives, only `WinDivert-2.2.2-A.zip` from GitHub has been downloaded
-  ("Provenance of the downloaded archive"). The other four have not, and neither has the
-  reqrypt.org copy: whether that copy of 2.2.2-A is byte-identical to the GitHub one is unknown
-  until both are hashed.
+- When this was written, only `WinDivert-2.2.2-A.zip` from GitHub had been downloaded
+  ("Provenance of the downloaded archive"). The other four followed on 15 December 2026 and
+  are recorded there too. The reqrypt.org copy has not been downloaded: whether that copy of
+  2.2.2-A is byte-identical to the GitHub one is unknown until both are hashed.
 - The spec cites [WinDivert issue 414](https://github.com/basil00/WinDivert/issues/414)
   (2 December 2026): WinDivert 2.2.2 variant A fails with error 1275 on Windows 11 build 26300
   with the Windows Driver Policy enabled. On 14 December 2026 it is open with no comments and no
@@ -387,16 +387,19 @@ in which nothing restores this one. The spec's plan for T-DRV-2 does not account
 
 ### Provenance of the downloaded archive
 
-One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2.2.2-A.zip`
-(git-ignored, never committed).
+Five archives are on the host, zipped, in `spikes/driver-probe/variants/` (git-ignored, never
+committed). The first was `WinDivert-2.2.2-A.zip`, the release badwire ships: the points
+below were written for it when it was the only one. The other four are under "The four other
+archives" at the end of this section.
 
 - **Who, when, how.** The session that orchestrates task M0-09 downloaded it on 15 December
   2026 with `curl` from
   `https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip`.
 - **On what approval.** The owner approved in that session "downloading the WinDivert archive
-  and loading the driver inside the Win11 VM through `cargo xtask vm-test` for M0-09". Only
-  this archive is approved and downloaded; the other four (2.2.1-A, 2.2.0-A, 2.2.0-B, 2.2.0-C)
-  are not.
+  and loading the driver inside the Win11 VM through `cargo xtask vm-test` for M0-09". When
+  this was written, only this archive was approved and downloaded; the other four (2.2.1-A,
+  2.2.0-A, 2.2.0-B, 2.2.0-C) were not. They have been downloaded since (below); that
+  approval names this archive only.
 - **What it is.** 405137 bytes, the size the GitHub API lists for the asset (table above).
   SHA-256 `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`. As said above,
   that hash shows only that a file is the one that was downloaded; no value from the author
@@ -417,6 +420,53 @@ One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2
   built T-DRV-1 did not open the archive at all: it only hashed the zip file. Whether reading
   entries in memory is inside that rule is for the owner to say; if it is not, the pins in
   `badwire-divert` have to be computed again inside the VM.
+
+**The four other archives** (for the variant runs of T-DRV-1; `vm-harness.md`, twelfth part).
+They were downloaded on 15 December 2026 from the project's GitHub releases, at the URLs of
+the table in "(a) Official WinDivert 2.2.x archives". Each has the size that table lists for
+it from GitHub's release listing. They are kept zipped beside the first one and are
+git-ignored.
+
+| Archive | Size (bytes) | SHA-256 of the archive | URL |
+| --- | --- | --- | --- |
+| WinDivert-2.2.1-A.zip | 405023 | `cf78031e9de3948e65a7d1ef197dbc3c9d4d67c5ac6a220f3b8a1c540b5e5dfd` | https://github.com/basil00/WinDivert/releases/download/v2.2.1/WinDivert-2.2.1-A.zip |
+| WinDivert-2.2.0-A.zip | 394610 | `2a7630aac0914746fbc565ac862fa096e3e54233883ac52d17c83107496b7a7f` | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-A.zip |
+| WinDivert-2.2.0-B.zip | 391608 | `9314cc87a362476e71f0818399fea57d05fd75ab33019962ed909cc5919a234c` | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-B.zip |
+| WinDivert-2.2.0-C.zip | 393068 | `bb66d1a8fa068c91fd9ec0710288da882464552e211fa8f903c8f0185880f915` | https://github.com/basil00/WinDivert/releases/download/v2.2.0/WinDivert-2.2.0-C.zip |
+
+The files inside, hashed as those of 2.2.2-A were: from the zip stream in memory on the host,
+with no entry written to disk, and nothing loaded or run.
+
+| Archive | `x64/WinDivert.dll` (bytes, SHA-256) | `x64/WinDivert64.sys` (bytes, SHA-256) |
+| --- | --- | --- |
+| WinDivert-2.2.1-A.zip | 47616, `4b0bdd875d02df084d87d1573bcecf393d67da4ab3ddcce725af2f477b90d87e` | 94664, `8248306bcc5fae20fd4f3d5c44f962c85cddbe020b34a1799350ce2034154b7d` |
+| WinDivert-2.2.0-A.zip | 47104, `6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e` | 90288, `5c3e7bbb06ebb134bed7b1231fdf3139a2052cbe5e8c8418e54237933b51bb4e` |
+| WinDivert-2.2.0-B.zip | 47104, `6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e` | 89152, `d996bfeaeee6065c68e7898105e84639511e0a64efc5b975efdb7b2b09a55e33` |
+| WinDivert-2.2.0-C.zip | 47104, `6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e` | 90456, `66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3` |
+
+What holds for all five archives, 2.2.2-A included, read the same way:
+
+- Each holds `<archive name>/x64/WinDivert.dll` and `<archive name>/x64/WinDivert64.sys`.
+- **`include/windivert.h` is the same file in all five, byte for byte** (its SHA-256 starts
+  `5017a1768c1592fd`). It declares `WinDivertOpen(const char *filter, WINDIVERT_LAYER layer,
+  INT16 priority, UINT64 flags)`, `WinDivertGetParam(HANDLE, WINDIVERT_PARAM, UINT64 *)` and
+  `WinDivertClose(HANDLE)`, with `WINDIVERT_LAYER_NETWORK = 0`, `WINDIVERT_FLAG_SNIFF =
+  0x0001`, `WINDIVERT_FLAG_NO_INSTALL = 0x0010`, `WINDIVERT_PARAM_VERSION_MAJOR = 3` and
+  `WINDIVERT_PARAM_VERSION_MINOR = 4`. `badwire-divert` rests on this: its safe load takes the
+  library of any of the five (`KNOWN_RELEASES`), while the default pins stay 2.2.2-A alone
+  (section 3).
+- **The three 2.2.0 archives hold one `WinDivert.dll`** and differ in `WinDivert64.sys`, as
+  their release notes say ("equivalent modulo the driver signature"). A pin of a release is
+  the pair of both hashes, so the driver file tells A, B and C apart.
+- No `WinDivert.dll` carries an embedded signature (its certificate table is empty), and
+  every `WinDivert64.sys` has a certificate table. Whose signatures those are, and whether
+  Windows accepts them, is for the runs.
+
+What is not recorded: the task that built the variant run was given these values and did not
+open, hash or unpack an archive itself, and it was not told who downloaded the four archives
+or on what approval. The owner's approval quoted above names 2.2.2-A only. The open question
+above, whether reading zip entries in memory is "unpacked on the host", holds for these four
+as well.
 
 ## Results
 

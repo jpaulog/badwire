@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::MAX_FOLDER_UTF16;
 use super::error::{DriverFile, FolderError, VerifyError, Win32Error};
 use super::hash::{FileDigest, sha256_reader};
-use super::pin::{DEFAULT_PINS, PinPolicy};
+use super::pin::{KNOWN_RELEASES, PinPolicy};
 use super::sys;
 
 /// `FILE_SHARE_READ`: while the file is open, others may open it for reading, and not for
@@ -271,12 +271,19 @@ impl Verified {
         self.dll_signature
     }
 
-    /// Whether `WinDivert.dll` is the library of a release this crate itself pins
-    /// ([`DEFAULT_PINS`]), whatever pins the caller passed to `verify`. Only of such a library
-    /// does this crate know that its exports have the signatures it calls them with, so only
-    /// such a library is loaded by the safe [`WinDivert::load`](super::WinDivert::load).
+    /// Whether `WinDivert.dll` is the library of a release this crate knows
+    /// ([`KNOWN_RELEASES`]: the five official x64 releases whose `windivert.h` is the one
+    /// header this crate's signatures were written from), whatever pins the caller passed to
+    /// `verify`. Only of such a library does this crate know that its exports have the
+    /// signatures it calls them with, so only such a library is loaded by the safe
+    /// [`WinDivert::load`](super::WinDivert::load).
+    ///
+    /// This is wider than what badwire accepts by default
+    /// ([`DEFAULT_PINS`](super::DEFAULT_PINS), one release): which files are verified at all
+    /// is the caller's [`PinPolicy`], and this says only which verified libraries the safe
+    /// load takes. The library's hash decides, not the driver file beside it.
     pub fn library_is_known(&self) -> bool {
-        DEFAULT_PINS.iter().any(|pins| pins.dll == self.dll.sha256)
+        KNOWN_RELEASES.iter().any(|pins| pins.dll == self.dll.sha256)
     }
 }
 
@@ -619,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_library_this_crate_pins_passes_the_gate_of_the_safe_load() {
+    fn only_a_library_this_crate_knows_passes_the_gate_of_the_safe_load() {
         // The caller's own pins, and no pin, verify a library this crate knows nothing of:
         // the safe load refuses it before anything is loaded. (`load` itself is never called
         // in a test.)
@@ -638,7 +645,7 @@ mod tests {
             assert_eq!(refused.error(), None);
         }
 
-        // A proof whose library has the hash of the pinned release passes the gate. No such
+        // A proof whose library has the hash of a known release passes the gate. No such
         // file is on this machine: the proof is written by hand and names no real file. The
         // files it holds open are two stand-ins.
         let held = TempFolder::new("gate-held");
@@ -661,8 +668,23 @@ mod tests {
         // The library decides, not the name of the release or the driver beside it.
         let renamed = Verified { release: None, sys: known.dll, ..known.clone() };
         assert!(renamed.library_is_known());
+        // So does a proof with the library of each other official release whose header is the
+        // one the signatures were written from: a caller pinned it on purpose, as a variant
+        // run of T-DRV-1 does. The default policy never makes such a proof (`pin.rs`).
+        for pins in KNOWN_RELEASES {
+            let proof = Verified {
+                dll: FileDigest { len: 47_104, sha256: pins.dll },
+                sys: FileDigest { len: 90_288, sha256: pins.sys },
+                release: Some(pins.name),
+                ..known.clone()
+            };
+            assert!(proof.library_is_known(), "{}", pins.name);
+            assert_eq!(sys::refuse_unknown_library(&proof), Ok(()), "{}", pins.name);
+        }
+        assert_eq!(KNOWN_RELEASES.len(), 5);
         let other = Verified { dll: known.sys, ..known };
         assert!(!other.library_is_known());
+        assert!(sys::refuse_unknown_library(&other).is_err());
     }
 
     /// `ERROR_SHARING_VIOLATION`.

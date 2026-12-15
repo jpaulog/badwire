@@ -6,7 +6,9 @@
 //! - **WinDivert.** `WinDivert.dll` is loaded at run time and three of its exports are called:
 //!   `WinDivertOpen`, `WinDivertGetParam` and `WinDivertClose`. The declarations are written
 //!   from the WinDivert 2.2 documentation and `windivert.h` of release 2.2.2; the header is not
-//!   copied.
+//!   copied. The archives of the five official x64 releases 2.2.0-A, 2.2.0-B, 2.2.0-C, 2.2.1-A
+//!   and 2.2.2-A hold that same header, byte for byte (SHA-256 `5017a1768c1592fd...`), so the
+//!   declarations are those of each of them (`KNOWN_RELEASES` in `pin.rs`).
 //! - **Authenticode.** `WinVerifyTrust` checks a file's signature. It only reads the file.
 //!
 //! Everything that leaves this module is owned data or a type whose methods keep the
@@ -213,8 +215,10 @@ fn symbol(module: HMODULE, name: &'static CStr, shown: &'static str) -> Result<R
     }
 }
 
-/// Refuses a verified library that is not one of this crate's own pinned releases
-/// ([`Verified::library_is_known`]): the gate of the safe [`WinDivert::load`].
+/// Refuses a verified library that is not that of a release this crate knows
+/// ([`Verified::library_is_known`], `KNOWN_RELEASES`): the gate of the safe
+/// [`WinDivert::load`]. That is wider than what badwire accepts by default: the caller's pin
+/// policy decided before this which files were verified at all.
 pub(super) fn refuse_unknown_library(verified: &Verified) -> Result<(), LoadError> {
     if verified.library_is_known() {
         Ok(())
@@ -232,12 +236,20 @@ impl WinDivert {
     /// `System32` (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`), never
     /// in the current directory or on `PATH`.
     ///
-    /// Only the library of a release this crate itself pins is loaded
-    /// ([`Verified::library_is_known`]); any other, verified with the caller's own pins or
-    /// with the pin off, is refused with [`LoadError::UnknownLibrary`] before anything is
-    /// loaded. The exports are called with the signatures of WinDivert 2.2, and the SHA-256
-    /// of a pinned release is what shows that the file has them. For another build there is
-    /// the `unsafe` [`WinDivert::load_unpinned`].
+    /// Only the library of a release this crate knows is loaded
+    /// ([`Verified::library_is_known`]): one of the five official x64 releases in
+    /// `KNOWN_RELEASES`, 2.2.0-A, 2.2.0-B, 2.2.0-C, 2.2.1-A and 2.2.2-A. Any other, verified
+    /// with the caller's own pins or with the pin off, is refused with
+    /// [`LoadError::UnknownLibrary`] before anything is loaded. The exports are called with
+    /// the signatures of `windivert.h`, which is the same file in the archives of those five
+    /// releases (SHA-256 `5017a1768c1592fd...`), and the SHA-256 of a library of one of them
+    /// is what shows that the file has those exports. For another build there is the `unsafe`
+    /// [`WinDivert::load_unpinned`].
+    ///
+    /// The gate is not the pin policy. With the default policy `verify` accepts the files of
+    /// the one release badwire ships (`DEFAULT_PINS`), so only that library gets here; one of
+    /// the other four gets here only when the caller pinned it on purpose, as a variant run of
+    /// T-DRV-1 does in the test VM.
     ///
     /// The module is never freed, so the functions stay valid for the rest of the process.
     /// Loading runs the library's entry point; WinDivert's (`WinDivertDllEntry` in
@@ -253,10 +265,15 @@ impl WinDivert {
     )]
     pub fn load(verified: &Verified) -> Result<Self, LoadError> {
         refuse_unknown_library(verified)?;
-        // SAFETY: the SHA-256 that `verify` computed is that of a release in `DEFAULT_PINS`,
-        // checked just above, and the three exports of those releases have exactly the
-        // signatures of `WinDivertOpenFn`, `WinDivertCloseFn` and `WinDivertGetParamFn`
-        // (windivert.h, 2.2.2). That digest is of the file the loader maps: `verify` hashed
+        // SAFETY: the SHA-256 that `verify` computed is that of the library of a release in
+        // `KNOWN_RELEASES`, checked just above, and the three exports of those releases have
+        // exactly the signatures of `WinDivertOpenFn`, `WinDivertCloseFn` and
+        // `WinDivertGetParamFn`. Those were written from windivert.h of release 2.2.2, and
+        // that header is the same file, byte for byte, in the archives of all five releases
+        // in `KNOWN_RELEASES` (2.2.0-A, 2.2.0-B, 2.2.0-C, 2.2.1-A, 2.2.2-A; its SHA-256
+        // starts 5017a1768c1592fd): the argument is the one made for 2.2.2-A alone before,
+        // and rests on each archive's header describing the library beside it, as it did
+        // then. That digest is of the file the loader maps: `verify` hashed
         // the file through a handle that `verified` still holds and that denies every other
         // open for writing or deleting, so since it was hashed the file could not be
         // changed, deleted, renamed or replaced, and it was not a link. With the file held,
@@ -357,7 +374,7 @@ impl WinDivert {
         // "system" ABI does not matter. The caller of this function guarantees that the
         // library's export WinDivertOpen has exactly the signature and C calling convention
         // of `WinDivertOpenFn` (this function's safety contract; `load` meets it with the
-        // SHA-256 of a pinned release).
+        // SHA-256 of the library of a release in `KNOWN_RELEASES`).
         let open = unsafe { std::mem::transmute::<RawProc, WinDivertOpenFn>(open) };
         // SAFETY: as above, for WinDivertClose and `WinDivertCloseFn`.
         let close = unsafe { std::mem::transmute::<RawProc, WinDivertCloseFn>(close) };
@@ -407,9 +424,13 @@ impl WinDivert {
     /// (`dll/windivert.c`, release 2.2.2, read and not vendored). So this call does not
     /// create, start or change a driver service, also when the driver stops between the
     /// caller's look at the service and this call: the error is then
-    /// [`Win32Error::SERVICE_DOES_NOT_EXIST`]. That holds for the library of a release this
-    /// crate pins, which is the only kind the safe [`WinDivert::load`] loads; of another build
-    /// only its own source can say what the flag does.
+    /// [`Win32Error::SERVICE_DOES_NOT_EXIST`]. That was read for the library of release 2.2.2,
+    /// the one badwire ships and accepts by default, and so the only one `badwire doctor`
+    /// loads. The safe [`WinDivert::load`] also loads the libraries of 2.2.0 and 2.2.1 when a
+    /// caller pinned them (`KNOWN_RELEASES`): their header defines the same flag, but their
+    /// source was not read, so of them, as of any other build, only a run can say what the
+    /// flag does. T-DRV-1 checks it in every run, variant runs included (specification,
+    /// section 12).
     ///
     /// The driver that answers is whichever is loaded, whatever file it was started from.
     pub fn open_existing(

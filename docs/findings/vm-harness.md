@@ -2667,3 +2667,61 @@ Still shown by no run, only by fakes and local tests:
 - Ctrl-C during a driver run, and a bug check inside `WinDivertOpen`.
 - The link refusals on a real installation: no run had a link, a substituted drive, a short
   name, a mounted volume or a cloud provider's folder on its path.
+
+## Twelfth part: variant runs of T-DRV-1 (task M0-01, the variant matrix)
+
+T-DRV-2 asks how each official WinDivert archive fares (`driver-policy.md`, conflict 4: five
+archives). Until this part only 2.2.2-A could be loaded in the test VM, for three reasons:
+the safe `WinDivert::load` took only the library of `DEFAULT_PINS`; `badwire doctor` fails
+its `driver_files` check on any other files, and the harness ends a driver run whose
+`doctor-before` is not clean; and `xtask.toml` named one archive. This part records what was
+built so that each of the other four can be loaded once: a *variant run*. It holds no result
+of a run. No run was made by the task that built it.
+
+### The binding knows five releases and still accepts one
+
+- `pin.rs` has four more constants, `WINDIVERT_2_2_1_A`, `WINDIVERT_2_2_0_A`,
+  `WINDIVERT_2_2_0_B` and `WINDIVERT_2_2_0_C`, and `KNOWN_RELEASES`, the five official x64
+  releases. `DEFAULT_PINS` and `PinPolicy::default()` are unchanged: one release, 2.2.2-A.
+- `Verified::library_is_known`, the gate of the safe load, now asks whether the library's
+  SHA-256 is that of a release in `KNOWN_RELEASES`. That is the one change of code in
+  `badwire-divert`; `sys.rs` changed in comments and documentation only, and no `unsafe`
+  block was touched.
+- **Why that is sound, as far as it goes.** The signatures in `sys.rs` were written from
+  `windivert.h` of 2.2.2. The archives of the five releases hold that header as the same
+  file, byte for byte (SHA-256 `5017a1768c1592fd...`, `driver-policy.md`, "Provenance of the
+  downloaded archive"). So what showed that the 2.2.2-A library has the three exports with
+  those signatures, its archive's header, shows the same of the other four. The `// SAFETY:`
+  comment of `load` says so.
+- **What the product accepts is unchanged.** `badwire doctor` and T-DRV-1's normal run verify
+  with the default policy, which refuses the files of the other four at the pin check, so
+  none of them reaches the load. A test in `pin.rs` holds that for each of the four.
+
+Decisions where the spec was silent:
+
+- **The gate looks at the library only**, as before: the exports are the library's. The pair
+  of hashes is the pin policy's business. So a 2.2.0 library passes the gate whichever
+  2.2.0 driver file is beside it, and which of A, B or C the files are comes from
+  `PinPolicy::check`, which wants both hashes of one entry.
+- **A caller's own pins of a known release now load safely.** Before, `Pinned(&[2.2.1-A])`
+  verified and the safe load refused; now it loads. Nothing in the product passes such pins.
+  `PinPolicy::Unpinned` still cannot bring one of the four to the load, because with the pin
+  off the library needs a valid signature and the official libraries have none.
+- **The names** follow `WinDivert 2.2.2-A x64`. `KNOWN_RELEASES` lists the default release
+  first, then the others from newest to oldest.
+- **Two texts still say "pins" and were left alone:** the `reason` string of the
+  `#[expect(clippy::disallowed_methods)]` on `load` ("a pinned release"), so that `sys.rs`
+  changes in comments only, and the message of `LoadError::UnknownLibrary` ("a WinDivert
+  release this program pins"), which is user-facing text. Both are still true in the sense
+  that the crate holds the pins of the releases it knows.
+
+What the identical header does not show, and no run has shown for 2.2.0 and 2.2.1:
+
+- That `WinDivertOpen` with `WINDIVERT_FLAG_NO_INSTALL` installs nothing. The header defines
+  the flag in all five; what the library does with it was read from the 2.2.2 source.
+  `open_existing`'s documentation now says so. T-DRV-1 checks the refusal in every run and
+  removes whatever a failed check left, so a variant run finds out.
+- What the library's entry point does on load, and that the folder it can start the driver
+  from is at most `MAX_FOLDER_UTF16` units: both read from the 2.2.2 source.
+- That each archive's header describes the library beside it. That was the ground for
+  2.2.2-A too; nobody compared a library's exports with the header.
