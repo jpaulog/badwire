@@ -2934,3 +2934,87 @@ Left as it is:
 - **Step 3 in the list under One command** still reads "Installs the service and runs
   `badwire doctor --json`": it is the plan for the service, and the paragraph on step 3
   below it is what says how the harness does it today.
+
+### The four variant runs, and what they showed of the harness
+
+The four variant runs were made on 15 December 2026 at commit `6b4a762`, one per variant,
+by the session that coordinates the M0 tasks, not by the task that built the option. Their
+results are in `driver-policy.md`, "What the four variant runs showed"; none is repeated
+here. Of the list under "Unverified until the VM runs" above, those runs showed this of the
+harness and of the test:
+
+- Each of the four archives unpacked in the guest to one folder named `x64` with both
+  files, and the payload script without the copy next to `badwire.exe` ran there.
+- `summary.json` carried `variant` and the warning, and the two doctor steps were recorded
+  as `skipped`.
+- The libraries of 2.2.0 and 2.2.1 refused the open with `WINDIVERT_FLAG_NO_INSTALL` with
+  1060 and installed nothing.
+- Each older driver registered as the service `WinDivert` and reported version 2.2.
+
+Still not shown: what a variant run looks like for a release that Windows refuses, since
+all four loaded, and so whether the time limit holds then.
+
+### Second round: what the Rust review of `bf45014..6b4a762` changed
+
+The Rust review found no blocker and four points. All four are changed in this round.
+
+- **`junit.xml` marks a variant run.** `report::junit` writes a test's message only for a
+  failure, an error or a skip, so a variant run that passed was a plain
+  `<testcase name="T-DRV-1"/>` to a reader of that file alone. Now the test case of a
+  variant run is named `T-DRV-1 (variant <name>)` in the harness's `junit.xml`, and
+  `T-DRV-1 (variant run)` in `vm/junit.xml`, which `badwire-vmtests` writes without knowing
+  the archive's name. Decision: the name, and not a `<properties>` or `<system-out>` entry.
+  A name is free text in every reader of the format, it shows wherever the case is listed,
+  and a CI system that keeps a history per name does not mix the case into `T-DRV-1`'s.
+  `summary.json` and `results.json` keep the ID `T-DRV-1`. The file of a run without
+  `--variant` is the same to the byte, which a test holds. This corrects the sentence above
+  that `junit.xml` does not name the variant.
+- **The harness checks which release the test verified.** `badwire-vmtests --variant`
+  verifies against all five releases, and the harness copied its report. An archive under
+  another archive's name with a matching pin in `xtask.toml`, or a swapped pin, would have
+  given `variant` "WinDivert-2.2.0-B" beside a message about 2.2.0-A, both "passed". Now
+  the harness reads `vm/T-DRV-1/evidence.json` after a variant run and compares
+  `verification.release` with the release the variant's name stands for. The mapping is
+  one function, `vm_test::variant_release`: the first hyphen becomes a space and ` x64`
+  follows, so `WinDivert-2.2.1-A` stands for `WinDivert 2.2.1-A x64`. The test that ties
+  `xtask.toml` to `KNOWN_RELEASES` uses the same function. The rules: another release, or
+  evidence whose `variant` is not true, is an `error` that names both, whatever the test
+  reported; a test that passed with evidence that names no release or cannot be read is an
+  `error`; a test that did not pass and whose evidence names no release or cannot be read
+  keeps its result. Decisions where the task was silent: the check on `variant` being true,
+  which the task did not ask for and without which a report from a run that was no variant
+  run would be given the variant's name; the error keeps the test's files and time and
+  ends with what `badwire-vmtests` reported; the evidence is read with the size limit of
+  `results.json`.
+- **Every message of a variant run says so.** What the harness writes itself for the test
+  (`not run: ...`, no `vm/results.json`, results that are malformed or hold no entry, a
+  test reported as skipped, files outside the results folder, the error above) starts with
+  `variant run of <name>:`, the variant's name. What `badwire-vmtests` wrote starts with
+  the same words and the release's name and is left as it is. The words are one constant,
+  `drv::VARIANT_PREFIX`, new and public in `badwire-vmtests`.
+- **Who established that the header is identical.** The `// SAFETY:` comment of
+  `WinDivert::load` and the documentation of `KNOWN_RELEASES` now give the fact in full:
+  `include/windivert.h` is 20,041 bytes with SHA-256
+  `5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9` in each of the five
+  archives, computed on 15 December 2026 from each zip stream in memory by the session
+  that downloaded them, recorded in `driver-policy.md`, and not confirmed independently by
+  a human. Both say that the owner's confirmation is outstanding. Comments and
+  documentation only.
+- **Wording that still spoke of pins.** In `sys.rs`: the `reason` of the
+  `#[expect(clippy::disallowed_methods)]` on `load` now says "a release in
+  KNOWN_RELEASES"; the documentation of `load_unpinned` says "a release this crate knows";
+  and the documentation of `load` says that what the library's entry point does was read
+  from the 2.2.2 source only. The `reason` is a string in an attribute, so `sys.rs` now
+  has one changed line that is not a comment; no code and no `unsafe` block changed. The
+  message of `LoadError::UnknownLibrary` now reads "a WinDivert release this program
+  knows". This corrects the bullet above that says both texts were left alone.
+
+For the owner, added by this round to the list above:
+
+- **The independent confirmation of the header's hash** is outstanding; the safe load of
+  the four other releases rests on one computation until then.
+- **`drv::VARIANT_PREFIX`** and **`report::variant_cases`** are new public items of
+  `badwire-vmtests`.
+- **The user-facing text** of `LoadError::UnknownLibrary` changed.
+- **`junit.xml`** has another test case name in a variant run; section 12 says so.
+- Still without a test: the exit codes of the two `main` functions (above).

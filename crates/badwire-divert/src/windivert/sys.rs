@@ -252,16 +252,17 @@ impl WinDivert {
     /// T-DRV-1 does in the test VM.
     ///
     /// The module is never freed, so the functions stay valid for the rest of the process.
-    /// Loading runs the library's entry point; WinDivert's (`WinDivertDllEntry` in
-    /// `dll/windivert.c`) only allocates a thread-local slot and an event. Nothing here
-    /// installs or starts the driver; [`WinDivert::open`] does.
+    /// Loading runs the library's entry point. In release 2.2.2 that is `WinDivertDllEntry`
+    /// in `dll/windivert.c`, which only allocates a thread-local slot and an event; the
+    /// source of 2.2.0 and 2.2.1 was not read, so this is not known of their libraries.
+    /// Nothing here installs or starts the driver; [`WinDivert::open`] does.
     ///
     /// Never call this on a development host or from a test of the commit gate: see the
     /// module's documentation.
     #[expect(
         clippy::disallowed_methods,
         reason = "the safe loader is the one place that may call the unsafe one: it has just \
-                  checked that the library is a pinned release (clippy.toml)"
+                  checked that the library is that of a release in KNOWN_RELEASES (clippy.toml)"
     )]
     pub fn load(verified: &Verified) -> Result<Self, LoadError> {
         refuse_unknown_library(verified)?;
@@ -270,10 +271,18 @@ impl WinDivert {
         // exactly the signatures of `WinDivertOpenFn`, `WinDivertCloseFn` and
         // `WinDivertGetParamFn`. Those were written from windivert.h of release 2.2.2, and
         // that header is the same file, byte for byte, in the archives of all five releases
-        // in `KNOWN_RELEASES` (2.2.0-A, 2.2.0-B, 2.2.0-C, 2.2.1-A, 2.2.2-A; its SHA-256
-        // starts 5017a1768c1592fd): the argument is the one made for 2.2.2-A alone before,
-        // and rests on each archive's header describing the library beside it, as it did
-        // then. That digest is of the file the loader maps: `verify` hashed
+        // in `KNOWN_RELEASES` (2.2.0-A, 2.2.0-B, 2.2.0-C, 2.2.1-A, 2.2.2-A): in each of
+        // them `include/windivert.h` is 20,041 bytes with the SHA-256
+        // 5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9.
+        // Who established that: the session that downloaded the archives computed it on
+        // 15 December 2026, from each zip stream in memory, and it is recorded in
+        // docs/findings/driver-policy.md ("Provenance of the downloaded archive", the
+        // paragraph "Who did what, for the four archives"). No human has confirmed it
+        // independently: the owner's confirmation is outstanding, and until it is given
+        // this argument rests, for the four releases other than 2.2.2-A, on that one
+        // computation. Otherwise the argument is the one made for 2.2.2-A alone before, and
+        // rests on each archive's header describing the library beside it, as it did then.
+        // The digest of the library is of the file the loader maps: `verify` hashed
         // the file through a handle that `verified` still holds and that denies every other
         // open for writing or deleting, so since it was hashed the file could not be
         // changed, deleted, renamed or replaced, and it was not a link. With the file held,
@@ -309,8 +318,9 @@ impl WinDivert {
     }
 
     /// Loads the `WinDivert.dll` that `verified` names like [`WinDivert::load`], without
-    /// asking that it is a release this crate pins: for a build verified with the caller's own
-    /// pins or with the pin off ([`PinPolicy::Unpinned`](super::PinPolicy::Unpinned)).
+    /// asking that it is the library of a release this crate knows (`KNOWN_RELEASES`): for
+    /// another build, which the caller verified with pins of its own or with the pin off
+    /// ([`PinPolicy::Unpinned`](super::PinPolicy::Unpinned)).
     ///
     /// Never call this on a development host or from a test of the commit gate.
     ///

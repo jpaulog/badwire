@@ -669,15 +669,14 @@ mod tests {
         );
     }
 
-    /// The name `badwire-divert` gives the release of the archive named `archive`:
-    /// `WinDivert-2.2.1-A` is `WinDivert 2.2.1-A x64`.
-    fn release_name(archive: &str) -> String {
-        format!("{} x64", archive.replacen('-', " ", 1))
-    }
-
     #[test]
     fn the_variants_are_the_releases_the_binding_knows_and_does_not_accept_by_default() {
         use badwire_divert::windivert::{DEFAULT_PINS, KNOWN_RELEASES};
+
+        // The mapping the harness judges a variant run's evidence with.
+        use crate::vm_test::variant_release as release_name;
+        assert_eq!(release_name("WinDivert-2.2.1-A"), "WinDivert 2.2.1-A x64");
+        assert_eq!(release_name("WinDivert-2.2.0-B"), "WinDivert 2.2.0-B x64");
 
         // The archive hashes live in xtask.toml and the file hashes in `pin.rs`; the names tie
         // the two tables together, one to one.

@@ -102,6 +102,11 @@ pub const ID: &str = "T-DRV-1";
 /// The evidence file of the test, in its folder `T-DRV-1` under the output folder.
 pub const EVIDENCE_FILE: &str = "evidence.json";
 
+/// How every message of a variant run starts. The name of the release the files verified as
+/// follows, then a colon. The harness starts the messages it writes itself for a variant run
+/// with the same words, followed by the variant's name.
+pub const VARIANT_PREFIX: &str = "variant run of ";
+
 /// Version of the evidence document. 2: `doctor` is what doctor found while the handle was
 /// open, no longer a note that it was not checked; `badwire` and `doctor_note` are new.
 const EVIDENCE_SCHEMA_VERSION: u32 = 2;
@@ -1517,7 +1522,7 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
 /// the files verified as, and a colon. Without a verified release, `release` is `None` and
 /// the message says so in the name's place.
 fn variant_message(release: Option<&str>, message: &str) -> String {
-    format!("variant run of {}: {message}", release.unwrap_or(NO_RELEASE))
+    format!("{VARIANT_PREFIX}{}: {message}", release.unwrap_or(NO_RELEASE))
 }
 
 /// Runs T-DRV-1 with the unpacked x64 WinDivert files in `windivert` and the program
@@ -1525,10 +1530,9 @@ fn variant_message(release: Option<&str>, message: &str) -> String {
 /// `out/T-DRV-1/evidence.json` and doctor's report to `out/T-DRV-1/doctor-during.json`.
 ///
 /// With `variant` it is a variant run (`--variant`; the module's documentation): the files
-/// may be those of any of the five official releases in
-/// [`KNOWN_RELEASES`](badwire_divert::windivert::KNOWN_RELEASES), `badwire` is neither needed
-/// nor used, no doctor report is written, and the report's message starts with `variant run
-/// of` and the release's name.
+/// may be those of any of the five official releases in [`KNOWN_RELEASES`], `badwire` is
+/// neither needed nor used, no doctor report is written, and the report's message starts
+/// with `variant run of` ([`VARIANT_PREFIX`]) and the release's name.
 ///
 /// `vm` is the proof that this process runs inside the test VM, which only
 /// [`crate::guest::test_vm`] makes: the test loads a kernel driver, and without the proof

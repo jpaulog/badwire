@@ -454,7 +454,7 @@ impl fmt::Display for LoadError {
             Self::UnknownLibrary { path, found } => write!(
                 f,
                 "{} ({} bytes, SHA-256 {}) is not the library of a WinDivert release this \
-                 program pins, so it was not loaded",
+                 program knows, so it was not loaded",
                 path.display(),
                 found.len,
                 found.sha256
@@ -656,7 +656,7 @@ mod tests {
             unknown.to_string(),
             format!(
                 "WinDivert.dll (9 bytes, SHA-256 {}) is not the library of a WinDivert release \
-                 this program pins, so it was not loaded",
+                 this program knows, so it was not loaded",
                 "ab".repeat(32)
             )
         );

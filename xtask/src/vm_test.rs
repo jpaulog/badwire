@@ -73,7 +73,13 @@
 //!   T-DRV-1 is then what `badwire-vmtests` reported, with no doctor report folded into it;
 //! - `badwire-vmtests` gets `--variant` and no `--badwire`;
 //! - `summary.json` names the variant under `variant` and carries a warning that the run is
-//!   not a result of T-DRV-1's criterion.
+//!   not a result of T-DRV-1's criterion;
+//! - the harness reads the test's evidence, `vm/T-DRV-1/evidence.json`: the release the test
+//!   verified must be the one the variant's name stands for ([`variant_release`]), or the
+//!   test is an error whatever it reported ([`variant_verdict`]);
+//! - every message of the test starts with `variant run of`, the ones the harness writes
+//!   itself included, and in `junit.xml` the test case is named
+//!   `T-DRV-1 (variant <name>)`, since that file holds no message for a test that passed.
 //!
 //! The policy reports, the time limits, the collection and the final restore and start are
 //! those of every driver run.
@@ -314,6 +320,113 @@ pub(crate) fn variant_of<'a>(config: &'a Config, name: &str) -> Result<&'a Varia
         );
     }
     Err(problem)
+}
+
+/// The name `badwire-divert` gives the release whose archive the variant `name` is called
+/// after: the first hyphen becomes a space, and ` x64` follows. `WinDivert-2.2.1-A` is
+/// `WinDivert 2.2.1-A x64`. This is the one mapping between the two tables of names, the
+/// `[windivert.variants]` tables of `xtask.toml` and `KNOWN_RELEASES` in `badwire-divert`; a
+/// test holds that it maps the four variants of the repository onto the four known releases
+/// that are not the default.
+pub(crate) fn variant_release(name: &str) -> String {
+    format!("{} x64", name.replacen('-', " ", 1))
+}
+
+/// What the harness reads from the evidence of T-DRV-1 after a variant run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VariantEvidence {
+    /// `variant` is true: the test ran as a variant run.
+    pub(crate) variant: bool,
+    /// `verification.release`: the name of the release the two files verified as, if the
+    /// verification named one.
+    pub(crate) release: Option<String>,
+}
+
+/// Reads `text`, the evidence of T-DRV-1, as far as a variant run's verdict needs it.
+pub(crate) fn variant_evidence(text: &str) -> Result<VariantEvidence, String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|problem| format!("it is malformed: {problem}"))?;
+    if !value.is_object() {
+        return Err(String::from("it is not a JSON object"));
+    }
+    Ok(VariantEvidence {
+        variant: value["variant"].as_bool() == Some(true),
+        release: value["verification"]["release"].as_str().map(str::to_owned),
+    })
+}
+
+/// The verdict of T-DRV-1 in a variant run with the variant `name`: `report`, what
+/// `badwire-vmtests` reported, unless `evidence`, what the test's evidence file says, does not
+/// show that the test verified the release `name` stands for. Then the test is an error that
+/// names both, whatever it reported:
+///
+/// - the evidence does not say that the test ran as a variant run;
+/// - the evidence names another release than [`variant_release`] gives for `name`: an
+///   archive under another's name, or pins of another release, would otherwise be reported
+///   under the name that was asked for;
+/// - the test passed, but the evidence names no release or could not be read: nothing then
+///   shows which release passed.
+///
+/// A test that did not pass and whose evidence names no release, or cannot be read, keeps its
+/// result: it verified nothing, or died before it wrote what it found.
+pub(crate) fn variant_verdict(
+    name: &str,
+    report: TestReport,
+    evidence: Result<VariantEvidence, String>,
+) -> TestReport {
+    let expected = variant_release(name);
+    let file = format!("vm/{}/{}", drv::ID, drv::EVIDENCE_FILE);
+    let problem = match evidence {
+        Ok(evidence) if !evidence.variant => format!(
+            "{file} does not say that the test ran as a variant run (`variant` is not true), \
+             so nothing shows that it verified {expected}, the release of the variant {name}"
+        ),
+        Ok(VariantEvidence { release: Some(release), .. }) if release == expected => {
+            return report;
+        }
+        Ok(VariantEvidence { release: Some(release), .. }) => format!(
+            "the test verified the files as {}, not as {expected}, the release of the variant \
+             {name} that was asked for ({file})",
+            scrub(&release)
+        ),
+        Ok(VariantEvidence { release: None, .. }) if report.result != TestResult::Passed => {
+            return report;
+        }
+        Ok(VariantEvidence { release: None, .. }) => format!(
+            "the test reports passed, but {file} names no verified release, so nothing shows \
+             that it verified {expected}, the release of the variant {name}"
+        ),
+        Err(_) if report.result != TestResult::Passed => return report,
+        Err(why) => format!(
+            "the test reports passed, but {file} could not be read ({why}), so nothing shows \
+             that it verified {expected}, the release of the variant {name}"
+        ),
+    };
+    let said = report.message.as_deref().unwrap_or("no message");
+    TestReport {
+        result: TestResult::Error,
+        message: Some(format!(
+            "{}{name}: {problem}; badwire-vmtests reported {}: {said}",
+            drv::VARIANT_PREFIX,
+            report.result.name()
+        )),
+        ..report
+    }
+}
+
+/// Starts the message of `report`, a test of a variant run with the variant `name`, with
+/// `variant run of`, unless it starts so already: what `badwire-vmtests --variant` wrote
+/// does, with the name of the release it verified, and what the harness writes itself (a test
+/// that did not run, results that are missing) gets the variant's name.
+pub(crate) fn mark_variant(name: &str, report: &mut TestReport) {
+    let message = report.message.take().unwrap_or_default();
+    report.message = Some(if message.starts_with(drv::VARIANT_PREFIX) {
+        message
+    } else if message.is_empty() {
+        format!("{}{name}", drv::VARIANT_PREFIX)
+    } else {
+        format!("{}{name}: {message}", drv::VARIANT_PREFIX)
+    });
 }
 
 /// The warning every variant run carries in `summary.json` and on the screen.
@@ -1870,7 +1983,11 @@ impl Run<'_> {
     ) -> Vec<TestReport> {
         let mut tests = Vec::new();
         for entry in &plan.selection.run {
-            tests.push(self.test(plan, entry, guest, reason));
+            let mut report = self.test(plan, entry, guest, reason);
+            if let Some(name) = &plan.variant {
+                mark_variant(name, &mut report);
+            }
+            tests.push(report);
         }
         for entry in &plan.selection.not_implemented {
             tests.push(TestReport {
@@ -1916,7 +2033,16 @@ impl Run<'_> {
                     found.message.as_deref().unwrap_or("no reason given")
                 )),
                 Some(found) => match guest_artefacts(&found.artefacts) {
-                    Ok(artefacts) => TestReport { artefacts, ..found.clone() },
+                    Ok(artefacts) => {
+                        let report = TestReport { artefacts, ..found.clone() };
+                        match &plan.variant {
+                            // What the test verified must be what was asked for.
+                            Some(name) if entry.id == drv::ID => {
+                                variant_verdict(name, report, self.read_variant_evidence())
+                            }
+                            _ => report,
+                        }
+                    }
                     Err(problem) => error(problem),
                 },
                 None => error(String::from("vm/results.json has no result for it")),
@@ -2036,6 +2162,18 @@ impl Run<'_> {
             ));
         }
         problems
+    }
+
+    /// Reads the evidence of T-DRV-1 that the collection copied, `vm/T-DRV-1/evidence.json`,
+    /// as far as a variant run's verdict needs it, or says why it cannot be read.
+    fn read_variant_evidence(&self) -> Result<VariantEvidence, String> {
+        let path = self.dir.join("vm").join(drv::ID).join(drv::EVIDENCE_FILE);
+        let size = fs::metadata(&path).map_err(|_| String::from("there is no such file"))?.len();
+        if size > RESULTS_LIMIT {
+            return Err(format!("it is {size} bytes, more than {RESULTS_LIMIT}"));
+        }
+        let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        variant_evidence(&text)
     }
 
     /// Reads `vm/results.json`, or says why it cannot be used.
@@ -2295,8 +2433,16 @@ fn stale_latest(root: &Path, why: &str) -> String {
 /// them failed or ended in an error, one more, [`HARNESS_CASE`], as an error that carries the
 /// run's `reason`, or the failed steps when there is none. A CI system that reads only
 /// `junit.xml` then sees the failure too. `summary.json` lists the tests alone.
+///
+/// In a variant run each test's case is named `<id> (variant <name>)`
+/// ([`report::variant_cases`]): the file holds no message for a test that passed, so the name
+/// is what says that the case is not a result of the release badwire ships. Every other run's
+/// file is as it was.
 pub(crate) fn junit_cases(summary: &Summary) -> Vec<TestReport> {
-    let mut cases = summary.tests.clone();
+    let mut cases = match &summary.variant {
+        Some(name) => report::variant_cases(&summary.tests, &format!("variant {name}")),
+        None => summary.tests.clone(),
+    };
     let any_failed = summary.tests.iter().any(|test| test.result.is_failure());
     if summary.passed() || any_failed {
         return cases;

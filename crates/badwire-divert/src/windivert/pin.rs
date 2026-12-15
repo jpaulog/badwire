@@ -114,8 +114,17 @@ pub const DEFAULT_PINS: &[DriverPins] = &[WINDIVERT_2_2_2_A];
 
 /// The official x64 releases whose library this crate knows the exports of: the five
 /// archives of WinDivert 2.2.0, 2.2.1 and 2.2.2, whose `include/windivert.h` is the same
-/// file, byte for byte (its SHA-256 starts `5017a1768c1592fd`), and that header is the one
-/// this crate's function signatures were written from (`docs/findings/driver-policy.md`).
+/// file, byte for byte, and that header is the one this crate's function signatures were
+/// written from.
+///
+/// Who established that, and how: in each of the five archives `include/windivert.h` is
+/// 20,041 bytes with the SHA-256
+/// `5017a1768c1592fd664c0c2d3d2d30f81fad4ab98d322b1914c6f0a33fcacdf9`. The session that
+/// downloaded the archives computed that on 15 December 2026, from each zip stream in
+/// memory, and it is recorded in `docs/findings/driver-policy.md` ("Provenance of the
+/// downloaded archive", the paragraph "Who did what, for the four archives"). No human has
+/// confirmed it independently: the owner's confirmation is outstanding. The safe
+/// `WinDivert::load` rests on it for the four releases other than 2.2.2-A.
 ///
 /// This is **not** what badwire accepts by default: that is [`DEFAULT_PINS`], the one release
 /// it ships, and [`PinPolicy::default`] refuses the other four. It is two other things:

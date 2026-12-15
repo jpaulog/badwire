@@ -182,12 +182,13 @@ fn main() -> ExitCode {
         ),
     }
 
+    let variant = args.variant;
     let context = dispatch::Context {
         probe: &probe,
         out: &out,
         windivert: args.windivert.as_deref(),
         badwire: args.badwire.as_deref(),
-        variant: args.variant,
+        variant,
     };
     let mut tests = Vec::new();
     for entry in selection.run.iter().chain(&selection.not_implemented) {
@@ -218,7 +219,14 @@ fn main() -> ExitCode {
             std::fs::write(out.join(RESULTS_FILE), json).map_err(|error| error.to_string())
         })
         .and_then(|()| {
-            std::fs::write(out.join(JUNIT_FILE), report::junit(suite_name, &results.tests))
+            // A variant run's case says that it is one, also when it passed and so carries no
+            // message. Which archive it was is the harness's to say: its own junit.xml does.
+            let cases = if variant {
+                report::variant_cases(&results.tests, "variant run")
+            } else {
+                results.tests.clone()
+            };
+            std::fs::write(out.join(JUNIT_FILE), report::junit(suite_name, &cases))
                 .map_err(|error| error.to_string())
         });
     if let Err(error) = written {

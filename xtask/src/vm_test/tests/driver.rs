@@ -1433,6 +1433,27 @@ fn variant_results(result: &str, message: &str) -> String {
     .to_string()
 }
 
+/// The release `badwire-divert` knows the variant's files as.
+const VARIANT_RELEASE: &str = "WinDivert 2.2.1-A x64";
+
+/// `vm/T-DRV-1/evidence.json` as `badwire-vmtests --variant` writes it, as far as the harness
+/// reads it: a variant run whose verification named `release`.
+fn variant_evidence_file(release: Value) -> String {
+    json!({ "schema_version": 2, "test": "T-DRV-1", "variant": true, "complete": true,
+        "verification": { "passed": !release.is_null(), "release": release } })
+    .to_string()
+}
+
+/// Makes the fake `collect` copy `results` as `vm/results.json` and, if there is one,
+/// `evidence` as `vm/T-DRV-1/evidence.json`, and nothing else.
+fn variant_collects(bench: &Bench, results: String, evidence: Option<String>) {
+    collects(bench, results);
+    if let Some(text) = evidence {
+        let path = bench.dir.join("vm").join("T-DRV-1").join("evidence.json");
+        bench.runner.writes("collect", path, text);
+    }
+}
+
 /// A bench whose host holds the variant's archive and whose VM unpacks it and loads it. Its
 /// `badwire doctor` would answer, as in every driver bench: a variant run must not ask.
 fn variant_bench() -> Bench {
@@ -1442,7 +1463,11 @@ fn variant_bench() -> Bench {
         json!({ "exists": true, "sha256": VARIANT_PIN.to_uppercase(), "length": 405_023 }),
     );
     bench.runner.json("payload", variant_payload());
-    collects(&bench, variant_results("passed", VARIANT_PASSED));
+    variant_collects(
+        &bench,
+        variant_results("passed", VARIANT_PASSED),
+        Some(variant_evidence_file(json!(VARIANT_RELEASE))),
+    );
     bench
 }
 
@@ -1588,6 +1613,20 @@ fn a_variant_run_loads_the_variants_archive_and_takes_no_doctor_report() {
         assert!(summary.artefacts.contains(&String::from(name)), "{name}: {:?}", summary.artefacts);
     }
     assert!(!summary.artefacts.iter().any(|file| file.starts_with("doctor")));
+    // junit.xml holds no message for a test that passed, so the case's name says what it is.
+    let junit = fs::read_to_string(bench.dir.join("junit.xml")).unwrap();
+    assert!(
+        junit.contains(
+            "<testcase classname=\"badwire.vm\" name=\"T-DRV-1 (variant WinDivert-2.2.1-A)\" \
+             time=\"2.500\">\n      <system-out>vm/T-DRV-1/evidence.json</system-out>"
+        ),
+        "{junit}"
+    );
+    assert!(!junit.contains("name=\"T-DRV-1\""), "{junit}");
+    assert_eq!(junit.matches("<testcase ").count(), 1, "{junit}");
+    assert!(junit.contains("<testsuite name=\"filter\" tests=\"1\" failures=\"0\" errors=\"0\""));
+    // summary.json keeps the catalog ID.
+    assert_eq!(written["tests"][0]["id"], "T-DRV-1");
     // The screen names the variant in its first line and prints the warning.
     let screen = render(&summary, &bench.dir, &latest);
     assert!(
@@ -1651,6 +1690,15 @@ fn a_normal_run_of_t_drv_1_has_no_variant_and_runs_doctor() {
     let written: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(written["variant"], Value::Null);
     assert!(written.as_object().unwrap().contains_key("variant"));
+    // junit.xml of a run without --variant is, to the byte, what it was: the tests as they
+    // are, under the catalog ID.
+    let junit = fs::read_to_string(bench.dir.join("junit.xml")).unwrap();
+    assert_eq!(junit, report::junit("filter", &summary.tests));
+    assert!(junit.contains("<testcase classname=\"badwire.vm\" name=\"T-DRV-1\" time="), "{junit}");
+    assert!(!junit.contains("variant"), "{junit}");
+    assert_eq!(crate::vm_test::junit_cases(&summary), summary.tests);
+    // And no evidence was asked for: this bench's guest wrote none.
+    assert!(!bench.dir.join("vm").join("T-DRV-1").join("evidence.json").exists());
     let screen = render(&summary, &bench.dir, &latest);
     assert!(screen.starts_with("vm-test: suite none, filter T-DRV-1, VM "), "{screen}");
     assert!(!screen.contains(", variant "), "{screen}");
@@ -1662,7 +1710,11 @@ fn a_variant_that_windows_refuses_fails_the_test_and_the_run_and_the_vm_is_resto
     let message = "variant run of WinDivert 2.2.1-A x64: WinDivertOpen failed with the Windows \
         error 1275";
     let bench = variant_bench();
-    collects(&bench, variant_results("failed", message));
+    variant_collects(
+        &bench,
+        variant_results("failed", message),
+        Some(variant_evidence_file(json!(VARIANT_RELEASE))),
+    );
     bench.runner.json("poll", json!({ "alive": false, "exit_code": "1 \r\n" }));
     let summary = run_variant(&bench);
     assert!(!summary.passed());
@@ -1693,7 +1745,10 @@ fn a_variant_run_that_stops_early_says_so_and_not_that_doctor_did_not_run() {
     assert_eq!(test.result, TestResult::Error);
     assert_eq!(
         test.message.as_deref(),
-        Some("not run: copying the WinDivert archive failed: There is not enough space.")
+        Some(
+            "variant run of WinDivert-2.2.1-A: not run: copying the WinDivert archive failed: \
+             There is not enough space."
+        )
     );
     assert!(test.artefacts.is_empty(), "{:?}", test.artefacts);
     assert_eq!(bench.runner.count("launch"), 0);
@@ -1707,7 +1762,10 @@ fn a_variant_run_that_stops_early_says_so_and_not_that_doctor_did_not_run() {
     let test = t_drv_1(&summary);
     assert_eq!(test.result, TestResult::Error);
     let message = test.message.as_deref().unwrap();
-    assert!(message.starts_with("no vm/results.json"), "{message}");
+    assert!(
+        message.starts_with("variant run of WinDivert-2.2.1-A: no vm/results.json"),
+        "{message}"
+    );
     assert!(!message.contains("doctor"), "{message}");
 
     // The guest placed files next to badwire.exe although nothing asked it to: not the payload
@@ -1835,7 +1893,8 @@ fn a_variant_archive_that_is_missing_or_changed_is_refused_before_the_vm_is_touc
         assert_eq!(names(summary), ["check", "archive"]);
         assert_eq!(step(summary, "archive").result, StepResult::Failed);
         assert_eq!(t_drv_1(summary).result, TestResult::Error);
-        assert!(t_drv_1(summary).message.as_deref().unwrap().starts_with("not run: "));
+        let message = t_drv_1(summary).message.as_deref().unwrap();
+        assert!(message.starts_with("variant run of WinDivert-2.2.1-A: not run: "), "{message}");
         reason
     };
     let place = vm_build::workspace_root().join(VARIANT_ARCHIVE).display().to_string();
@@ -1920,4 +1979,303 @@ fn a_stale_latest_is_still_the_first_warning_of_a_variant_run() {
     let summary =
         run(&bench.runner, &bench.host, &variant_config(), &plan, &bench.dir, false, Some(stale));
     assert_eq!(summary.warnings, [stale, VARIANT_WARNING]);
+}
+
+#[test]
+fn a_variant_name_stands_for_one_release_name() {
+    assert_eq!(variant_release(VARIANT), VARIANT_RELEASE);
+    assert_eq!(variant_release("WinDivert-2.2.0-A"), "WinDivert 2.2.0-A x64");
+    assert_eq!(variant_release("WinDivert-2.2.0-B"), "WinDivert 2.2.0-B x64");
+    assert_eq!(variant_release("WinDivert-2.2.0-C"), "WinDivert 2.2.0-C x64");
+    // Only the first hyphen is a space.
+    assert_eq!(variant_release("a-b-c"), "a b-c x64");
+    assert_eq!(variant_release("plain"), "plain x64");
+}
+
+#[test]
+fn the_evidence_of_a_variant_run_is_read_for_the_release_and_the_mode() {
+    let read = |text: &str| variant_evidence(text);
+    assert_eq!(
+        read(&variant_evidence_file(json!(VARIANT_RELEASE))),
+        Ok(VariantEvidence { variant: true, release: Some(String::from(VARIANT_RELEASE)) })
+    );
+    assert_eq!(
+        read(&variant_evidence_file(Value::Null)),
+        Ok(VariantEvidence { variant: true, release: None })
+    );
+    // A byte order mark is skipped, as for the results.
+    let with_mark = format!("\u{feff}{}", variant_evidence_file(json!(VARIANT_RELEASE)));
+    assert_eq!(read(&with_mark).map(|evidence| evidence.variant), Ok(true));
+    // `variant` must be the boolean true; anything else is not a variant run.
+    for other in [json!(false), json!("true"), json!(1), Value::Null] {
+        let text = json!({ "variant": other, "verification": { "release": VARIANT_RELEASE } });
+        assert_eq!(read(&text.to_string()).map(|evidence| evidence.variant), Ok(false));
+    }
+    assert_eq!(read("{}"), Ok(VariantEvidence { variant: false, release: None }));
+    // A release that is not a string names none.
+    let text = json!({ "variant": true, "verification": { "release": 7 } }).to_string();
+    assert_eq!(read(&text), Ok(VariantEvidence { variant: true, release: None }));
+    assert!(read("").unwrap_err().starts_with("it is malformed: "));
+    assert!(read("{ \"variant\": true").unwrap_err().starts_with("it is malformed: "));
+    assert_eq!(read("[true]"), Err(String::from("it is not a JSON object")));
+}
+
+#[test]
+fn a_variant_run_passes_only_when_the_test_verified_the_release_that_was_asked_for() {
+    // The release the name stands for: the verdict is the test's own, untouched.
+    let bench = variant_bench();
+    let summary = run_variant(&bench);
+    assert!(summary.passed(), "{summary:#?}");
+    assert_eq!(t_drv_1(&summary).message.as_deref(), Some(VARIANT_PASSED));
+
+    // Another release, as an archive under another's name or a swapped pin would give: an
+    // error that names both, although the test itself passed.
+    let said = "variant run of WinDivert 2.2.0-A x64: loaded and unloaded";
+    let bench = variant_bench();
+    variant_collects(
+        &bench,
+        variant_results("passed", said),
+        Some(variant_evidence_file(json!("WinDivert 2.2.0-A x64"))),
+    );
+    let mut summary = run_variant(&bench);
+    assert!(!summary.passed());
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert_eq!(
+        test.message.as_deref(),
+        Some(
+            "variant run of WinDivert-2.2.1-A: the test verified the files as WinDivert 2.2.0-A \
+             x64, not as WinDivert 2.2.1-A x64, the release of the variant WinDivert-2.2.1-A \
+             that was asked for (vm/T-DRV-1/evidence.json); badwire-vmtests reported passed: \
+             variant run of WinDivert 2.2.0-A x64: loaded and unloaded"
+        )
+    );
+    // Its files and its time stay, the VM is restored, and the summary still names the variant
+    // that was asked for.
+    assert_eq!(test.artefacts, ["vm/T-DRV-1/evidence.json"]);
+    assert_eq!(test.duration_s, 2.5);
+    assert_eq!(bench.runner.count("restore"), 2);
+    assert_eq!(summary.variant.as_deref(), Some(VARIANT));
+    assert_eq!(summary.reason, None);
+    // junit.xml shows the error under the variant's name.
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let junit = fs::read_to_string(bench.dir.join("junit.xml")).unwrap();
+    assert!(junit.contains("name=\"T-DRV-1 (variant WinDivert-2.2.1-A)\""), "{junit}");
+    assert!(junit.contains("<error message=\"variant run of WinDivert-2.2.1-A: the test verified"));
+    assert!(!junit.contains("name=\"harness\""), "{junit}");
+
+    // Another release is an error also when the test failed: the failure is not this
+    // variant's.
+    let bench = variant_bench();
+    variant_collects(
+        &bench,
+        variant_results("failed", "variant run of WinDivert 2.2.0-A x64: the open failed"),
+        Some(variant_evidence_file(json!("WinDivert 2.2.0-A x64"))),
+    );
+    bench.runner.json("poll", json!({ "alive": false, "exit_code": "1 \r\n" }));
+    let summary = run_variant(&bench);
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    let message = test.message.as_deref().unwrap();
+    assert!(message.contains("not as WinDivert 2.2.1-A x64"), "{message}");
+    assert!(message.ends_with(
+        "badwire-vmtests reported failed: variant run of WinDivert 2.2.0-A x64: the open failed"
+    ));
+
+    // The shipped release under a variant's name is another release too.
+    let bench = variant_bench();
+    variant_collects(
+        &bench,
+        variant_results("passed", "variant run of WinDivert 2.2.2-A x64: loaded"),
+        Some(variant_evidence_file(json!("WinDivert 2.2.2-A x64"))),
+    );
+    let summary = run_variant(&bench);
+    assert_eq!(t_drv_1(&summary).result, TestResult::Error);
+    assert!(!summary.passed());
+
+    // What the guest names never reaches the terminal with control characters in it.
+    let bench = variant_bench();
+    variant_collects(
+        &bench,
+        variant_results("passed", VARIANT_PASSED),
+        Some(variant_evidence_file(json!("x\u{1b}[2J"))),
+    );
+    let summary = run_variant(&bench);
+    let message = t_drv_1(&summary).message.clone().unwrap();
+    assert!(message.contains("verified the files as x [2J, not as"), "{message}");
+}
+
+#[test]
+fn a_variant_run_that_passed_without_evidence_of_its_release_is_an_error() {
+    type Case = (Option<String>, &'static str);
+    let cases: [Case; 6] = [
+        (None, "vm/T-DRV-1/evidence.json could not be read (there is no such file)"),
+        (
+            Some(String::from("{ \"variant\": true,")),
+            "vm/T-DRV-1/evidence.json could not be read (it is malformed: ",
+        ),
+        (
+            Some(String::from("\"WinDivert 2.2.1-A x64\"")),
+            "vm/T-DRV-1/evidence.json could not be read (it is not a JSON object)",
+        ),
+        (
+            Some(variant_evidence_file(Value::Null)),
+            "the test reports passed, but vm/T-DRV-1/evidence.json names no verified release",
+        ),
+        (
+            Some(json!({ "variant": true }).to_string()),
+            "the test reports passed, but vm/T-DRV-1/evidence.json names no verified release",
+        ),
+        (
+            // The evidence of a run that was not a variant run, whatever release it names.
+            Some(
+                json!({ "variant": false, "verification": { "release": VARIANT_RELEASE } })
+                    .to_string(),
+            ),
+            "vm/T-DRV-1/evidence.json does not say that the test ran as a variant run",
+        ),
+    ];
+    for (evidence, expected) in cases {
+        let bench = variant_bench();
+        variant_collects(&bench, variant_results("passed", VARIANT_PASSED), evidence);
+        let summary = run_variant(&bench);
+        assert!(!summary.passed(), "{expected}");
+        let test = t_drv_1(&summary);
+        assert_eq!(test.result, TestResult::Error, "{expected}");
+        let message = test.message.as_deref().unwrap();
+        assert!(message.starts_with("variant run of WinDivert-2.2.1-A: "), "{message}");
+        assert!(message.contains(expected), "{expected}: {message}");
+        // Both names are in it: the variant that was asked for and the release it stands for.
+        assert!(
+            message.contains("WinDivert 2.2.1-A x64, the release of the variant WinDivert-2.2.1-A"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!("; badwire-vmtests reported passed: {VARIANT_PASSED}")),
+            "{message}"
+        );
+        assert_eq!(bench.runner.count("restore"), 2, "{expected}");
+    }
+}
+
+#[test]
+fn a_variant_run_that_did_not_pass_keeps_its_result_when_it_verified_nothing() {
+    // The files verified as no known release: the test failed, and its evidence names none.
+    let failed = "variant run of no verified release: the files are not those of a pinned release";
+    type Case = (&'static str, Option<String>);
+    let cases: [Case; 4] = [
+        ("failed", Some(variant_evidence_file(Value::Null))),
+        // The test died before it wrote its evidence, or the evidence did not come back.
+        ("failed", None),
+        ("error", None),
+        ("error", Some(String::from("{ cut off"))),
+    ];
+    for (result, evidence) in cases {
+        let bench = variant_bench();
+        variant_collects(&bench, variant_results(result, failed), evidence.clone());
+        bench.runner.json("poll", json!({ "alive": false, "exit_code": "1 \r\n" }));
+        let summary = run_variant(&bench);
+        assert!(!summary.passed());
+        let test = t_drv_1(&summary);
+        assert_eq!(test.result.name(), result, "{evidence:?}");
+        assert_eq!(test.message.as_deref(), Some(failed), "{evidence:?}");
+    }
+    // Evidence that says the run was no variant run is an error whatever the test reported.
+    let bench = variant_bench();
+    variant_collects(
+        &bench,
+        variant_results("failed", "the pinned WinDivert files did not verify"),
+        Some(json!({ "variant": false, "verification": { "release": null } }).to_string()),
+    );
+    bench.runner.json("poll", json!({ "alive": false, "exit_code": "1 \r\n" }));
+    let summary = run_variant(&bench);
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    let message = test.message.as_deref().unwrap();
+    assert!(
+        message.starts_with(
+            "variant run of WinDivert-2.2.1-A: vm/T-DRV-1/evidence.json does not say that the \
+             test ran as a variant run"
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn every_message_the_harness_writes_for_a_variant_run_says_that_it_is_one() {
+    let prefix = "variant run of WinDivert-2.2.1-A: ";
+    let message_of = |bench: &Bench| {
+        let summary = run_variant(bench);
+        let test = t_drv_1(&summary).clone();
+        assert_eq!(test.result, TestResult::Error, "{:?}", test.message);
+        test.message.unwrap()
+    };
+
+    // The run stopped before the tests: at the archive, and at a guest step.
+    let bench = variant_bench();
+    bench.runner.json("archive", json!({ "exists": false, "sha256": "", "length": 0 }));
+    let message = message_of(&bench);
+    assert!(message.starts_with(&format!("{prefix}not run: the WinDivert archive is missing")));
+    let bench = variant_bench();
+    bench.runner.set("payload", vec![Answer::Throw("There is not enough space.")]);
+    assert!(message_of(&bench).starts_with(&format!("{prefix}not run: copying the WinDivert")));
+
+    // The tests ran past their time limit and were stopped.
+    let bench = variant_bench();
+    bench.runner.files.borrow_mut().clear();
+    bench.runner.json("poll", json!({ "alive": true, "exit_code": null }));
+    let message = message_of(&bench);
+    assert!(message.starts_with(prefix), "{message}");
+    assert_eq!(message, format!("{prefix}no vm/results.json (badwire-vmtests did not finish)"));
+
+    // No results came back; results that are malformed; results without the test; a test
+    // reported as skipped; files outside the results folder.
+    let bench = variant_bench();
+    bench.runner.files.borrow_mut().clear();
+    assert!(message_of(&bench).starts_with(&format!("{prefix}no vm/results.json")));
+    let bench = variant_bench();
+    variant_collects(&bench, String::from("{ not json"), None);
+    assert!(message_of(&bench).starts_with(&format!("{prefix}vm/results.json is malformed")));
+    let bench = variant_bench();
+    variant_collects(&bench, guest_document(json!(true), &[]), None);
+    assert_eq!(message_of(&bench), format!("{prefix}vm/results.json has no result for it"));
+    let bench = variant_bench();
+    variant_collects(&bench, variant_results("skipped", "not today"), None);
+    assert_eq!(
+        message_of(&bench),
+        format!("{prefix}badwire-vmtests skipped it although it is implemented: not today")
+    );
+    let bench = variant_bench();
+    let outside = json!({ "schema_version": 1, "suite": null, "filter": "T-DRV-1",
+        "elevated": true, "tests": [{ "id": "T-DRV-1", "result": "passed", "duration_s": 1.0,
+            "message": VARIANT_PASSED, "artefacts": ["..\\..\\x"] }] });
+    variant_collects(&bench, outside.to_string(), None);
+    assert!(message_of(&bench).starts_with(prefix));
+
+    // A message that says it already is left as it is, and one that is missing gets the words.
+    let report = |message: Option<&str>| TestReport {
+        id: String::from("T-DRV-1"),
+        result: TestResult::Failed,
+        duration_s: 1.0,
+        message: message.map(str::to_owned),
+        artefacts: Vec::new(),
+    };
+    let mut test = report(Some("variant run of no verified release: no"));
+    mark_variant(VARIANT, &mut test);
+    assert_eq!(test.message.as_deref(), Some("variant run of no verified release: no"));
+    let mut test = report(None);
+    mark_variant(VARIANT, &mut test);
+    assert_eq!(test.message.as_deref(), Some("variant run of WinDivert-2.2.1-A"));
+    let mut test = report(Some("no"));
+    mark_variant(VARIANT, &mut test);
+    assert_eq!(test.message.as_deref(), Some("variant run of WinDivert-2.2.1-A: no"));
+
+    // A run without --variant gets no such words: its messages are as they were.
+    let bench = driver_bench();
+    bench.runner.set("payload", vec![Answer::Throw("There is not enough space.")]);
+    let summary = run_t_drv_1(&bench);
+    assert_eq!(
+        t_drv_1(&summary).message.as_deref(),
+        Some("not run: copying the WinDivert archive failed: There is not enough space.")
+    );
 }
