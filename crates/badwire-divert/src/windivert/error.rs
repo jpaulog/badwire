@@ -78,6 +78,10 @@ impl Win32Error {
     /// security software refuses the driver.
     pub const DRIVER_BLOCKED: Self = Self(1275);
 
+    /// `ERROR_SERVICE_DOES_NOT_EXIST` (1060): what `WinDivertOpen` reports with
+    /// `WINDIVERT_FLAG_NO_INSTALL` when no WinDivert driver is loaded.
+    pub const SERVICE_DOES_NOT_EXIST: Self = Self(1060);
+
     /// `TRUST_E_NOSIGNATURE` (0x800B0100): what `WinVerifyTrust` returns for a file that
     /// carries no signature. The official `WinDivert.dll` of release 2.2.2-A is such a file.
     pub const NO_SIGNATURE: Self = Self(0x800B_0100);

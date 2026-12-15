@@ -129,8 +129,9 @@ impl Layer {
 
 /// The flags of `WinDivertOpen` (`WINDIVERT_FLAG_*` in `windivert.h`).
 ///
-/// Only [`OpenFlags::SNIFF`] exists so far: every handle this crate can open today copies
-/// packets and diverts none. The flags of section 3 come with the backend.
+/// Only [`OpenFlags::SNIFF`] and [`OpenFlags::NO_INSTALL`] exist so far: every handle this
+/// crate can open today copies packets and diverts none. The flags of section 3 come with the
+/// backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpenFlags(u64);
 
@@ -138,6 +139,24 @@ impl OpenFlags {
     /// `WINDIVERT_FLAG_SNIFF` (0x0001): the handle gets copies of the packets that match its
     /// filter; the packets themselves are not diverted.
     pub const SNIFF: Self = Self(0x0001);
+
+    /// `WINDIVERT_FLAG_NO_INSTALL` (0x0010): `WinDivertOpen` fails with
+    /// [`Win32Error::SERVICE_DOES_NOT_EXIST`] (1060) when no WinDivert driver is loaded,
+    /// instead of installing and starting one. The flag is in the API since WinDivert 2.0.
+    /// [`WinDivert::open_existing`] always sets it.
+    pub const NO_INSTALL: Self = Self(0x0010);
+
+    /// These flags and those of `other`. `SNIFF` and `NO_INSTALL` are valid together
+    /// (`WINDIVERT_FLAGS_VALID` in `windivert_device.h`).
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every flag of `other` is set in these.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
 
     /// The flag bits as `WinDivertOpen` takes them.
     pub const fn bits(self) -> u64 {
@@ -312,6 +331,30 @@ impl WinDivert {
         }
         Ok(Handle { library: self, raw, closed: false })
     }
+
+    /// Opens a handle like [`WinDivert::open`], but only on a WinDivert driver that is already
+    /// loaded: [`OpenFlags::NO_INSTALL`] is added to `flags`, whatever they are.
+    ///
+    /// With that flag `WinDivertOpen` of WinDivert 2.2.2 never reaches its install path. It
+    /// first opens the device `\\.\WinDivert`; if that does not exist, it returns
+    /// `ERROR_SERVICE_DOES_NOT_EXIST` before it would call `WinDivertDriverInstall`
+    /// (`dll/windivert.c`, release 2.2.2, read and not vendored). So this call does not
+    /// create, start or change a driver service, also when the driver stops between the
+    /// caller's look at the service and this call: the error is then
+    /// [`Win32Error::SERVICE_DOES_NOT_EXIST`]. That holds for the library of a release this
+    /// crate pins, which is the only kind the safe [`WinDivert::load`] loads; of another build
+    /// only its own source can say what the flag does.
+    ///
+    /// The driver that answers is whichever is loaded, whatever file it was started from.
+    pub fn open_existing(
+        &self,
+        filter: &CStr,
+        layer: Layer,
+        priority: i16,
+        flags: OpenFlags,
+    ) -> Result<Handle<'_>, Win32Error> {
+        self.open(filter, layer, priority, flags.with(OpenFlags::NO_INSTALL))
+    }
 }
 
 /// An open WinDivert handle. It is closed exactly once: by [`Handle::close`], or when it is
@@ -384,6 +427,13 @@ mod tests {
     fn the_constants_are_those_of_windivert_h() {
         assert_eq!(Layer::Network.code(), 0);
         assert_eq!(OpenFlags::SNIFF.bits(), 1);
+        assert_eq!(OpenFlags::NO_INSTALL.bits(), 0x10);
+        let both = OpenFlags::SNIFF.with(OpenFlags::NO_INSTALL);
+        assert_eq!(both.bits(), 0x11);
+        assert!(both.contains(OpenFlags::NO_INSTALL) && both.contains(OpenFlags::SNIFF));
+        assert!(!OpenFlags::SNIFF.contains(OpenFlags::NO_INSTALL));
+        // Adding the flag twice changes nothing.
+        assert_eq!(both.with(OpenFlags::NO_INSTALL), both);
         assert_eq!(Param::VersionMajor.code(), 3);
         assert_eq!(Param::VersionMinor.code(), 4);
     }
