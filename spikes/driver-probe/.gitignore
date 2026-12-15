@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# AGENTS.md: never commit WinDivert binaries or probe results.
+
+# Build output of this standalone project (the root .gitignore covers only /target/).
+/target/
+
+# Official WinDivert archives, their unpacked copies and the per-variant results, also in a copy
+# of this folder staged anywhere below it.
+variants/
+work/
+results/
+
+# Any WinDivert file or archive, wherever it lands under this folder, in any letter case; and
+# any binary at all, since this project commits none (a copied driver-probe.exe included).
+[Ww][Ii][Nn][Dd][Ii][Vv][Ee][Rr][Tt]*
+*.[Dd][Ll][Ll]
+*.[Ss][Yy][Ss]
+*.[Ll][Ii][Bb]
+*.[Cc][Aa][Tt]
+*.[Zz][Ii][Pp]
+*.[Ee][Xx][Ee]
+*.[Pp][Dd][Bb]
+
+# Probe and policy-report output saved by hand: this project commits no JSON file at all.
+*.[Jj][Ss][Oo][Nn]

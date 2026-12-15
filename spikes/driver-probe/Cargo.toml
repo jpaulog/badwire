@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Task M0-01 spike: does an official WinDivert driver load under the Windows Driver Policy?
+# A standalone project with its own workspace root, so the main workspace and its commit gate
+# never build it. See docs/findings/driver-policy.md.
+[workspace]
+
+[package]
+name = "driver-probe"
+description = "Loads WinDivert.dll from a folder, opens and closes one sniffing handle, and prints JSON."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+# Certificates come out of the Windows APIs as DER; they are decoded here, in safe code.
+# `hazmat` only exposes the lenient `Raw` profile, so an unusual serial number in a real
+# certificate is still reported instead of failing the whole certificate.
+x509-cert = { version = "0.3.1", default-features = false, features = ["std", "hazmat"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+] }
+
+# The main workspace's lints, repeated because this project is not a member of it.
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+[profile.release]
+debug = "line-tables-only"
