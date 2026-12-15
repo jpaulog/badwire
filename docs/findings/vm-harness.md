@@ -1298,9 +1298,42 @@ its check. What was checked, with clippy only and nothing run:
   configured names changed on purpose, clippy failed with "this lint expectation is
   unfulfilled". That check exists on Windows only, where the call sites are compiled.
 
-What the guard does not see: a call through a function pointer taken some other way, and
-code that is not linted by the gate (the spike in `spikes/driver-probe/`, which has its own
-workspace and its own loader).
+**What the guard sees and what it does not (corrected after the Rust review).** This
+section first said that the guard misses "a call through a function pointer taken some other
+way". That was wrong. The lint fires wherever the function is named, not only where it is
+called: a direct call, a `use ... as` alias, the qualified form `<WinDivert>::load(..)`, the
+re-export path, `let f = WinDivert::load;`, a coercion to a `fn` pointer, and
+`.map(WinDivert::load)`. Each was written as a throwaway in a test of `badwire-vmtests` and
+reported by clippy as "use of a disallowed method"; nothing was run, and the lines were
+removed. A pointer can only be taken by naming the function, and naming it is what is
+caught.
+
+What it really does not see:
+
+- **An `#[allow(clippy::disallowed_methods)]` or `#[expect(...)]`** at the call site or
+  anywhere above it, up to the crate root. The same throwaway run showed it: the call under
+  an `#[allow]` was not reported. Nothing in the gate forbids such an attribute; it shows
+  only in review.
+- **A `clippy.toml` in a member crate.** Clippy takes the first configuration file it finds
+  from the crate's folder upwards and does not merge, so such a file replaces the root one
+  for that crate and the list is gone there. There is none today (only the root one exists).
+- **Code outside the workspace.** The gate's clippy run covers `crates/*` and `xtask`. The
+  spike in `spikes/driver-probe/` has its own workspace and its own loader, and the fuzz
+  crates (`crates/badwire-packet/fuzz` today) have theirs.
+- **Doctests.** Clippy does not lint the code in doc comments, and `cargo test --workspace
+  --doc` runs it: a doc example that calls the loader would run in the gate. Today the
+  `windivert` module has no doc example at all; one that names the loader must be `no_run`
+  or `ignore`.
+- **A new function in `badwire-divert` that loads the library** and is not added to the
+  list: a wrapper around `load` that carries its own `#[expect]`, or a second call to
+  `LoadLibraryExW`. Its callers are not reported. `clippy.toml` says so, and the `unsafe`
+  such a function needs puts it on the list for human review.
+- **A build or a test run without clippy.** `cargo build`, `cargo test` and `cargo nextest
+  run` compile and run a call to the loader without a word. The guard is a lint: it holds
+  for what goes through the gate, and for nothing that is run before the gate.
+
+Since the second slice the same list holds `badwire_doctor::run`, the one function that
+runs doctor's checks on the real machine; all of the above applies to it too.
 
 ### Open for the service, found in review
 
@@ -1668,3 +1701,14 @@ Not changed: a process is told to stop by its ID, a moment after the listing. In
 reused ID in that moment would stop another process of a VM that is restored before the next
 run anyway; the look afterwards compares the creation time, so such a process is not then
 reported as one of the harness's.
+
+### The clippy guard's blind spots were described wrongly
+
+The section "A guard against calling the loader from a host test or tool" (third part) said
+that the guard misses a call through a function pointer. It does not: the lint fires
+wherever the function is named, which the review said and a throwaway clippy run confirmed
+(nothing was run). The section now says what is caught and lists the real misses: an
+`#[allow]` or `#[expect]` at the call site or above, a `clippy.toml` in a member crate, code
+outside the workspace (the spike, the fuzz crates), doctests, a new loading function in
+`badwire-divert` that is not on the list, and anything built or run without clippy. No code
+changed for this point.
