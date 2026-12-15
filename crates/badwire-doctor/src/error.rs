@@ -286,6 +286,13 @@ pub enum FileError {
         /// The program's path.
         PathBuf,
     ),
+    /// The system could not say what a folder's path leads to.
+    Resolve {
+        /// The folder.
+        folder: PathBuf,
+        /// The system's reason.
+        error: String,
+    },
     /// The file could not be opened or read to its end.
     Read(
         /// The system's reason.
@@ -298,6 +305,9 @@ impl fmt::Display for FileError {
         match self {
             Self::Program(error) | Self::Read(error) => f.write_str(error),
             Self::NoFolder(program) => write!(f, "{} has no folder", program.display()),
+            Self::Resolve { folder, error } => {
+                write!(f, "the system could not resolve {}: {error}", folder.display())
+            }
         }
     }
 }
@@ -495,6 +505,11 @@ mod tests {
         assert_eq!(
             FileError::NoFolder(PathBuf::from("badwire.exe")).to_string(),
             "badwire.exe has no folder"
+        );
+        assert_eq!(
+            FileError::Resolve { folder: PathBuf::from("X:\\bin"), error: String::from("gone") }
+                .to_string(),
+            "the system could not resolve X:\\bin: gone"
         );
         assert_eq!(
             PolicyError::NoPolicies.to_string(),

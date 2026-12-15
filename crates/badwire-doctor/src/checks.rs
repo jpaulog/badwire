@@ -121,8 +121,12 @@ pub trait Host {
     fn elevated(&mut self) -> Result<bool, ElevationError>;
     /// The machine's native architecture as Windows names it: `AMD64`, `ARM64` or `x86`.
     fn native_architecture(&mut self) -> Result<String, ArchitectureError>;
-    /// The folder of the running program, where the product ships the WinDivert files.
+    /// The folder of the running program, where the product ships the WinDivert files, by
+    /// the path the program was started through.
     fn program_folder(&mut self) -> Result<PathBuf, FileError>;
+    /// The path the system reports for `folder`: every link, substituted drive and short name
+    /// on it replaced by what it leads to. It only reads.
+    fn resolved_folder(&mut self, folder: &Path) -> Result<PathBuf, FileError>;
     /// The length and SHA-256 of the file at `path`.
     fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError>;
     /// What `WinVerifyTrust` says of the file at `path`.
@@ -254,7 +258,7 @@ fn architecture<H: Host>(host: &mut H) -> Check {
 /// The two WinDivert files beside the program: what they are, and whether they pass the
 /// verification that comes before any load.
 fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
-    let folder = match host.program_folder() {
+    let launched = match host.program_folder() {
         Ok(folder) => folder,
         Err(problem) => {
             let check = Check::new(
@@ -266,6 +270,29 @@ fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
             return (check, None);
         }
     };
+    // The program may have been started through a link, a substituted drive or a short name.
+    // The verification refuses such a path, and doctor has no flag to name another: so the
+    // folder that is read, verified and loaded from is the one the system resolves it to.
+    let folder = match host.resolved_folder(&launched) {
+        Ok(folder) => folder,
+        Err(problem) => {
+            let check = Check::new(
+                DRIVER_FILES,
+                Status::Error,
+                format!("the real path of the program's folder could not be found: {problem}"),
+                json!({
+                    "folder": null,
+                    "launch_folder": launched.display().to_string(),
+                    "verified": false,
+                    "problem": problem.to_string(),
+                }),
+            );
+            return (check, None);
+        }
+    };
+    // The path the program was started through, when it is not the folder's real one.
+    let launch_folder =
+        (folder.as_os_str() != launched.as_os_str()).then(|| launched.display().to_string());
     let mut files = Vec::new();
     for file in DriverFile::ALL {
         let path = folder.join(file.file_name());
@@ -300,13 +327,17 @@ fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
             } else {
                 ""
             };
+            let started = launch_folder.as_ref().map_or_else(String::new, |launched| {
+                format!("; the program was started through {launched}, which leads to that folder")
+            });
             let message = format!(
                 "WinDivert.dll and WinDivert64.sys in {shown} are the pinned files of {}, and \
-                 the driver file's Authenticode signature is valid{library}",
+                 the driver file's Authenticode signature is valid{library}{started}",
                 release.unwrap_or("a release")
             );
             let details = json!({
                 "folder": shown,
+                "launch_folder": launch_folder,
                 "verified": true,
                 "release": release,
                 "failed_check": null,
@@ -318,15 +349,36 @@ fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
         Err(error) => {
             let details = json!({
                 "folder": shown,
+                "launch_folder": launch_folder,
                 "verified": false,
                 "release": null,
                 "failed_check": error.check().to_string(),
                 "failed_file": error.file().map(DriverFile::file_name),
                 "files": files,
             });
+            // The folder is already the one the system resolved, and doctor takes no flag
+            // that names another: a path that is still refused as redirected has no other
+            // spelling to give, so the remedy is where the program is installed.
+            let remedy = "badwire does not load WinDivert through such a path: install badwire \
+                          in a folder that no link, mounted volume or substituted drive leads to";
+            let why = match &error {
+                VerifyError::Redirected { path, resolved, .. } => format!(
+                    "the system resolves {} to {}, although {shown} is the path it reported \
+                     for the program's folder a moment before; {remedy}",
+                    path.display(),
+                    resolved.display()
+                ),
+                VerifyError::LinkOnPath { folder: link, .. } => format!(
+                    "the program's folder is {shown} by its real path, and the folder {} on \
+                     its path is a junction, a symbolic link, a mounted volume or another \
+                     reparse point; {remedy}",
+                    link.display()
+                ),
+                other => other.to_string(),
+            };
             let message = format!(
                 "the WinDivert files beside the program did not pass the verification, so \
-                 WinDivert.dll is not loaded: {error}"
+                 WinDivert.dll is not loaded: {why}"
             );
             (Check::new(DRIVER_FILES, Status::Fail, message, details), None)
         }

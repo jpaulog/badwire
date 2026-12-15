@@ -2046,7 +2046,8 @@ What this changes for callers, **unverified until the VM run**:
 
 - `badwire doctor` verifies the folder of its own executable, as `current_exe` names it.
   Started through a junction, a substituted drive or a short name, `driver_files` is now
-  `fail` (check `folder`, with both paths in the message). Since a `doctor-before` that is
+  `fail` (check `folder`, with both paths in the message). (The eighth part changes this:
+  doctor resolves its folder first.) Since a `doctor-before` that is
   not clean ends the run, a guest path with any such component would end every run with a
   driver test there. The harness starts `C:\badwire-test\bin\badwire.exe` and passes as
   `--windivert` the `x64` folder the guest found under `C:\badwire-test\windivert\unpacked`,
@@ -2245,3 +2246,41 @@ documentation and spec section 3:
 **Unverified until the next VM run:** that no folder above `C:\badwire-test\bin` or above the
 unpacked `x64` folder in the guest is a reparse point. None is expected. A false refusal
 would make `driver_files` fail in `doctor-before` and end the run there.
+
+### Doctor resolves its own folder before it verifies
+
+The review's point: doctor took its folder from `current_exe`, which is the path the program
+was started through. Since `verify` refuses a redirected path, `badwire.exe` started through
+a short-name entry of `PATH`, a junction or a substituted drive made `driver_files` fail with
+the remedy "give the folder by the path the system reports", and doctor has no flag to give
+a folder by.
+
+The change: `checks::Host` has a new method, `resolved_folder`, and `driver_files` calls it
+on the program's folder before anything else. The real one is the new
+`host::folder::resolved`: `std::fs::canonicalize`, then the verbatim prefix taken off
+(`\\?\C:\dir` to `C:\dir`, `\\?\UNC\server\share` to `\\server\share`), in safe code that
+builds on every OS. The files are then hashed, checked and verified in the
+resolved folder, and `loaded_driver` loads from the proof of that verification, so the path
+that was checked and held is the path that is loaded from.
+
+- The details' `folder` is now the resolved path. The new `launch_folder` holds the path
+  the program was started through when it differs, and is null otherwise; the message then
+  ends with "the program was started through ...". `schema_version` stays 1: one key was
+  added, and `folder` still names the folder the files were read in. The owner may see that
+  differently.
+- A folder on a network share resolves to a UNC path, which `verify` refuses as not on a
+  drive letter, as before.
+- A resolved folder that `verify` still refuses with `Redirected` or `LinkOnPath` (a folder
+  with a volume mounted on it or a cloud provider's folder on the path, or a link that
+  changed in between) is worded for whoever runs doctor: it names what was found and says
+  to install badwire in a folder that no link, mounted volume or substituted drive leads to.
+- A folder whose real path cannot be read is `error`, and nothing is verified.
+
+Tests with the fake host: started through a short name, another folder and a drive root,
+the real folder is what is resolved, hashed, verified and reported; a resolution that fails;
+the two refusals and their wording. Tests of `host::folder` on temporary folders: a folder
+and one below it and a folder that is not there, on every OS; the prefix forms and a
+junction (made with `mklink /J`; this host could make one), on Windows.
+
+**Unverified until the next VM run:** `canonicalize` on `C:\badwire-test\bin` in the guest,
+elevated and started detached. It is expected to return the same path.

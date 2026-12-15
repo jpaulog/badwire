@@ -30,6 +30,10 @@ enum Files {
     WrongHash,
     DriverUnsigned,
     BadFolder,
+    /// The system resolves the folder to another path, also after doctor resolved it.
+    Redirected,
+    /// A folder on the path is a reparse point, also after doctor resolved it.
+    LinkOnPath,
 }
 
 /// A host whose every fact is set by the test, and that records what was asked of it.
@@ -37,6 +41,12 @@ struct Fake {
     elevated: Result<bool, ElevationError>,
     architecture: Result<String, ArchitectureError>,
     folder: Result<PathBuf, FileError>,
+    /// What the system resolves the program's folder to; `None` for that same folder.
+    resolved: Option<Result<PathBuf, FileError>>,
+    /// The folders that were verified.
+    verified: Vec<PathBuf>,
+    /// The paths that were hashed.
+    hashed: Vec<PathBuf>,
     files: Files,
     service: Result<Tool, CommandError>,
     version: VersionRead,
@@ -93,6 +103,9 @@ impl Fake {
             elevated: Ok(true),
             architecture: Ok(String::from("AMD64")),
             folder: Ok(PathBuf::from(FOLDER)),
+            resolved: None,
+            verified: Vec::new(),
+            hashed: Vec::new(),
             files: Files::Pinned,
             service: sc_missing(),
             version: VersionRead::Opened { major: Ok(2), minor: Ok(2), close: Ok(()) },
@@ -125,8 +138,15 @@ impl Host for Fake {
         self.folder.clone()
     }
 
+    fn resolved_folder(&mut self, folder: &Path) -> Result<PathBuf, FileError> {
+        self.log.push("resolve");
+        assert_eq!(Ok(folder), self.folder.as_deref(), "the folder that was resolved");
+        self.resolved.clone().unwrap_or_else(|| Ok(folder.to_path_buf()))
+    }
+
     fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError> {
         self.log.push("digest");
+        self.hashed.push(path.to_path_buf());
         let library = path.ends_with("WinDivert.dll");
         match self.files {
             Files::Missing => {
@@ -152,6 +172,7 @@ impl Host for Fake {
 
     fn verify(&mut self, folder: &Path) -> Result<&'static str, VerifyError> {
         self.log.push("verify");
+        self.verified.push(folder.to_path_buf());
         let path = |file: DriverFile| folder.join(file.file_name());
         match self.files {
             Files::Pinned => Ok("verified"),
@@ -173,6 +194,16 @@ impl Host for Fake {
             Files::BadFolder => Err(VerifyError::Folder {
                 folder: folder.to_path_buf(),
                 problem: FolderError::NotOnDrive,
+            }),
+            Files::Redirected => Err(VerifyError::Redirected {
+                file: DriverFile::Dll,
+                path: path(DriverFile::Dll),
+                resolved: PathBuf::from("D:\\elsewhere\\WinDivert.dll"),
+            }),
+            Files::LinkOnPath => Err(VerifyError::LinkOnPath {
+                file: DriverFile::Dll,
+                path: path(DriverFile::Dll),
+                folder: PathBuf::from("C:\\Program Files"),
             }),
         }
     }
@@ -236,6 +267,8 @@ fn the_driver_files_check_reports_hashes_pins_and_both_signature_results() {
     let report = run(&mut Fake::healthy());
     let files = details(&report, DRIVER_FILES);
     assert_eq!(files["folder"], FOLDER);
+    // The program was started through its folder's real path.
+    assert_eq!(files["launch_folder"], Value::Null);
     assert_eq!(files["verified"], true);
     assert_eq!(files["release"], WINDIVERT_2_2_2_A.name);
     let library = &files["files"][0];
@@ -284,6 +317,93 @@ fn files_that_do_not_verify_fail_and_keep_the_library_from_being_loaded() {
     assert_eq!(library["pin_matches"], Value::Null);
     assert_eq!(library["signature_valid"], Value::Null);
     assert_eq!(library["read_problem"], "The system cannot find the file specified.");
+}
+
+#[test]
+fn a_program_started_through_another_path_is_verified_in_its_real_folder() {
+    // Through a short name, a junction or a substituted drive: `verify` would refuse the path
+    // as it was started, and the user could do nothing about it.
+    for launched in ["C:\\PROGRA~1\\badwire", "C:\\tools\\badwire", "X:\\"] {
+        let mut host = Fake {
+            folder: Ok(PathBuf::from(launched)),
+            resolved: Some(Ok(PathBuf::from(FOLDER))),
+            ..Fake::healthy()
+        };
+        let report = run(&mut host);
+        let check = report.check(DRIVER_FILES).unwrap();
+        assert_eq!(check.status, Status::Ok, "{launched}: {}", check.message);
+        assert_eq!(check.details["folder"], FOLDER);
+        assert_eq!(check.details["launch_folder"], launched);
+        assert_eq!(check.details["verified"], true);
+        // What is verified, hashed and reported is the real folder, and nothing else.
+        assert_eq!(host.verified, [PathBuf::from(FOLDER)]);
+        assert_eq!(host.hashed.len(), 2);
+        assert!(host.hashed.iter().all(|path| path.parent() == Some(Path::new(FOLDER))));
+        let library = check.details["files"][0]["path"].as_str().unwrap();
+        assert_eq!(Path::new(library), Path::new(FOLDER).join("WinDivert.dll"));
+        assert!(check.message.contains(FOLDER), "{}", check.message);
+        assert!(
+            check.message.contains(&format!("the program was started through {launched}")),
+            "{}",
+            check.message
+        );
+        assert_eq!(report.verdict, Verdict::Ok);
+    }
+
+    // Started through the real path, the message names one folder and says no more.
+    let report = run(&mut Fake::healthy());
+    let message = &report.check(DRIVER_FILES).unwrap().message;
+    assert!(!message.contains("started through"), "{message}");
+}
+
+#[test]
+fn a_program_folder_that_cannot_be_resolved_is_an_error_and_nothing_is_verified() {
+    let gone = FileError::Resolve { folder: PathBuf::from(FOLDER), error: String::from("gone") };
+    let mut host = Fake { resolved: Some(Err(gone)), ..Fake::healthy() };
+    let report = run(&mut host);
+    let files = report.check(DRIVER_FILES).unwrap();
+    assert_eq!(files.status, Status::Error);
+    assert_eq!(
+        files.message,
+        format!(
+            "the real path of the program's folder could not be found: the system could not \
+             resolve {FOLDER}: gone"
+        )
+    );
+    assert_eq!(files.details["folder"], Value::Null);
+    assert_eq!(files.details["launch_folder"], FOLDER);
+    assert_eq!(files.details["verified"], false);
+    assert!(!host.called("verify") && !host.called("digest"), "{:?}", host.log);
+    assert_eq!(report.verdict, Verdict::Error);
+}
+
+#[test]
+fn a_folder_that_is_still_reached_through_a_link_is_worded_for_whoever_runs_doctor() {
+    // Doctor takes no flag that names a folder, so "give the folder by another path" is no
+    // remedy here: the program has to be installed elsewhere.
+    for (files, detail) in [
+        (
+            Files::Redirected,
+            "the system resolves C:\\Program Files\\badwire\\WinDivert.dll to \
+             D:\\elsewhere\\WinDivert.dll",
+        ),
+        (Files::LinkOnPath, "the folder C:\\Program Files on its path is a junction"),
+    ] {
+        let mut host = Fake { files, service: sc_state(4, "RUNNING"), ..Fake::healthy() };
+        let report = run(&mut host);
+        let check = report.check(DRIVER_FILES).unwrap();
+        assert_eq!(check.status, Status::Fail, "{files:?}");
+        assert_eq!(check.details["failed_check"], "folder", "{files:?}");
+        assert_eq!(check.details["failed_file"], "WinDivert.dll", "{files:?}");
+        assert_eq!(check.details["folder"], FOLDER);
+        let message = &check.message;
+        assert!(message.contains(detail), "{message}");
+        assert!(message.contains("WinDivert.dll is not loaded"), "{message}");
+        assert!(message.contains("install badwire in a folder"), "{message}");
+        assert!(!message.contains("give the folder"), "{message}");
+        assert!(!host.called("open"), "{files:?}: {:?}", host.log);
+        assert_eq!(report.verdict, Verdict::Fail);
+    }
 }
 
 #[test]

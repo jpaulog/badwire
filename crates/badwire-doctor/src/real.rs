@@ -20,7 +20,7 @@ use crate::checks::{
 };
 use crate::error::{ArchitectureError, CommandError, ElevationError, EventLogError, FileError};
 use crate::host::service::{self, Tool, WINDIVERT_SERVICE};
-use crate::host::{architecture, command, elevation, event_log};
+use crate::host::{architecture, command, elevation, event_log, folder};
 
 /// The program that lists the App Control policies, under `System32`.
 const CITOOL: &str = "CiTool.exe";
@@ -46,6 +46,10 @@ impl Host for Windows {
             Some(folder) => Ok(folder.to_path_buf()),
             None => Err(FileError::NoFolder(program)),
         }
+    }
+
+    fn resolved_folder(&mut self, folder: &Path) -> Result<PathBuf, FileError> {
+        folder::resolved(folder)
     }
 
     fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError> {

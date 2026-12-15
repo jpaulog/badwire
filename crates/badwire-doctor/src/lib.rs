@@ -6,7 +6,8 @@
 //! - [`checks`]: the checks, as functions over a [`checks::Host`], which the tests replace
 //!   with a fake.
 //! - [`host`]: the queries: a program run by absolute path with a time limit, the registry,
-//!   elevation, a service's state, the native architecture, an event log.
+//!   elevation, a service's state, the native architecture, an event log, a folder's real
+//!   path.
 //! - [`error`]: why a query failed or its answer could not be read, as typed errors.
 //! - [`run`]: the checks on this machine. Windows only.
 //!

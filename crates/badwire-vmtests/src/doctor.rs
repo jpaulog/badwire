@@ -511,6 +511,10 @@ mod tests {
             Ok(PathBuf::from("C:\\badwire-test\\bin"))
         }
 
+        fn resolved_folder(&mut self, folder: &Path) -> Result<PathBuf, FileError> {
+            Ok(folder.to_path_buf())
+        }
+
         fn digest(&mut self, path: &Path) -> Result<FileDigest, FileError> {
             let sha256 = if path.ends_with("WinDivert.dll") {
                 WINDIVERT_2_2_2_A.dll
