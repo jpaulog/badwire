@@ -2241,8 +2241,9 @@ documentation and spec section 3:
 - Believed, not verified: that a folder with a volume mounted on it has the reparse-point
   attribute, and so is refused. No such folder exists on this host (`mountvol` lists only
   drive letters), and a test may not mount a volume.
-- Folders that are reparse points for another reason (a cloud provider's folder, for one)
-  are refused too. That fails closed.
+- Folders that are reparse points for another reason are refused too. That fails closed.
+  A cloud provider's folder is believed to be one; none was tried (see the open points at
+  the end of the ninth part).
 
 **Unverified until the next VM run:** that no folder above `C:\badwire-test\bin` or above the
 unpacked `x64` folder in the guest is a reparse point. None is expected. A false refusal
@@ -2272,8 +2273,8 @@ that was checked and held is the path that is loaded from.
 - A folder on a network share resolves to a UNC path, which `verify` refuses as not on a
   drive letter, as before.
 - A resolved folder that `verify` still refuses with `Redirected` or `LinkOnPath` (a folder
-  with a volume mounted on it or a cloud provider's folder on the path, or a link that
-  changed in between) is worded for whoever runs doctor: it names what was found and says
+  with a volume mounted on it or, as is believed, a cloud provider's folder on the path, or
+  a link that changed in between) is worded for whoever runs doctor: it names what was found and says
   to install badwire in a folder that no link, mounted volume or substituted drive leads to.
 - A folder whose real path cannot be read is `error`, and nothing is verified.
 
@@ -2523,8 +2524,9 @@ Open points:
   path that has the reparse-point attribute, whatever its tag. That probably includes
   folders kept by a cloud provider, such as OneDrive with Files On-Demand, so badwire
   installed under such a folder would not load WinDivert. It fails closed. It is
-  unconfirmed in both directions: no such folder was tried, and Windows can hide a
-  placeholder's attribute from a program that has not asked to see it.
+  unconfirmed: no such folder was tried. It may also not happen at all, since Windows is
+  believed to hide a placeholder's attribute from a program that has not asked to see it;
+  that was not looked up or tried either.
 - **`is_drive_path` looks at three characters.** The rule for `--badwire` in
   `badwire-vmtests` checks the drive letter, the colon and the backslash and nothing after
   them. It accepts `C:\..\x`, a device name and the syntax of a named stream. That is
