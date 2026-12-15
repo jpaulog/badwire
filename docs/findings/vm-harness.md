@@ -1480,11 +1480,11 @@ Each is written into the spec (sections 2, 3, 7 and 12) and listed here for the 
    audited load (3076) that names WinDivert is a warning and keeps the report clean; a
    blocked load (3077) is a failure. Whether a 3076 should fail T-DRV-1 once the policy
    enforces on the target Windows is for T-DRV-2 and section 14.
-6. **A doctor report that is not clean before the tests does not stop the run.** Section
-   12's step 3 says "an environment problem fails the run here". The run fails, and goes on:
-   the tests still run and everything is collected, since the VM is restored afterwards
-   anyway and a first run on a new Windows build is worth more with all three reports. If
-   the owner wants the run to stop there, it is one `return` in `Run::in_guest`.
+6. **A doctor report that is not clean before the tests (corrected, see the seventh
+   part).** Section 12's step 3 says "an environment problem fails the run here". The first
+   implementation let the run go on to the tests. That was a deviation from spec text that
+   had already decided, and it is corrected: the run fails at `doctor-before` and no test
+   runs.
 7. **Which run takes which report.** The harness takes the reports before and after, so they
    exist even when the test hangs or `badwire-vmtests` dies; the test takes the one during,
    since only it knows when its handle is open. So the verdict of T-DRV-1 in
@@ -1816,3 +1816,32 @@ needs no elevation and reports all six, and the checks that need elevation stay 
 with their reason. The added sentence is gone; section 7 says what the code does. The
 "clean" rule of T-DRV-1 needed no change: any `fail` is not clean, and the harness runs
 doctor elevated.
+
+### A `doctor-before` that fails ends the run there: the spec decided, the first implementation deviated
+
+Section 12's step 3 says: "Installs the service and runs `badwire doctor --json`; an
+environment problem fails the run here." The first implementation recorded a failed
+`doctor-before` step and then still started the tests, and wrote two sentences into section
+12 that said so ("does not stop it there", "The run goes on"). Existing spec text had
+decided the behaviour, so the code was wrong and the sentences were not the implementer's
+to write.
+
+Corrected: when the `doctor-before` report is not clean, or could not be taken (doctor did
+not start, did not end within its limit, wrote no report, or the report could not be
+saved), the harness's work in the guest ends there. `policy-before` and `run` do not
+happen, `badwire-vmtests` is never started, so nothing loads the driver in a VM that doctor
+did not show to be clean. As after any other failed step of a driver run, the collection
+still happens and the run still ends with `final-restore` and `final-start`. The run's
+`reason` is the doctor problem. Every selected, implemented test is reported as an error
+"not run: doctor-before: ...", the form the harness already uses for a test that did not
+run because an earlier step failed; T-DRV-1 lists the saved report (`doctor-before.json`,
+or `doctor-before.txt` when what doctor printed is not a JSON object) among its artefacts.
+
+`doctor-after` is unchanged: a failure there fails its step and the test, and the run goes
+on to the collection. The two sentences are gone from section 12; the step 3 note and the
+Doctor paragraph now say the above, and the numbered step 3 is the text of `main`.
+
+One detail of the collection: when the tests did not start, the `collect` step says that
+the files under `vm/` may come from the checkpoint. After a doctor run that is not true of
+`vm/doctor/` (doctor's stderr and exit code, of this run), and the step's detail now says
+so. Those files are not listed under `artefacts`, as before.

@@ -46,10 +46,13 @@
 //!   `badwire doctor --json` runs in the guest, what it printed is saved in the run folder as
 //!   `doctor-before.json` and `doctor-after.json`, and each report must be clean as
 //!   [`badwire_vmtests::doctor`] defines it. A report that is not clean, or that could not be
-//!   taken, fails its step and so the run, and the run goes on: the tests still run and their
-//!   evidence is collected. Both reports are also part of the verdict of T-DRV-1, whose
-//!   criterion asks for them. `badwire-vmtests` gets `badwire.exe` as `--badwire`, for the
-//!   report T-DRV-1 takes while its handle is open.
+//!   taken, fails its step and so the run. For `doctor-before` that is the environment problem
+//!   of section 12's step 3, and the run fails there: `policy-before` and `run` do not happen,
+//!   so no test loads a driver, and the selected tests are reported as not run, T-DRV-1 with
+//!   the report among its files. Step 11 and the final restore and start still follow. After
+//!   a `doctor-after` that fails, the run goes on to step 11. Both reports are also part of
+//!   the verdict of T-DRV-1, whose criterion asks for them. `badwire-vmtests` gets
+//!   `badwire.exe` as `--badwire`, for the report T-DRV-1 takes while its handle is open.
 //! - `policy-before`, just before `run`, and `policy-after`, after `run` and a settle wait:
 //!   the read-only `spikes/driver-probe/policy-report.ps1` runs in the guest and its JSON is
 //!   saved in the run folder. A failure is a warning and a skipped step, never a failed one.
@@ -679,6 +682,8 @@ impl Run<'_> {
             ),
         );
         if plan.loads_driver() {
+            // A first report that is not clean, or that could not be taken, ends here: the
+            // caller still collects, and the run still restores and starts the VM at its end.
             self.doctor_report("doctor-before", Moment::Before)?;
             self.policy_report("policy-before", Duration::ZERO);
         }
@@ -783,15 +788,21 @@ impl Run<'_> {
     /// what it printed is saved in the run folder, and the report must be clean for `moment`
     /// ([`doctor::judge`]). The report is judged from its document, never from the exit code.
     ///
-    /// A report that is not clean or could not be taken fails the step, and the run goes on:
-    /// what happened is kept for the verdict of T-DRV-1. Only a VM that stopped answering ends
-    /// the run here.
+    /// A report that is not clean or could not be taken fails the step, and what happened is
+    /// kept for the verdict of T-DRV-1. Before the tests that is an environment problem, and
+    /// it ends the run's work in the guest there (section 12, step 3): no test starts, so
+    /// nothing loads a driver in a VM that doctor did not show to be clean. After the tests the
+    /// run goes on, to collect what they left. A VM that stopped answering ends the run at
+    /// either moment.
     fn doctor_report(&mut self, name: &'static str, moment: Moment) -> Result<(), Halt> {
         let since = self.host.now();
         let part = self.doctor_part(name, moment, since)?;
         let duration_s = self.host.now().saturating_sub(since).as_secs_f64();
+        // The step is recorded as failed already; the halt only carries its reason.
+        let halt = (moment == Moment::Before && part.result != TestResult::Passed)
+            .then(|| Halt::Failed(part.message.clone()));
         self.doctor.push((moment, Part { duration_s, ..part }));
-        Ok(())
+        halt.map_or(Ok(()), Err)
     }
 
     /// Runs doctor, records the step `name` and returns its part of the verdict of T-DRV-1.
@@ -1651,10 +1662,14 @@ impl Run<'_> {
                 // evidence and not listed as the run's artefacts (see `finish`).
                 let before = if self.tests_started {
                     ""
-                } else {
+                } else if self.doctor.is_empty() {
                     "; the tests did not start, so any file in vm/ other than eventlog.json \
                      predates them (it may come from the checkpoint) and is not listed as an \
                      artefact"
+                } else {
+                    "; the tests did not start, so any file in vm/ other than eventlog.json and \
+                     what badwire doctor wrote to vm/doctor/ predates them (it may come from \
+                     the checkpoint) and is not listed as an artefact"
                 };
                 let detail = format!(
                     "{} files copied to vm/, {} Event Log entries since the restore{before}",
@@ -1713,7 +1728,15 @@ impl Run<'_> {
             artefacts: Vec::new(),
         };
         let mut report = match guest {
-            None => return error(format!("not run: {}", reason.unwrap_or("the run stopped"))),
+            None => {
+                let mut report = error(format!("not run: {}", reason.unwrap_or("the run stopped")));
+                if entry.id == drv::ID {
+                    // A first doctor report that ended the run is T-DRV-1's evidence of why.
+                    let taken = self.doctor.iter().flat_map(|(_, part)| part.artefacts.clone());
+                    report.artefacts.extend(taken);
+                }
+                return report;
+            }
             Some(Err(why)) => error(why.clone()),
             Some(Ok(results)) => match results.tests.iter().find(|test| test.id == entry.id) {
                 Some(found) if found.result == TestResult::Skipped => error(format!(

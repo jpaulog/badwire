@@ -509,32 +509,89 @@ fn doctor_runs_before_and_after_the_tests_and_both_reports_are_saved() {
 }
 
 #[test]
-fn a_doctor_report_that_is_not_clean_fails_the_run_and_the_tests_still_run() {
-    // Before the tests: a driver is already loaded in the VM.
+fn a_doctor_before_that_is_not_clean_fails_the_run_there_and_no_test_runs() {
+    // A driver is already loaded in the VM: an environment problem, and the run ends here.
     let bench = driver_bench();
     doctor_prints(&bench, &doctor_with_a_driver(), &clean_doctor());
-    let summary = run_driver(&bench);
+    let mut summary = run_t_drv_1(&bench);
     assert!(!summary.passed());
     let before = step(&summary, "doctor-before");
     assert_eq!(before.result, StepResult::Failed);
-    assert!(
-        before.detail.starts_with(
-            "badwire doctor is not clean (saved as doctor-before.json; it exited with 0): before \
-             the test no WinDivert service may exist, and loaded_driver reports the state running"
-        ),
-        "{}",
-        before.detail
-    );
-    // The report is kept, the tests still run and so does everything after them: the run
-    // collects the evidence of the test on a machine that was not clean.
-    assert!(bench.dir.join("doctor-before.json").is_file());
-    assert_eq!(bench.runner.count_from("launch"), 1);
-    assert_eq!(bench.runner.count("policy"), 2);
-    assert_eq!(step(&summary, "doctor-after").result, StepResult::Ok);
+    let problem = "badwire doctor is not clean (saved as doctor-before.json; it exited with 0): \
+                   before the test no WinDivert service may exist, and loaded_driver reports the \
+                   state running";
+    assert!(before.detail.starts_with(problem), "{}", before.detail);
+    // No test starts, so nothing loads the driver, and nothing else is asked of the VM but the
+    // collection. The VM is restored and started as after every driver run.
+    assert_eq!(bench.runner.count_from("launch"), 0, "the tests step never starts");
+    assert_eq!(bench.runner.count_from("doctor-launch"), 1, "doctor ran once");
+    assert_eq!(bench.runner.count("policy"), 0);
+    assert_eq!(names(&summary)[11..], ["doctor-before", "collect", "final-restore", "final-start"]);
     assert_eq!(step(&summary, "collect").result, StepResult::Ok);
     assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
-    assert_eq!(summary.reason, None, "the failed step says why");
+    assert_eq!(step(&summary, "final-start").result, StepResult::Ok);
+    assert_eq!(bench.runner.count("restore"), 2);
+    // What doctor wrote in the VM is of this run, and the collection says so.
+    let collect = &step(&summary, "collect").detail;
+    assert!(collect.contains("the tests did not start"), "{collect}");
+    assert!(collect.contains("and what badwire doctor wrote to vm/doctor/"), "{collect}");
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.starts_with(&format!("doctor-before: {problem}")), "{reason}");
+    // T-DRV-1 did not run. It says why, and lists the report that says so.
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    let message = test.message.as_deref().unwrap();
+    assert!(message.starts_with(&format!("not run: doctor-before: {problem}")), "{message}");
+    assert!(!message.contains("doctor-after"), "{message}");
+    assert_eq!(test.artefacts, ["doctor-before.json"]);
+    assert_eq!(
+        fs::read_to_string(bench.dir.join("doctor-before.json")).unwrap(),
+        doctor_with_a_driver()
+    );
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    assert!(summary.artefacts.contains(&String::from("doctor-before.json")));
+    let junit = fs::read_to_string(bench.dir.join("junit.xml")).unwrap();
+    assert!(junit.contains("doctor-before.json"), "{junit}");
 
+    // Another driver test of the same run does not start either, and lists no report: the
+    // criterion is T-DRV-1's.
+    let bench = driver_bench();
+    doctor_prints(&bench, &doctor_with_a_driver(), &clean_doctor());
+    let summary = run_driver(&bench);
+    assert_eq!(bench.runner.count_from("launch"), 0);
+    let test = driver_test(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().starts_with("not run: doctor-before: "));
+    assert!(test.artefacts.is_empty(), "{:?}", test.artefacts);
+}
+
+#[test]
+fn a_doctor_before_that_could_not_be_taken_fails_the_run_there_and_no_test_runs() {
+    // Nothing showed a clean VM, so no test may load a driver in it.
+    let bench = driver_bench();
+    bench.runner.set("doctor-launch", vec![Answer::Throw("Win32_Process.Create returned 9.")]);
+    let summary = run_t_drv_1(&bench);
+    assert!(!summary.passed());
+    let problem =
+        "doctor-before: starting a process in the VM failed: Win32_Process.Create returned 9.";
+    assert_eq!(step(&summary, "doctor-before").result, StepResult::Failed);
+    assert_eq!(bench.runner.count_from("launch"), 0, "the tests step never starts");
+    assert_eq!(bench.runner.count_from("doctor-launch"), 1, "doctor-after is not tried");
+    assert_eq!(bench.runner.count("policy"), 0);
+    assert_eq!(names(&summary)[11..], ["doctor-before", "collect", "final-restore", "final-start"]);
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+    assert_eq!(step(&summary, "final-start").result, StepResult::Ok);
+    assert_eq!(bench.runner.count("restore"), 2);
+    assert_eq!(summary.reason.as_deref(), Some(problem));
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert_eq!(test.message.as_deref(), Some(format!("not run: {problem}").as_str()));
+    assert!(test.artefacts.is_empty(), "no report was saved: {:?}", test.artefacts);
+    assert!(!bench.dir.join("doctor-before.json").exists());
+}
+
+#[test]
+fn a_doctor_after_that_is_not_clean_fails_the_run_and_the_vm_is_restored() {
     // After the tests: the driver was left behind. A blocked load is not clean either.
     for after in [
         doctor_with_a_driver(),
@@ -549,7 +606,12 @@ fn a_doctor_report_that_is_not_clean_fails_the_run_and_the_tests_still_run() {
         assert!(!summary.passed());
         assert_eq!(step(&summary, "doctor-before").result, StepResult::Ok);
         assert_eq!(step(&summary, "doctor-after").result, StepResult::Failed);
+        // The tests ran, and the run goes on to collect their evidence.
+        assert_eq!(bench.runner.count_from("launch"), 1);
+        assert_eq!(bench.runner.count("policy"), 2);
+        assert_eq!(step(&summary, "collect").result, StepResult::Ok);
         assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+        assert_eq!(summary.reason, None, "the failed step says why");
     }
 }
 
@@ -589,24 +651,32 @@ fn the_verdict_of_t_drv_1_takes_both_doctor_reports() {
         "{message}"
     );
 
-    // A report that could not be taken is an error of the test: nothing showed a clean VM.
+    // A second report that could not be taken is an error of the test: nothing showed a clean
+    // VM after it.
     let bench = driver_bench();
-    bench.runner.set("doctor-launch", vec![Answer::Throw("Win32_Process.Create returned 9.")]);
+    bench.runner.set(
+        "doctor-launch",
+        vec![
+            Answer::Json(json!({ "pid": 50, "created": "2026-12-14T15:04:00.0000000Z" })),
+            Answer::Throw("Win32_Process.Create returned 9."),
+        ],
+    );
     let summary = run_t_drv_1(&bench);
     assert!(!summary.passed());
     let test = t_drv_1(&summary);
     assert_eq!(test.result, TestResult::Error);
     let message = test.message.as_deref().unwrap();
+    assert!(message.contains("; doctor is clean before"), "{message}");
     assert!(
         message.contains(
-            "; doctor-before: starting a process in the VM failed: Win32_Process.Create returned 9."
+            "; doctor-after: starting a process in the VM failed: Win32_Process.Create returned 9."
         ),
         "{message}"
     );
-    assert!(message.contains("; doctor-after: starting a process in the VM failed"), "{message}");
-    assert_eq!(step(&summary, "doctor-before").result, StepResult::Failed);
-    // The test itself still ran.
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Failed);
+    // The test itself ran, and its files are listed with the first report.
     assert_eq!(bench.runner.count_from("launch"), 1);
+    assert!(test.artefacts.contains(&String::from("doctor-before.json")), "{:?}", test.artefacts);
 
     // A run that stopped before doctor ran has no report to show either.
     let bench = driver_bench();
@@ -623,34 +693,46 @@ fn the_verdict_of_t_drv_1_takes_both_doctor_reports() {
 }
 
 #[test]
-fn a_doctor_that_does_not_finish_is_stopped_and_the_run_goes_on() {
-    let bench = driver_bench();
-    bench.runner.set(
-        "doctor-poll",
-        vec![
-            Answer::Json(json!({ "alive": true, "exit_code": null })),
-            Answer::Json(json!({ "alive": true, "exit_code": null })),
-        ],
+fn a_doctor_that_does_not_finish_is_stopped() {
+    let alive = || Answer::Json(json!({ "alive": true, "exit_code": null }));
+    let stopped = format!(
+        "the process did not finish within {} s; 1 of its processes in the VM was stopped: \
+         badwire-vmtests.exe (100)",
+        DOCTOR_LIMIT.as_secs()
     );
+    // Before the tests: the run ends there, with doctor stopped and no test started.
+    let bench = driver_bench();
+    bench.runner.set("doctor-poll", vec![alive(), alive()]);
     let summary = run_driver(&bench);
     assert!(!summary.passed());
     let before = step(&summary, "doctor-before");
     assert_eq!(before.result, StepResult::Failed);
-    assert_eq!(
-        before.detail,
-        format!(
-            "the process did not finish within {} s; 1 of its processes in the VM was stopped: \
-             badwire-vmtests.exe (100)",
-            DOCTOR_LIMIT.as_secs()
-        )
-    );
+    assert_eq!(before.detail, stopped);
     assert!(before.duration_s >= DOCTOR_LIMIT.as_secs_f64());
     assert!(before.duration_s < DOCTOR_LIMIT.as_secs_f64() + 60.0, "{}", before.duration_s);
-    // The tests ran all the same, and the second doctor run was tried too.
+    assert_eq!(bench.runner.count("stop"), 1);
+    assert_eq!(bench.runner.count_from("launch"), 0, "the tests step never starts");
+    assert_eq!(bench.runner.count_from("doctor-launch"), 1);
+    assert_eq!(driver_test(&summary).result, TestResult::Error);
+    assert_eq!(names(&summary)[11..], ["doctor-before", "collect", "final-restore", "final-start"]);
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+
+    // After the tests: the step fails, and the run goes on to collect what the tests left.
+    let bench = driver_bench();
+    bench.runner.set(
+        "doctor-poll",
+        vec![Answer::Json(json!({ "alive": false, "exit_code": "0" })), alive(), alive()],
+    );
+    let summary = run_driver(&bench);
+    assert!(!summary.passed());
+    assert_eq!(step(&summary, "doctor-before").result, StepResult::Ok);
+    let after = step(&summary, "doctor-after");
+    assert_eq!(after.result, StepResult::Failed);
+    assert_eq!(after.detail, stopped);
     assert_eq!(bench.runner.count_from("launch"), 1);
     assert_eq!(driver_test(&summary).result, TestResult::Passed);
-    assert_eq!(step(&summary, "doctor-after").result, StepResult::Failed);
-    assert_eq!(bench.runner.count("stop"), 2);
+    assert_eq!(bench.runner.count("stop"), 1);
+    assert_eq!(step(&summary, "collect").result, StepResult::Ok);
     assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
 }
 
@@ -701,7 +783,7 @@ fn a_doctor_that_prints_no_report_fails_its_step_and_what_it_printed_is_kept() {
         let before = step(&summary, "doctor-before");
         assert_eq!(before.result, StepResult::Failed, "{expected}");
         assert!(before.detail.starts_with(expected), "{expected}: {}", before.detail);
-        assert_eq!(bench.runner.count_from("launch"), 1, "{expected}: the tests ran");
+        assert_eq!(bench.runner.count_from("launch"), 0, "{expected}: no test started");
         assert_eq!(step(&summary, "final-restore").result, StepResult::Ok, "{expected}");
     }
     let bench = driver_bench();
@@ -799,7 +881,8 @@ fn the_harness_gives_doctor_more_time_than_its_programs_can_take() {
 }
 
 #[test]
-fn a_doctor_report_that_cannot_be_saved_fails_its_step_and_the_run_goes_on() {
+fn a_doctor_report_that_cannot_be_saved_fails_its_step() {
+    // The first report: it was not taken, so the run ends there.
     let bench = driver_bench();
     // A folder stands where the report belongs, so writing the file fails.
     fs::create_dir_all(bench.dir.join("doctor-before.json")).unwrap();
@@ -812,12 +895,25 @@ fn a_doctor_report_that_cannot_be_saved_fails_its_step_and_the_run_goes_on() {
         "{}",
         before.detail
     );
-    // The tests ran, the second report was saved, and T-DRV-1 carries the error.
-    assert_eq!(bench.runner.count_from("launch"), 1);
-    assert_eq!(step(&summary, "doctor-after").result, StepResult::Ok);
+    assert_eq!(bench.runner.count_from("launch"), 0, "no test started");
     let test = t_drv_1(&summary);
     assert_eq!(test.result, TestResult::Error);
-    assert!(test.message.as_deref().unwrap().contains("could not be written"));
+    let message = test.message.as_deref().unwrap();
+    assert!(message.starts_with("not run: doctor-before: doctor-before.json could not"));
+    assert!(test.artefacts.is_empty(), "{:?}", test.artefacts);
+
+    // The second report: the tests ran, the first report was saved, T-DRV-1 carries the error.
+    let bench = driver_bench();
+    fs::create_dir_all(bench.dir.join("doctor-after.json")).unwrap();
+    let summary = run_t_drv_1(&bench);
+    assert!(!summary.passed());
+    assert_eq!(step(&summary, "doctor-before").result, StepResult::Ok);
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Failed);
+    assert_eq!(bench.runner.count_from("launch"), 1);
+    assert_eq!(step(&summary, "collect").result, StepResult::Ok);
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().contains("doctor-after.json could not be written"));
 }
 
 #[test]
