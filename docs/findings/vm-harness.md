@@ -1681,8 +1681,10 @@ with its error silenced it says nothing when it could not end one.
 
 Now the guest's part of the script lists the processes (ID, name, creation time), tells each
 to stop, and then looks for each again by its ID and its creation time, every 200 ms for at
-most 5 s. Its answer has two lists, `stopped` and `alive`, each of `{ id, name }`. All of
-it is still inside the one guest script block, so the guard test covers it; `Start-Sleep`
+most 5 s. Its answer has two lists, `stopped` and `alive`, each of strings such as
+`badwire-probe.exe (104)`: lists of strings are what the answers of `collect` and `payload`
+already bring across PowerShell Direct, and a list of objects inside an answer has not
+crossed it in any run. All of it is still inside the one guest script block, so the guard test covers it; `Start-Sleep`
 joined the list of commands a harness script may use.
 
 The harness's message names the processes ("1 of its processes in the VM was stopped:
@@ -1696,7 +1698,8 @@ Checked on this host, not in a VM: a test runs the guest's part of the script lo
 against one process that the test itself starts, a copy of `ping.exe` in a temporary folder
 of its own that pings `127.0.0.1`. With `Stop-Process` replaced by a function that does
 nothing, the process is reported under `alive` and still runs; with the real cmdlet it is
-reported under `stopped` and is gone; a third call finds nothing. The script matches
+reported under `stopped` and is gone; a third call finds nothing. The answer is read after
+a pass through PowerShell's serializer and back at depth 1. The script matches
 processes by the folder of their program, so nothing else on the host is in its reach.
 
 Not changed: a process is told to stop by its ID, a moment after the listing. In the guest a

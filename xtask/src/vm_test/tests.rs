@@ -412,10 +412,7 @@ impl Bench {
                 Answer::Json(json!({ "exists": true, "text": echo })),
             ],
         );
-        runner.json(
-            "stop",
-            json!({ "stopped": [{ "id": 100, "name": "badwire-vmtests.exe" }], "alive": [] }),
-        );
+        runner.json("stop", json!({ "stopped": ["badwire-vmtests.exe (100)"], "alive": [] }));
         runner.json("collect", json!({ "events": 12, "files": ["results.json"] }));
         runner.writes("collect", dir.join("vm").join("results.json"), guest_results("passed"));
         let host = FakeHost {
@@ -942,8 +939,8 @@ fn a_process_that_survives_the_stop_is_named_and_the_evidence_called_partial() {
     bench.runner.json(
         "stop",
         json!({
-            "stopped": [{ "id": 100, "name": "badwire-vmtests.exe" }],
-            "alive": [{ "id": 104, "name": "badwire-probe.exe" }],
+            "stopped": ["badwire-vmtests.exe (100)"],
+            "alive": ["badwire-probe.exe (104)"],
         }),
     );
     let summary = bench.smoke();
@@ -964,15 +961,15 @@ fn a_process_that_survives_the_stop_is_named_and_the_evidence_called_partial() {
 
 #[test]
 fn the_stop_says_what_it_found() {
-    let process =
-        |id: u32, name: &str| crate::vm_actions::GuestProcess { id, name: name.to_owned() };
+    let process = |id: u32, name: &str| format!("{name} ({id})");
     let nothing = Stopped { stopped: vec![], alive: vec![] };
     assert_eq!(nothing.message(), "none of its processes ran in the VM any more");
     assert_eq!(nothing.survivors(), None);
     let both = Stopped { stopped: vec![process(1, "a.exe"), process(2, "b.exe")], alive: vec![] };
     assert_eq!(both.message(), "2 of its processes in the VM were stopped: a.exe (1), b.exe (2)");
     assert_eq!(both.survivors(), None);
-    let neither = Stopped { stopped: vec![], alive: vec![process(1, "a.exe"), process(2, "")] };
+    let neither =
+        Stopped { stopped: vec![], alive: vec![process(1, "a.exe"), String::from("process 2")] };
     assert_eq!(
         neither.message(),
         "2 of its processes in the VM still run after they were told to stop: a.exe (1), \
@@ -1067,10 +1064,7 @@ fn a_failing_switch_part_fails_the_test() {
     *bench.host.probes.borrow_mut() =
         vec![ProbeRun { code: Some(0), stdout: probe_document("connect", refused), error: None }]
             .into();
-    bench.runner.json(
-        "stop",
-        json!({ "stopped": [], "alive": [{ "id": 104, "name": "badwire-probe.exe" }] }),
-    );
+    bench.runner.json("stop", json!({ "stopped": [], "alive": ["badwire-probe.exe (104)"] }));
     let summary = bench.smoke();
     assert_eq!(step(&summary, "switch").result, StepResult::Failed);
     assert_eq!(
