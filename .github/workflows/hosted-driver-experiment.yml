@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Task M0-10, step 1: does the official WinDivert driver load on a GitHub-hosted Windows runner?
+# Started by hand only (specification, section 12, Hosted CI). It loads a kernel driver on the
+# hosted runner, a throwaway VM that GitHub owns; it never runs on a developer's machine.
+# A driver that does not load is a valid result: the job stays green, uploads the JSON and says
+# so in its summary. It fails only when the experiment itself broke. See
+# docs/findings/hosted-ci-driver.md.
+name: Hosted driver experiment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The official release archive and its SHA-256, the same as in xtask.toml and
+  # docs/findings/driver-policy.md ("Provenance of the downloaded archive").
+  WINDIVERT_URL: https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+  WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+  CARGO_TERM_COLOR: always
+
+jobs:
+  driver-load:
+    name: Load the driver on a hosted runner
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Build driver-probe
+        # Run from the probe's folder: its .cargo/config.toml links the C runtime statically,
+        # and main.rs refuses to compile without it. Do not set RUSTFLAGS.
+        working-directory: spikes/driver-probe
+        run: cargo build --release --locked
+
+      - name: Prepare the output folder and record the runner
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $nt = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          [ordered]@{
+            schema_version = 1
+            workflow_run   = $env:GITHUB_RUN_ID
+            run_attempt    = $env:GITHUB_RUN_ATTEMPT
+            commit         = $env:GITHUB_SHA
+            runner_os      = $env:RUNNER_OS
+            runner_arch    = $env:RUNNER_ARCH
+            image_os       = $env:ImageOS
+            image_version  = $env:ImageVersion
+            windows_build  = "$($nt.CurrentBuild).$($nt.UBR)"
+            display_version = $nt.DisplayVersion
+            product_name   = $nt.ProductName
+            archive_url    = $env:WINDIVERT_URL
+            archive_sha256 = $env:WINDIVERT_SHA256
+          } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'runner.json')
+
+      - name: Download the WinDivert archive and verify its SHA-256
+        # Nothing is unpacked or run unless the hash matches.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dl = Join-Path $env:RUNNER_TEMP 'windivert-download'
+          New-Item -ItemType Directory -Path $dl | Out-Null
+          $zip = Join-Path $dl 'WinDivert-2.2.2-A.zip'
+          Invoke-WebRequest -Uri $env:WINDIVERT_URL -OutFile $zip -MaximumRedirection 5
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDIVERT_SHA256) {
+            Remove-Item -LiteralPath $zip -Force
+            throw "SHA-256 mismatch for the WinDivert archive: expected $($env:WINDIVERT_SHA256), got $actual. Nothing was unpacked."
+          }
+          "archive hash verified: $actual"
+
+      - name: Unpack the archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'windivert-download\WinDivert-2.2.2-A.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'windivert-unpacked'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          $x64 = Join-Path $dest 'WinDivert-2.2.2-A\x64'
+          foreach ($name in 'WinDivert.dll', 'WinDivert64.sys') {
+            if (-not (Test-Path -LiteralPath (Join-Path $x64 $name) -PathType Leaf)) {
+              throw "the archive has no $name in $x64"
+            }
+          }
+          "WINDIVERT_X64=$x64" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Policy report before the probe
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File spikes/driver-probe/policy-report.ps1 |
+            Out-File -Encoding utf8 (Join-Path $out 'policy-before.json')
+          $code = $LASTEXITCODE
+          $code | Out-File -Encoding ascii (Join-Path $out 'policy-before.exit')
+          if ($code -ne 0) { Write-Warning "policy-report.ps1 exited with $code" }
+          exit 0
+
+      - name: Run driver-probe
+        # This is the step that loads the driver. The probe's own exit code is saved, not
+        # propagated: the verdict step reads it.
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
+          $exe = Join-Path $PWD 'spikes/driver-probe/target/release/driver-probe.exe'
+          & $exe --pretty $env:WINDIVERT_X64 | Out-File -Encoding utf8 (Join-Path $out 'probe.json')
+          $code = $LASTEXITCODE
+          $code | Out-File -Encoding ascii (Join-Path $out 'probe.exit')
+          "driver-probe exited with $code"
+          exit 0
+
+      - name: Policy report after the probe
+        if: always()
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
+          if (-not (Test-Path -LiteralPath $out)) { exit 0 }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File spikes/driver-probe/policy-report.ps1 |
+            Out-File -Encoding utf8 (Join-Path $out 'policy-after.json')
+          $code = $LASTEXITCODE
+          $code | Out-File -Encoding ascii (Join-Path $out 'policy-after.exit')
+          if ($code -ne 0) { Write-Warning "policy-report.ps1 exited with $code" }
+          exit 0
+
+      - name: Verdict
+        # Decides from the probe's exit code and JSON. Written to the job summary and to
+        # verdict.json. The step fails only when the experiment broke.
+        if: always()
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
+          if (-not (Test-Path -LiteralPath $out)) { New-Item -ItemType Directory -Path $out | Out-Null }
+
+          function Read-Json([string] $Name) {
+            $path = Join-Path $out $Name
+            if (-not (Test-Path -LiteralPath $path)) { return $null }
+            try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json) } catch { return $null }
+          }
+          function Read-Exit([string] $Name) {
+            $path = Join-Path $out $Name
+            if (-not (Test-Path -LiteralPath $path)) { return $null }
+            $text = (Get-Content -LiteralPath $path -Raw).Trim()
+            $number = 0
+            if ([int]::TryParse($text, [ref] $number)) { return $number } else { return $null }
+          }
+
+          $probe = Read-Json 'probe.json'
+          $probeExit = Read-Exit 'probe.exit'
+          $before = Read-Json 'policy-before.json'
+          $after = Read-Json 'policy-after.json'
+          $runner = Read-Json 'runner.json'
+
+          $verdict = 'experiment_broke'
+          $why = @()
+          $errorCode = $null
+          $errorName = $null
+          $outcome = $null
+          if ($null -ne $probe) { $outcome = $probe.outcome }
+
+          if ($null -eq $probeExit) {
+            $why += 'driver-probe did not finish or never ran (no exit code was saved)'
+          } elseif ($null -eq $probe -or $probe.schema_version -ne 1) {
+            $why += "driver-probe exited with $probeExit and printed no JSON document with schema_version 1"
+          } elseif ($probeExit -eq 0 -and $outcome -eq 'opened') {
+            $verdict = 'driver_loaded'
+          } elseif ($probeExit -eq 0 -and $outcome -eq 'open_failed') {
+            $errorCode = $probe.open.error.code
+            $errorName = $probe.open.error.name
+            if ($errorCode -eq 5) {
+              # The runner should be elevated; access denied says the probe lacked the rights.
+              $why += 'WinDivertOpen failed with ERROR_ACCESS_DENIED (5): the probe was not elevated, so this says nothing about the policy'
+            } elseif (@(577, 1275, 4551, 4552, 4553) -contains $errorCode) {
+              $verdict = 'driver_blocked'
+            } else {
+              $verdict = 'driver_not_loaded_other'
+            }
+          } else {
+            # Exit 1 (load_failed, not_attempted), 2 (usage error), or an outcome that does not
+            # match the exit code.
+            $why += "driver-probe exited with $probeExit, outcome '$outcome': it could not attempt the open"
+            if ($null -ne $probe -and $probe.problems) { $why += @($probe.problems) }
+          }
+          if ($null -eq $before -or $null -eq $after) {
+            $why += 'a policy-report.ps1 output is missing or is not valid JSON'
+            if ($verdict -ne 'experiment_broke') { $verdict = 'experiment_broke' }
+          }
+
+          $mode = if ($null -ne $before) { $before.driver_policy.mode } else { $null }
+          $build = if ($null -ne $before) { $before.windows.build } else { $null }
+          [ordered]@{
+            schema_version = 1
+            verdict        = $verdict
+            probe_exit     = $probeExit
+            probe_outcome  = $outcome
+            error_code     = $errorCode
+            error_name     = $errorName
+            policy_mode_before = $mode
+            windows_build  = $build
+            notes          = $why
+          } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'verdict.json')
+
+          $lines = @(
+            '## Hosted driver experiment',
+            '',
+            "- **Verdict:** ``$verdict``",
+            "- Runner image: ``$($runner.image_os) $($runner.image_version)``",
+            "- Windows build: ``$build``",
+            "- Windows Driver Policy mode (before the probe): ``$mode``",
+            "- driver-probe exit code: ``$probeExit``, outcome: ``$outcome``",
+            "- WinDivertOpen error: ``$errorCode $errorName``"
+          )
+          foreach ($line in $why) { $lines += "- Note: $line" }
+          switch ($verdict) {
+            'driver_loaded'           { $lines += '- The official driver loaded on this runner.' }
+            'driver_blocked'          { $lines += '- Windows refused the driver. This is a valid result, not a failure.' }
+            'driver_not_loaded_other' { $lines += '- The driver did not load, for a reason that is not one of the known policy codes. This is a valid result; read probe.json.' }
+            default                   { $lines += '- The experiment itself broke, so there is no result. Read the step logs and the artefact.' }
+          }
+          $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($verdict -eq 'experiment_broke') { exit 1 }
+
+      - name: Upload the JSON outputs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosted-driver-experiment
+          path: ${{ runner.temp }}/hosted-driver-out/
+          if-no-files-found: warn
+          retention-days: 90
