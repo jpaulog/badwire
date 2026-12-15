@@ -100,8 +100,30 @@ no Microsoft page was opened for them. The first run's events confirm or contrad
 Why not `Get-AuthenticodeSignature`: it reports one signature (the first, or a catalog signature
 if the file has none), only the signer and timestamper certificates without the chain or its
 status bits, and it would mean the probe starts PowerShell. A driver file can carry several signatures (for
-example SHA-1 and SHA-256), and which of them, if any, Windows accepts is the question; the
-WinDivert files' signatures have not been looked at yet.
+example SHA-1 and SHA-256), and which of them, if any, Windows accepts is the question. No
+signer chain of a WinDivert file has been read yet; what is known so far is whether the two
+x64 files of 2.2.2-A carry a signature at all:
+
+**PE headers of the 2.2.2-A x64 files (read on 15 December 2026).** The session that
+orchestrates task M0-09 read the PE headers of two entries of `WinDivert-2.2.2-A.zip` from the
+zip stream on the host, in memory; nothing was written to disk, loaded or run. This is a
+reading of file headers, not a probe result: `driver-probe` and both scripts still have not
+run anywhere.
+
+- `x64/WinDivert.dll`: the certificate table is empty (security directory offset 0, size 0).
+  The official library carries **no embedded signature**.
+- `x64/WinDivert64.sys`: a certificate table at file offset 72704, 21440 bytes long. The
+  driver file carries an embedded signature. Who signed it, with how many signatures, and how
+  its chain builds are not known.
+
+What follows from it: `WinVerifyTrust` can only say "no signature" of the library, so a rule
+that asks both files for a valid Authenticode signature refuses the official release. Spec
+section 3 said to ship the "signed `WinDivert.dll` and `WinDivert64.sys`" and to "verify the
+Authenticode signature at start"; task M0-09 corrected it to what is true (the library is
+checked by its SHA-256 pin, the driver file by its pin and its signature, and with the pin
+off both need a signature). That correction also changes what section 10's install-directory
+control means by "signature checks", so it needs the owner's review
+(`docs/findings/vm-harness.md`, third part).
 
 Limits, which the report repeats in `authenticode.method`:
 

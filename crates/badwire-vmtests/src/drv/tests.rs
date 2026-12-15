@@ -47,7 +47,9 @@ struct State {
     loaded: bool,
     digests_match: bool,
     digest_problem: Option<String>,
-    trust: Result<(), Win32Error>,
+    /// What `WinVerifyTrust` says of the library and of the driver file.
+    trust_dll: Result<(), Win32Error>,
+    trust_sys: Result<(), Win32Error>,
     verify_error: Option<VerifyError>,
     signers: Result<Value, String>,
     load_error: Option<LoadError>,
@@ -83,7 +85,9 @@ impl State {
             loaded: false,
             digests_match: true,
             digest_problem: None,
-            trust: Ok(()),
+            // As the official files are: the library carries no signature, the driver does.
+            trust_dll: Err(Win32Error::NO_SIGNATURE),
+            trust_sys: Ok(()),
             verify_error: None,
             signers: Ok(json!([{ "status": "Valid" }, { "status": "Valid" }])),
             load_error: None,
@@ -304,7 +308,7 @@ impl<'m> Machine for &'m Fake {
         let mut state = self.0.borrow_mut();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         state.log.push(format!("authenticode {name}"));
-        state.trust
+        if name == "WinDivert.dll" { state.trust_dll } else { state.trust_sys }
     }
 
     fn signers(&mut self, folder: &Path) -> Result<Value, String> {
@@ -323,6 +327,10 @@ impl<'m> Machine for &'m Fake {
 
     fn release(&self, _verified: &Proof) -> Option<&'static str> {
         Some(WINDIVERT_2_2_2_A.name)
+    }
+
+    fn dll_signature(&self, _verified: &Proof) -> Result<(), Win32Error> {
+        self.0.borrow().trust_dll
     }
 
     fn load(&mut self, _verified: &Proof) -> Result<FakeLibrary<'m>, LoadError> {
@@ -478,10 +486,20 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
         "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"
     );
     assert!(evidence.files.iter().all(|file| file.pin_matches == Some(true)));
-    assert!(evidence.files.iter().all(|file| file.authenticode_valid));
+    // The official library carries no signature, and that is recorded, not refused; the
+    // driver file's signature is valid.
+    assert!(!evidence.files[0].authenticode_valid);
+    assert_eq!(
+        evidence.files[0].authenticode_error.as_ref().unwrap().name,
+        Some("TRUST_E_NOSIGNATURE")
+    );
+    assert!(evidence.files[1].authenticode_valid && evidence.files[1].authenticode_error.is_none());
     let verification = evidence.verification.as_ref().unwrap();
     assert!(verification.passed);
     assert_eq!(verification.release, Some("WinDivert 2.2.2-A x64"));
+    // The library passed on its pin, without a signature.
+    assert_eq!(verification.library_signed, Some(false));
+    assert_eq!(verification.library_signature_error.as_ref().unwrap().hex, "0x800B0100");
     assert!(evidence.signers.as_ref().unwrap().collected);
     assert!(evidence.load.as_ref().unwrap().ok);
     let open = evidence.open.as_ref().unwrap();
@@ -689,8 +707,7 @@ fn verification_errors() -> Vec<(VerifyError, TestResult, &'static str, Option<&
             VerifyError::Untrusted {
                 file: DriverFile::Sys,
                 path: sys,
-                // TRUST_E_NOSIGNATURE.
-                status: Win32Error::from_hresult(0x800B_0100_u32.cast_signed()),
+                status: Win32Error::NO_SIGNATURE,
             },
             TestResult::Failed,
             "Authenticode",
@@ -706,7 +723,7 @@ fn files_that_fail_the_verification_are_never_loaded() {
         let fake = Fake::with(|state| {
             state.verify_error = Some(error);
             state.digests_match = false;
-            state.trust = Err(Win32Error::from_hresult(0x800B_0100_u32.cast_signed()));
+            state.trust_sys = Err(Win32Error::NO_SIGNATURE);
         });
         let evidence = fake.run();
         assert_eq!(evidence.result, Some(result), "{check}");
@@ -715,6 +732,7 @@ fn files_that_fail_the_verification_are_never_loaded() {
         assert_eq!(fake.count("verify"), 1);
         let verification = evidence.verification.as_ref().unwrap();
         assert!(!verification.passed && verification.release.is_none());
+        assert!(verification.library_signed.is_none());
         assert_eq!(verification.failed_check.as_deref(), Some(check));
         assert_eq!(verification.failed_file, file);
         assert_eq!(verification.detail.as_deref(), Some(text.as_str()));
@@ -806,6 +824,34 @@ fn a_library_that_does_not_load_fails_the_test() {
     assert_eq!(fake.count("open"), 0);
     assert!(evidence.open.is_none());
     assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+}
+
+#[test]
+fn a_library_that_is_signed_is_recorded_as_signed() {
+    let fake = Fake::with(|state| state.trust_dll = Ok(()));
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Passed));
+    let verification = evidence.verification.as_ref().unwrap();
+    assert_eq!(verification.library_signed, Some(true));
+    assert!(verification.library_signature_error.is_none());
+    assert!(evidence.files[0].authenticode_valid);
+}
+
+#[test]
+fn a_library_the_binding_does_not_know_is_not_loaded_and_fails_the_test() {
+    let error = LoadError::UnknownLibrary {
+        path: PathBuf::from(FOLDER).join("WinDivert.dll"),
+        found: FileDigest { len: 5, sha256: Sha256Digest::new([7; 32]) },
+    };
+    let text = error.to_string();
+    let fake = Fake::with(|state| state.load_error = Some(error));
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(evidence.reasons, [format!("WinDivert.dll was not loaded: {text}")]);
+    // No call was made, so there is no Win32 error to record.
+    let load = evidence.load.as_ref().unwrap();
+    assert!(!load.ok && load.error.is_none());
+    assert_eq!(fake.count("open"), 0);
 }
 
 #[test]

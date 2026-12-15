@@ -9,7 +9,8 @@
 //!
 //! `WinDivertOpen` installs and starts a kernel driver, so the library that does it is never
 //! loaded on trust. `verify` checks a folder and returns a `Verified`; `WinDivert::load` takes
-//! only that. (These three exist on Windows only.) The checks, in order:
+//! only that, and loads only the library of a release this crate itself pins. (These three
+//! exist on Windows only.) The checks, in order:
 //!
 //! 1. **The folder.** An absolute path on a drive letter, without `..`, at most
 //!    [`MAX_FOLDER_UTF16`] UTF-16 units long. A relative path is refused, so nothing is loaded
@@ -17,9 +18,25 @@
 //! 2. **The SHA-256 pin.** `WinDivert.dll` and `WinDivert64.sys` must be the files of one
 //!    release in the caller's [`PinPolicy`]; [`DEFAULT_PINS`] holds the official 2.2.2-A files.
 //!    The caller can pass other pins or turn the pin off.
-//! 3. **Authenticode.** `WinVerifyTrust` must accept both files. This check has no switch.
+//! 3. **Authenticode.** `WinVerifyTrust` must accept `WinDivert64.sys`, always. It must
+//!    accept `WinDivert.dll` too when the pin is off. A pinned `WinDivert.dll` that carries no
+//!    signature passes on its pin, and what `WinVerifyTrust` said of it is kept in the
+//!    `Verified`: the official 2.2.2-A x64 library is not signed, only the driver is
+//!    (`docs/findings/driver-policy.md`).
 //!
 //! A [`VerifyError`] says which check failed and for which file.
+//!
+//! # Another build is loaded only through `unsafe`
+//!
+//! This crate calls three exports of the library through function signatures written from
+//! `windivert.h` of release 2.2.2. Of a library whose SHA-256 is in [`DEFAULT_PINS`] it knows
+//! that they fit. Of any other it does not: a caller's own pins and
+//! [`PinPolicy::Unpinned`] verify the files, not what they export. So the safe
+//! `WinDivert::load` refuses such a library ([`LoadError::UnknownLibrary`]), and the `unsafe`
+//! `WinDivert::load_unpinned` takes it, with the caller answering for the signatures. Since
+//! `unsafe` code lives only in this crate, a host that is to load an Administrator's own
+//! build needs a function here that takes that responsibility; none exists yet
+//! (`docs/findings/vm-harness.md`).
 //!
 //! # What the Authenticode check is, and is not
 //!
@@ -39,6 +56,10 @@
 //!   the folder between the check and the load defeats both checks; the folder must be one
 //!   that only Administrators can write to. Closing that window is an open question for the
 //!   service (`docs/findings/vm-harness.md`).
+//! - The library's own dependencies are resolved from its folder first and then from
+//!   `System32` (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`). A DLL that someone puts beside
+//!   `WinDivert.dll` under the name of one of its imports is loaded unchecked, which is one
+//!   more reason for the folder's access rights.
 //! - `WinDivertOpen` uses a WinDivert driver that is already loaded, or a `WinDivert` service
 //!   that is already registered, whatever file it points at
 //!   (`docs/findings/driver-policy.md`). The checks cover the files in the folder, not a driver

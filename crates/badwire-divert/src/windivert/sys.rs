@@ -29,7 +29,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::core::BOOL;
 
-use super::error::{LoadError, Win32Error};
+use super::error::{DriverFile, LoadError, Win32Error};
 use super::verify::Verified;
 
 /// `HANDLE WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority,
@@ -185,24 +185,63 @@ fn symbol(module: HMODULE, name: &'static CStr, shown: &'static str) -> Result<R
     }
 }
 
+/// Refuses a verified library that is not one of this crate's own pinned releases
+/// ([`Verified::library_is_known`]): the gate of the safe [`WinDivert::load`].
+pub(super) fn refuse_unknown_library(verified: &Verified) -> Result<(), LoadError> {
+    if verified.library_is_known() {
+        Ok(())
+    } else {
+        Err(LoadError::UnknownLibrary {
+            path: verified.dll_path().to_path_buf(),
+            found: verified.digest(DriverFile::Dll),
+        })
+    }
+}
+
 impl WinDivert {
     /// Loads the `WinDivert.dll` that `verified` names, by its absolute path, and looks up the
     /// exports. The library's own dependencies are searched for only in its folder and in
     /// `System32` (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`), never
     /// in the current directory or on `PATH`.
     ///
+    /// Only the library of a release this crate itself pins is loaded
+    /// ([`Verified::library_is_known`]); any other, verified with the caller's own pins or
+    /// with the pin off, is refused with [`LoadError::UnknownLibrary`] before anything is
+    /// loaded. The exports are called with the signatures of WinDivert 2.2, and the SHA-256
+    /// of a pinned release is what shows that the file has them. For another build there is
+    /// the `unsafe` [`WinDivert::load_unpinned`].
+    ///
     /// The module is never freed, so the functions stay valid for the rest of the process.
     /// Loading runs the library's entry point; WinDivert's (`WinDivertDllEntry` in
     /// `dll/windivert.c`) only allocates a thread-local slot and an event. Nothing here
     /// installs or starts the driver; [`WinDivert::open`] does.
     ///
-    /// The exports are called with the signatures of WinDivert 2.2. That the file has them is
-    /// what the SHA-256 pin shows; with [`PinPolicy::Unpinned`](super::PinPolicy::Unpinned)
-    /// the caller of `verify` vouched for it.
-    ///
     /// Never call this on a development host or from a test of the commit gate: see the
     /// module's documentation.
     pub fn load(verified: &Verified) -> Result<Self, LoadError> {
+        refuse_unknown_library(verified)?;
+        // SAFETY: the library's SHA-256 is that of a release in `DEFAULT_PINS`, checked just
+        // above, and the three exports of those releases have exactly the signatures of
+        // `WinDivertOpenFn`, `WinDivertCloseFn` and `WinDivertGetParamFn` (windivert.h, 2.2.2).
+        unsafe { Self::load_unpinned(verified) }
+    }
+
+    /// Loads the `WinDivert.dll` that `verified` names like [`WinDivert::load`], without
+    /// asking that it is a release this crate pins: for a build verified with the caller's own
+    /// pins or with the pin off ([`PinPolicy::Unpinned`](super::PinPolicy::Unpinned)).
+    ///
+    /// Never call this on a development host or from a test of the commit gate.
+    ///
+    /// # Safety
+    ///
+    /// The library must export `WinDivertOpen`, `WinDivertClose` and `WinDivertGetParam` with
+    /// the signatures and the calling convention of WinDivert 2.2 (`windivert.h`, release
+    /// 2.2.2), as declared in this module. This crate calls whatever the library exports under
+    /// those names through those signatures; a library where they differ makes every later
+    /// call through the returned value undefined behaviour. A signature on the file does not
+    /// show this, and neither does a pin the caller made: the caller must know what the build
+    /// is.
+    pub unsafe fn load_unpinned(verified: &Verified) -> Result<Self, LoadError> {
         let path = verified.dll_path();
         let library = |error| LoadError::Library { path: path.to_path_buf(), error };
         // `verify` refused a path with a NUL, so this cannot fail; if it did, nothing is loaded.
@@ -225,9 +264,10 @@ impl WinDivert {
         let get_param = symbol(module, c"WinDivertGetParam", "WinDivertGetParam")?;
         // SAFETY: both are function pointers of the same size. `RawProc` is only how
         // GetProcAddress types every export; the pointer is never called through it, so its
-        // "system" ABI does not matter. The file is WinDivert 2.x (the pin `verify` checked,
-        // or the caller's word with the pin off), whose export WinDivertOpen has exactly the
-        // signature and C calling convention of `WinDivertOpenFn` (windivert.h, 2.2.2).
+        // "system" ABI does not matter. The caller of this function guarantees that the
+        // library's export WinDivertOpen has exactly the signature and C calling convention
+        // of `WinDivertOpenFn` (this function's safety contract; `load` meets it with the
+        // SHA-256 of a pinned release).
         let open = unsafe { std::mem::transmute::<RawProc, WinDivertOpenFn>(open) };
         // SAFETY: as above, for WinDivertClose and `WinDivertCloseFn`.
         let close = unsafe { std::mem::transmute::<RawProc, WinDivertCloseFn>(close) };
@@ -259,8 +299,8 @@ impl WinDivert {
         // SAFETY: `filter` is a NUL-terminated string that outlives the call; the layer and
         // the flags are values of windivert.h, which `Layer` and `OpenFlags` only hold; any
         // priority is passed as it is, since WinDivertOpen itself refuses one out of range
-        // with ERROR_INVALID_PARAMETER; `self.open` is WinDivertOpen from a module that is
-        // never unloaded.
+        // with ERROR_INVALID_PARAMETER; `self.open` is WinDivertOpen, with this signature by
+        // the safety contract of `load_unpinned`, from a module that is never unloaded.
         let raw = unsafe { (self.open)(filter.as_ptr(), layer.code(), priority, flags.bits()) };
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(last_error());

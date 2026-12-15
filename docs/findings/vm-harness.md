@@ -991,26 +991,51 @@ Authenticode check as it is configured (next question).
    a revoked certificate is accepted; a machine whose root store lacks the signer's root, and
    which would normally fetch it from Windows Update, refuses the files; a file with several
    signatures is judged by the one Windows picks, which need not be the one Code Integrity
-   uses. `docs/findings/driver-policy.md` says `WinDivert64.sys` 2.2.2 carries a
-   cross-signature and that some variants ship an unsigned DLL; **if the 2.2.2-A files do not
-   pass this check in the VM, T-DRV-1 fails at the verification and never reaches
+   uses. What is known of the real files is in `docs/findings/driver-policy.md` ("PE headers
+   of the 2.2.2-A x64 files"): the x64 `WinDivert.dll` has an empty certificate table, and
+   `WinDivert64.sys` has one at file offset 72704, 21440 bytes long. Nothing more: no signer
+   and no chain has been read. (An earlier version of this paragraph cited that file for a
+   cross-signed `.sys` and for unsigned DLL variants; it says neither.) **If `WinDivert64.sys`
+   does not pass this check in the VM, T-DRV-1 fails at the verification and never reaches
    `WinDivertOpen`, so the question "does the driver load on build 26300" stays unanswered by
-   that run.** The gate was not weakened to avoid this; the test records `WinVerifyTrust`'s
-   result for each file so the owner can decide. Should the check allow network retrieval of
-   roots, check revocation, or accept a catalog signature? Should it require a specific signer
-   rather than any trusted one?
+   that run.** The test records `WinVerifyTrust`'s result for each file so the owner can
+   decide. Should the check allow network retrieval of roots, check revocation, or accept a
+   catalog signature? Should it require a specific signer rather than any trusted one?
+
+   **The rule was changed for the library, and that is a spec correction for the owner to
+   review.** As first built, the verification asked both files for a valid signature, which
+   the official library cannot have. Now: `WinDivert64.sys` needs its pin and a valid
+   signature; a pinned `WinDivert.dll` that carries no signature (`TRUST_E_NOSIGNATURE`)
+   passes on its pin, with `WinVerifyTrust`'s answer kept in `Verified::dll_signature` and in
+   T-DRV-1's evidence (`verification.library_signed`); a pinned library that carries a
+   signature which does not verify is still refused; with the pin off both files need a valid
+   signature. Spec section 3 said "signed `WinDivert.dll`" and "verify the Authenticode
+   signature at start" and was corrected. Section 10's install-directory control ("loaded by
+   absolute path after hash and signature checks") was reworded to point at section 3, because
+   for the library the signature check is no longer a condition. That is a change to a section
+   10 control: the library's integrity now rests on the pin and on the folder's access rights
+   alone. It needs the owner's review.
 2. **The window between the check and the load.** `verify` reads the files, and
    `LoadLibraryExW` and later the Service Control Manager open them again by path. Whoever can
    write to the folder in between defeats the pin and the signature check. The service's
    folder must be writable by Administrators only; whether the service should also hold the
    files open without write sharing from the check until the driver has started is for the
    task that builds the service's start.
-3. **`PinPolicy::Unpinned` is a soundness precondition.** With the pin off, nothing shows that
-   the library's exports have the WinDivert 2.2 signatures the binding calls them with: a
-   signed DLL of another kind with exports of the same names would be called with the wrong
-   types. The Administrator who turns the pin off vouches for the build. Is that acceptable for
-   the service's configuration switch, or should the unpinned path at least check the file's
-   version resource?
+3. **A library the binding does not know is loaded only through `unsafe`.** Nothing but the
+   hash of a release pinned in code shows that a library's exports have the WinDivert 2.2
+   signatures the binding calls them with: a signed DLL of another kind with exports of the
+   same names would be called with the wrong types. That holds for `PinPolicy::Unpinned` and
+   just as much for pins the caller makes, since `DriverPins` is a plain value. So the safe
+   `WinDivert::load` loads only a library whose SHA-256 is in `DEFAULT_PINS`
+   (`Verified::library_is_known`) and returns `LoadError::UnknownLibrary` otherwise, before
+   anything is loaded; `unsafe fn WinDivert::load_unpinned` takes any verified library, with
+   the signatures as its safety contract. This is tighter than the review asked for, which
+   named only the unpinned case. **Open for the service:** `unsafe` is allowed in
+   `badwire-divert` only, so `badwired` cannot call `load_unpinned`. The configuration switch
+   of section 3 ("an Administrator can turn the pin off") therefore needs one more function
+   in `badwire-divert` that takes that responsibility on some stated ground (a version
+   resource check, an explicit acknowledgement in the configuration, or dropping the switch).
+   None exists yet, and which ground is acceptable is the owner's call.
 4. **An already-registered `WinDivert` service.** `WinDivertOpen` starts an existing service
    named `WinDivert` whatever file it points at, so the verification says nothing about a
    driver another program installed. T-DRV-1 refuses to load when the service exists; what the

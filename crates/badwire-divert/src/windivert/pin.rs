@@ -44,7 +44,8 @@ const fn pinned(hex: &str) -> Sha256Digest {
 ///
 /// WinDivert publishes no hashes. These were computed from that download in December 2026:
 /// they show that a file is the one that was downloaded. That the download is genuine rests on
-/// where it came from and on the Authenticode signature (`docs/findings/driver-policy.md`).
+/// where it came from and, for the driver file, on its Authenticode signature; the library in
+/// this archive carries no signature (`docs/findings/driver-policy.md`).
 pub const WINDIVERT_2_2_2_A: DriverPins = DriverPins {
     name: "WinDivert 2.2.2-A x64",
     dll: pinned("c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"),
@@ -58,18 +59,24 @@ pub const DEFAULT_PINS: &[DriverPins] = &[WINDIVERT_2_2_2_A];
 /// turn the pin off from its configuration (specification, section 3) and other releases can
 /// be pinned without a change here. The default is [`DEFAULT_PINS`].
 ///
-/// The Authenticode check does not depend on this policy: it always runs.
+/// The Authenticode check always runs. The driver file needs a valid signature under either
+/// policy; what the library needs depends on the policy, as the variants say.
+///
+/// Whatever the policy, the safe `WinDivert::load` loads only a library whose hash is in
+/// [`DEFAULT_PINS`]: other pins and [`PinPolicy::Unpinned`] verify files whose exports this
+/// crate does not know, and those are loaded only through the `unsafe`
+/// `WinDivert::load_unpinned`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinPolicy<'a> {
     /// Both files must be the files of one of these releases: `WinDivert.dll` and
     /// `WinDivert64.sys` must have the two hashes of the same entry. An empty list accepts
     /// nothing.
-    Pinned(&'a [DriverPins]),
-    /// No hash is compared, for an Administrator who runs their own WinDivert build.
     ///
-    /// The caller then vouches that the folder holds a WinDivert 2.x build: this crate calls
-    /// the library's exports with the signatures of WinDivert 2.2, and nothing but the pin
-    /// shows that the file has them.
+    /// A pinned `WinDivert.dll` that carries no signature is accepted on its pin, since the
+    /// official library is not signed. One that carries a signature must verify.
+    Pinned(&'a [DriverPins]),
+    /// No hash is compared, for an Administrator who runs their own WinDivert build. Both
+    /// files must then have a valid Authenticode signature.
     Unpinned,
 }
 

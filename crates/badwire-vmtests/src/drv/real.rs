@@ -68,6 +68,10 @@ impl Machine for Windows {
         verified.release()
     }
 
+    fn dll_signature(&self, verified: &Verified) -> Result<(), Win32Error> {
+        verified.dll_signature()
+    }
+
     fn load(&mut self, verified: &Verified) -> Result<WinDivert, LoadError> {
         WinDivert::load(verified)
     }

@@ -10,8 +10,10 @@
 //!    loaded and nothing is removed: the service is not the test's.
 //! 2. **Verification.** The length, SHA-256 and `WinVerifyTrust` result of `WinDivert.dll` and
 //!    `WinDivert64.sys`, then the verification of `badwire-divert` (folder, pins,
-//!    Authenticode). Unless it passes, nothing is loaded. The signer of both files is recorded
-//!    from `Get-AuthenticodeSignature`, as evidence only.
+//!    Authenticode). Unless it passes, nothing is loaded. The driver file needs a valid
+//!    signature; the official library carries none and passes on its pin, which the evidence
+//!    records. The signer of both files is recorded from `Get-AuthenticodeSignature`, as
+//!    evidence only.
 //! 3. **Open.** The library is loaded and a handle opened on the NETWORK layer with the filter
 //!    `false`, priority 0 and the SNIFF flag, which diverts nothing. A failure is recorded with
 //!    its Win32 code and text; 1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
@@ -22,8 +24,8 @@
 //!    failed leaves the service registered, so it is removed then too. Every state seen is
 //!    recorded, and the wait for the service to go has a bound.
 //!
-//! The test passes only if the files are the pinned ones with valid signatures, the handle
-//! opened, both version numbers were read, the handle closed, and the service is gone
+//! The test passes only if the files are the pinned ones and the driver file's signature is
+//! valid, the handle opened, both version numbers were read, the handle closed, and the service is gone
 //! afterwards. The catalog's criterion also asks that `badwire doctor` is clean before and
 //! after; `doctor` is not built yet, and the test says so in its evidence and its message.
 //!
@@ -146,6 +148,9 @@ pub(crate) trait Machine {
     fn verify(&mut self, folder: &Path) -> Result<Self::Verified, VerifyError>;
     /// The pinned release the verified files are.
     fn release(&self, verified: &Self::Verified) -> Option<&'static str>;
+    /// What `WinVerifyTrust` said of the verified library, which passes on its pin when it
+    /// carries no signature.
+    fn dll_signature(&self, verified: &Self::Verified) -> Result<(), Win32Error>;
     /// Loads `WinDivert.dll`. This and [`Library::open`] are what loads the driver.
     fn load(&mut self, verified: &Self::Verified) -> Result<Self::Library, LoadError>;
     /// Writes the evidence gathered so far.
@@ -263,6 +268,11 @@ pub(crate) struct Verification {
     passed: bool,
     /// The pinned release the files are.
     release: Option<&'static str>,
+    /// Whether the library that passed has a valid signature. The official `WinDivert.dll`
+    /// carries none and passes on its SHA-256 pin; the driver file always needs one.
+    library_signed: Option<bool>,
+    /// What `WinVerifyTrust` returned for the library that passed without one.
+    library_signature_error: Option<ErrorInfo>,
     /// The check that refused them: `folder`, `read`, `SHA-256 pin` or `Authenticode`.
     failed_check: Option<String>,
     /// The file it refused.
@@ -602,6 +612,8 @@ fn load_and_open<M: Machine>(
         Ok(verified) => Verification {
             passed: true,
             release: machine.release(verified),
+            library_signed: Some(machine.dll_signature(verified).is_ok()),
+            library_signature_error: machine.dll_signature(verified).err().map(ErrorInfo::from),
             failed_check: None,
             failed_file: None,
             detail: None,
@@ -610,6 +622,8 @@ fn load_and_open<M: Machine>(
         Err(error) => Verification {
             passed: false,
             release: None,
+            library_signed: None,
+            library_signature_error: None,
             failed_check: Some(error.check().to_string()),
             failed_file: error.file().map(DriverFile::file_name),
             detail: Some(error.to_string()),
@@ -651,7 +665,9 @@ fn load_and_open<M: Machine>(
             library
         }
         Err(error) => {
-            evidence.load = Some(Call::of(Err(error.error()), elapsed_ms));
+            // A library that was refused before any call has no Win32 error.
+            evidence.load =
+                Some(Call { ok: false, error: error.error().map(ErrorInfo::from), elapsed_ms });
             evidence.load_detail = Some(error.to_string());
             verdict.add(TestResult::Failed, format!("WinDivert.dll was not loaded: {error}"));
             return;

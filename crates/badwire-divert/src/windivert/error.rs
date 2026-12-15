@@ -78,6 +78,10 @@ impl Win32Error {
     /// security software refuses the driver.
     pub const DRIVER_BLOCKED: Self = Self(1275);
 
+    /// `TRUST_E_NOSIGNATURE` (0x800B0100): what `WinVerifyTrust` returns for a file that
+    /// carries no signature. The official `WinDivert.dll` of release 2.2.2-A is such a file.
+    pub const NO_SIGNATURE: Self = Self(0x800B_0100);
+
     /// The error with the Win32 code `code`.
     pub const fn new(code: u32) -> Self {
         Self(code)
@@ -266,7 +270,8 @@ pub enum VerifyError {
         /// What the file hashes to.
         found: FileDigest,
     },
-    /// A file's Authenticode signature did not verify.
+    /// A file's Authenticode signature did not verify, and the file needs one: the driver
+    /// always, the library unless it is pinned and carries no signature at all.
     Untrusted {
         /// Which file.
         file: DriverFile,
@@ -354,13 +359,24 @@ pub enum LoadError {
         /// The Win32 error.
         error: Win32Error,
     },
+    /// The library is not a file of a release this crate pins, so nothing shows that its
+    /// exports have the signatures this crate calls them with. Nothing was loaded. Such a
+    /// library is loaded only through the `unsafe` `WinDivert::load_unpinned`.
+    UnknownLibrary {
+        /// The library's path.
+        path: PathBuf,
+        /// What the library hashed to when it was verified.
+        found: FileDigest,
+    },
 }
 
 impl LoadError {
-    /// The Win32 error of the call that failed.
-    pub fn error(&self) -> Win32Error {
+    /// The Win32 error of the call that failed; `None` when no call was made
+    /// ([`LoadError::UnknownLibrary`]).
+    pub fn error(&self) -> Option<Win32Error> {
         match self {
-            Self::Library { error, .. } | Self::Symbol { error, .. } => *error,
+            Self::Library { error, .. } | Self::Symbol { error, .. } => Some(*error),
+            Self::UnknownLibrary { .. } => None,
         }
     }
 }
@@ -374,6 +390,14 @@ impl fmt::Display for LoadError {
             Self::Symbol { name, error } => {
                 write!(f, "GetProcAddress({name}) failed: {}", error.describe())
             }
+            Self::UnknownLibrary { path, found } => write!(
+                f,
+                "{} ({} bytes, SHA-256 {}) is not the library of a WinDivert release this \
+                 program pins, so it was not loaded",
+                path.display(),
+                found.len,
+                found.sha256
+            ),
         }
     }
 }
@@ -382,6 +406,7 @@ impl std::error::Error for LoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Library { error, .. } | Self::Symbol { error, .. } => Some(error),
+            Self::UnknownLibrary { .. } => None,
         }
     }
 }
@@ -531,7 +556,21 @@ mod tests {
             ),
             "{text}"
         );
-        assert_eq!(symbol.error(), Win32Error::new(127));
+        assert_eq!(symbol.error(), Some(Win32Error::new(127)));
+        let unknown = LoadError::UnknownLibrary {
+            path: PathBuf::from("WinDivert.dll"),
+            found: FileDigest { len: 9, sha256: Sha256Digest::new([0xAB; 32]) },
+        };
+        assert_eq!(
+            unknown.to_string(),
+            format!(
+                "WinDivert.dll (9 bytes, SHA-256 {}) is not the library of a WinDivert release \
+                 this program pins, so it was not loaded",
+                "ab".repeat(32)
+            )
+        );
+        assert_eq!(unknown.error(), None);
+        assert_eq!(Win32Error::NO_SIGNATURE.name(), Some("TRUST_E_NOSIGNATURE"));
     }
 
     #[test]

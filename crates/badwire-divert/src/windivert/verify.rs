@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The checks that come before `WinDivert.dll` is loaded: the folder, the SHA-256 pin and the
-//! Authenticode signature of both files.
+//! Authenticode signatures.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use super::MAX_FOLDER_UTF16;
 use super::error::{DriverFile, FolderError, VerifyError, Win32Error};
 use super::hash::{FileDigest, sha256_file};
-use super::pin::PinPolicy;
+use super::pin::{DEFAULT_PINS, PinPolicy};
 use super::sys;
 
 /// Checks that WinDivert can be loaded from `folder` and returns it in its plain form: with
@@ -58,8 +58,9 @@ pub fn driver_folder(folder: &Path) -> Result<PathBuf, FolderError> {
 /// the HRESULT it returned, such as `TRUST_E_NOSIGNATURE`.
 ///
 /// What exactly is checked is in the documentation of the [`windivert`](super) module. The
-/// call only reads the file. [`verify`] runs this check on both WinDivert files; the function
-/// is public so that a caller can record the result for each file.
+/// call only reads the file. [`verify`] runs this check on both WinDivert files and decides
+/// what each result means; the function is public so that a caller can record the result for
+/// each file.
 pub fn authenticode(path: &Path) -> Result<(), Win32Error> {
     // 87 is ERROR_INVALID_PARAMETER: a path with a NUL character names no file.
     let wide = sys::to_wide(path).ok_or(Win32Error::new(87))?;
@@ -74,6 +75,9 @@ pub fn authenticode(path: &Path) -> Result<(), Win32Error> {
 /// [`WinDivert::load`](super::WinDivert::load) takes nothing else, so the library cannot be
 /// loaded unchecked.
 ///
+/// It also holds what `verify` found: the digests, the pinned release, and what
+/// `WinVerifyTrust` said of the library, which a pinned library may pass without.
+///
 /// The proof is about the files as they were when `verify` read them: see "What is not
 /// covered" in the documentation of the [`windivert`](super) module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +88,7 @@ pub struct Verified {
     dll: FileDigest,
     sys: FileDigest,
     release: Option<&'static str>,
+    dll_signature: Result<(), Win32Error>,
 }
 
 impl Verified {
@@ -115,15 +120,41 @@ impl Verified {
     pub fn release(&self) -> Option<&'static str> {
         self.release
     }
+
+    /// What `WinVerifyTrust` said of `WinDivert.dll` ([`authenticode`]): `Ok` for a valid
+    /// signature. For a pinned library it can also be [`Win32Error::NO_SIGNATURE`], which
+    /// `verify` lets through on the pin; nothing else gets this far. The driver file's
+    /// signature is always valid in a `Verified`.
+    pub fn dll_signature(&self) -> Result<(), Win32Error> {
+        self.dll_signature
+    }
+
+    /// Whether `WinDivert.dll` is the library of a release this crate itself pins
+    /// ([`DEFAULT_PINS`]), whatever pins the caller passed to `verify`. Only of such a library
+    /// does this crate know that its exports have the signatures it calls them with, so only
+    /// such a library is loaded by the safe [`WinDivert::load`](super::WinDivert::load).
+    pub fn library_is_known(&self) -> bool {
+        DEFAULT_PINS.iter().any(|pins| pins.dll == self.dll.sha256)
+    }
 }
 
 /// Verifies the WinDivert files in `folder` (specification, section 3): the folder's path
 /// ([`driver_folder`]), then the SHA-256 of `WinDivert.dll` and `WinDivert64.sys` against
-/// `pins`, then the Authenticode signature of both ([`authenticode`]).
+/// `pins`, then the Authenticode signatures ([`authenticode`]).
 ///
-/// The checks run in that order and the first failure is returned; the error says which check
-/// failed and for which file. The Authenticode check runs whatever `pins` is. Nothing is
-/// loaded, installed or changed: the two files are only read.
+/// The Authenticode rule depends on the pin, because the official `WinDivert.dll` carries no
+/// signature:
+///
+/// - `WinDivert64.sys` must have a valid signature, always.
+/// - `WinDivert.dll` must have a valid signature when the pin is off
+///   ([`PinPolicy::Unpinned`]). When it is pinned, its SHA-256 pin is its check: a library
+///   that carries no signature at all ([`Win32Error::NO_SIGNATURE`]) passes, and what
+///   `WinVerifyTrust` said is kept in [`Verified::dll_signature`]. Any other result, such as a
+///   signature that does not fit the file, still refuses it.
+///
+/// The checks run in that order, the library before the driver, and the first failure is
+/// returned; the error says which check failed and for which file. Nothing is loaded,
+/// installed or changed: the two files are only read.
 pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyError> {
     let plain = driver_folder(folder)
         .map_err(|problem| VerifyError::Folder { folder: folder.to_path_buf(), problem })?;
@@ -152,15 +183,20 @@ pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyErr
         }
     };
 
-    for file in DriverFile::ALL {
-        authenticode(&path_of(file)).map_err(|status| VerifyError::Untrusted {
-            file,
-            path: path_of(file),
-            status,
-        })?;
+    let untrusted = |file, status| VerifyError::Untrusted { file, path: path_of(file), status };
+    let dll_signature = authenticode(&dll_path);
+    if let Err(status) = dll_signature {
+        // A pinned library is the file that was pinned, byte for byte: if that file carries
+        // no signature, there is none to ask for. With the pin off, the signature is all
+        // there is.
+        let pinned_and_unsigned = release.is_some() && status == Win32Error::NO_SIGNATURE;
+        if !pinned_and_unsigned {
+            return Err(untrusted(DriverFile::Dll, status));
+        }
     }
+    authenticode(&sys_path).map_err(|status| untrusted(DriverFile::Sys, status))?;
 
-    Ok(Verified { folder: plain, dll_path, sys_path, dll, sys, release })
+    Ok(Verified { folder: plain, dll_path, sys_path, dll, sys, release, dll_signature })
 }
 
 #[cfg(test)]
@@ -169,7 +205,7 @@ mod tests {
     //! Windows file that is copied and read, never run.
 
     use super::*;
-    use crate::windivert::{Check, DriverPins, Sha256Digest};
+    use crate::windivert::{Check, DriverPins, LoadError, Sha256Digest, WINDIVERT_2_2_2_A};
 
     /// A new, empty folder under the temporary folder, removed when it is dropped.
     struct TempFolder(PathBuf);
@@ -302,7 +338,9 @@ mod tests {
     }
 
     #[test]
-    fn pinned_files_without_a_signature_are_refused_by_authenticode() {
+    fn files_that_are_no_programs_are_refused_by_authenticode_pinned_or_not() {
+        // Windows does not say "no signature" of a file that is no program, so not even the
+        // pinned library passes.
         let folder = TempFolder::new("unsigned");
         folder.write(DriverFile::Dll, b"a library");
         folder.write(DriverFile::Sys, b"a driver");
@@ -313,6 +351,7 @@ mod tests {
             assert_eq!((error.check(), error.file()), (Check::Authenticode, Some(DriverFile::Dll)));
             let VerifyError::Untrusted { status, .. } = error else { panic!("{error}") };
             assert_ne!(status.code(), 0);
+            assert_ne!(status, Win32Error::NO_SIGNATURE);
             // An HRESULT that reports a failure has its top bit set.
             assert_ne!(status.code() & 0x8000_0000, 0, "{status}");
         }
@@ -366,6 +405,129 @@ mod tests {
         // Signed, but not a pinned WinDivert release: the default pins still refuse it.
         let error = verify(&folder.0, &PinPolicy::default()).unwrap_err();
         assert_eq!((error.check(), error.file()), (Check::Pin, Some(DriverFile::Dll)));
+    }
+
+    /// A program file without a signature: this test program itself, which is read, not run.
+    fn unsigned_program() -> Vec<u8> {
+        let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(&bytes[..2], b"MZ");
+        bytes
+    }
+
+    #[test]
+    fn a_pinned_library_without_a_signature_passes_on_its_pin() {
+        // The official WinDivert.dll carries no signature: its pin is its check.
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let unsigned = unsigned_program();
+        let folder = TempFolder::new("pinned-unsigned-dll");
+        folder.write(DriverFile::Dll, &unsigned);
+        folder.write(DriverFile::Sys, &signed);
+        let pins = [pins_of(&unsigned, &signed)];
+        let verified = verify(&folder.0, &PinPolicy::Pinned(&pins)).unwrap();
+        assert_eq!(verified.release(), Some("test files"));
+        // What WinVerifyTrust said of the library is kept.
+        assert_eq!(verified.dll_signature(), Err(Win32Error::NO_SIGNATURE));
+        assert_eq!(authenticode(verified.dll_path()), Err(Win32Error::NO_SIGNATURE));
+
+        // A signed library says so.
+        folder.write(DriverFile::Dll, &signed);
+        let pins = [pins_of(&signed, &signed)];
+        let verified = verify(&folder.0, &PinPolicy::Pinned(&pins)).unwrap();
+        assert_eq!(verified.dll_signature(), Ok(()));
+    }
+
+    #[test]
+    fn only_a_library_this_crate_pins_passes_the_gate_of_the_safe_load() {
+        // The caller's own pins, and no pin, verify a library this crate knows nothing of:
+        // the safe load refuses it before anything is loaded. (`load` itself is never called
+        // in a test.)
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("gate");
+        folder.write(DriverFile::Dll, &signed);
+        folder.write(DriverFile::Sys, &signed);
+        let pins = [pins_of(&signed, &signed)];
+        for policy in [PinPolicy::Pinned(&pins), PinPolicy::Unpinned] {
+            let verified = verify(&folder.0, &policy).unwrap();
+            assert!(!verified.library_is_known());
+            let refused = sys::refuse_unknown_library(&verified).unwrap_err();
+            let LoadError::UnknownLibrary { path, found } = &refused else { panic!("{refused}") };
+            assert_eq!(path, verified.dll_path());
+            assert_eq!(*found, verified.digest(DriverFile::Dll));
+            assert_eq!(refused.error(), None);
+        }
+
+        // A proof whose library has the hash of the pinned release passes the gate. No such
+        // file is on this machine: the proof is written by hand and names no real file.
+        let known = Verified {
+            folder: PathBuf::from(r"C:\no-such-folder"),
+            dll_path: PathBuf::from(r"C:\no-such-folder\WinDivert.dll"),
+            sys_path: PathBuf::from(r"C:\no-such-folder\WinDivert64.sys"),
+            dll: FileDigest { len: 47_616, sha256: WINDIVERT_2_2_2_A.dll },
+            sys: FileDigest { len: 94_144, sha256: WINDIVERT_2_2_2_A.sys },
+            release: Some(WINDIVERT_2_2_2_A.name),
+            dll_signature: Err(Win32Error::NO_SIGNATURE),
+        };
+        assert!(known.library_is_known());
+        assert_eq!(sys::refuse_unknown_library(&known), Ok(()));
+        // The library decides, not the name of the release or the driver beside it.
+        let renamed = Verified { release: None, sys: known.dll, ..known.clone() };
+        assert!(renamed.library_is_known());
+        let other = Verified { dll: known.sys, ..known };
+        assert!(!other.library_is_known());
+    }
+
+    #[test]
+    fn a_pinned_driver_without_a_valid_signature_is_refused() {
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let unsigned = unsigned_program();
+        let folder = TempFolder::new("pinned-unsigned-sys");
+        // Neither file is signed: the library passes on its pin, the driver does not.
+        folder.write(DriverFile::Dll, &unsigned);
+        folder.write(DriverFile::Sys, &unsigned);
+        let pins = [pins_of(&unsigned, &unsigned)];
+        let error = verify(&folder.0, &PinPolicy::Pinned(&pins)).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Authenticode, Some(DriverFile::Sys)));
+        let VerifyError::Untrusted { status, .. } = error else { panic!("{error}") };
+        assert_eq!(status.name(), Some("TRUST_E_NOSIGNATURE"));
+
+        // A pinned driver whose signature no longer fits its bytes is refused too.
+        let mut changed = signed;
+        let middle = changed.len() / 2;
+        changed[middle] ^= 0xFF;
+        folder.write(DriverFile::Sys, &changed);
+        let pins = [pins_of(&unsigned, &changed)];
+        let error = verify(&folder.0, &PinPolicy::Pinned(&pins)).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Authenticode, Some(DriverFile::Sys)));
+    }
+
+    #[test]
+    fn with_the_pin_off_a_library_without_a_signature_is_refused() {
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("unpinned-unsigned-dll");
+        folder.write(DriverFile::Dll, &unsigned_program());
+        folder.write(DriverFile::Sys, &signed);
+        let error = verify(&folder.0, &PinPolicy::Unpinned).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Authenticode, Some(DriverFile::Dll)));
+        let VerifyError::Untrusted { status, .. } = error else { panic!("{error}") };
+        assert_eq!(status.name(), Some("TRUST_E_NOSIGNATURE"));
+    }
+
+    #[test]
+    fn a_pinned_library_whose_signature_is_broken_is_refused() {
+        // Only "no signature" is let through for a pinned library. A signature that is there
+        // and does not verify refuses it, pinned or not.
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let mut changed = signed.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 0xFF;
+        let folder = TempFolder::new("pinned-broken-dll");
+        folder.write(DriverFile::Dll, &changed);
+        folder.write(DriverFile::Sys, &signed);
+        let pins = [pins_of(&changed, &signed)];
+        let error = verify(&folder.0, &PinPolicy::Pinned(&pins)).unwrap_err();
+        assert_eq!((error.check(), error.file()), (Check::Authenticode, Some(DriverFile::Dll)));
+        let VerifyError::Untrusted { status, .. } = error else { panic!("{error}") };
+        assert_ne!(status.name(), Some("TRUST_E_NOSIGNATURE"), "{status}");
     }
 
     #[test]
