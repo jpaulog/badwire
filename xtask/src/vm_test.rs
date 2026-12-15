@@ -169,9 +169,15 @@ pub(crate) const VMTESTS_OVERHEAD: Duration = Duration::from_secs(60);
 /// How long `badwire-vmtests` may run for `plan` before it is stopped: the time limits of the
 /// selected, built tests (in the catalog) added up, plus [`VMTESTS_OVERHEAD`], and never more
 /// than the suite's limit. So a test that hangs, such as a driver test inside `WinDivertOpen`,
-/// is stopped after minutes, not after the hours of a suite.
+/// is stopped after minutes, not after the hours of a suite. Limits that add up to more than a
+/// `Duration` holds count as the longest one there is, which the suite's limit then caps.
 pub(crate) fn tests_timeout(plan: &Plan) -> Duration {
-    let tests: Duration = plan.selection.run.iter().map(|entry| entry.time_limit).sum();
+    // Not `sum()`: that panics when the durations overflow.
+    let tests = plan
+        .selection
+        .run
+        .iter()
+        .fold(Duration::ZERO, |total, entry| total.saturating_add(entry.time_limit));
     suite_timeout(plan.suite).min(tests.saturating_add(VMTESTS_OVERHEAD))
 }
 

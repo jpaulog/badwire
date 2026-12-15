@@ -410,6 +410,12 @@ fn the_tests_may_run_for_the_sum_of_their_limits_and_no_longer_than_their_suite(
     long.suite = Some(Suite::Smoke);
     long.selection.run = vec![&DRIVER_TEST; 4];
     assert_eq!(tests_timeout(&long), suite_timeout(Some(Suite::Smoke)));
+    // Limits that add up to more than a `Duration` holds do not panic: the sum stops at the
+    // longest there is, and the suite's limit caps it.
+    static ENDLESS: Entry = Entry { time_limit: Duration::MAX, ..DRIVER_TEST };
+    let mut endless = driver_plan();
+    endless.selection.run = vec![&ENDLESS, &DRIVER_TEST, &ENDLESS];
+    assert_eq!(tests_timeout(&endless), suite_timeout(None));
 }
 
 #[test]

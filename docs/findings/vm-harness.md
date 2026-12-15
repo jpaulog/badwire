@@ -1629,3 +1629,10 @@ The evidence field `verification.library_signed` claimed more than it knew and i
 has not left this branch. `badwire doctor` already used `signature_valid` and
 `signature_status` for each file, and its message already said "did not find a valid
 signature".
+
+### The sum of the tests' time limits cannot panic
+
+`tests_timeout` added the catalog's limits with `Iterator::sum`, which panics when a sum of
+`Duration`s overflows. No limit in the catalog comes near that, so nothing changes for a
+run; the sum is now a fold with `saturating_add`, and a test adds limits of `Duration::MAX`
+and expects the suite's limit.
