@@ -13,17 +13,21 @@
 //! is opened and `WinDivert.dll` is not even loaded. The handle is then opened with
 //! `WINDIVERT_FLAG_NO_INSTALL` ([`Host::loaded_version`]), with which `WinDivertOpen` fails
 //! instead of installing, so a driver that stops between the look and the open is reported as
-//! gone and nothing is installed.
+//! stopped, with a warning, and nothing is installed.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use badwire_divert::windivert::{
     DriverFile, FileDigest, VerifyError, WINDIVERT_2_2_2_A, Win32Error,
 };
 use serde_json::{Map, Value, json};
 
+use crate::host::command::OUTPUT_GRACE;
+use crate::host::elevation::WHOAMI_TIMEOUT;
+use crate::host::event_log::QUERY_TIMEOUT;
 use crate::host::service::{
-    RUNNING, SERVICE_DOES_NOT_EXIST, Tool, WINDIVERT_SERVICE, service_state,
+    RUNNING, SC_TIMEOUT, SERVICE_DOES_NOT_EXIST, Tool, WINDIVERT_SERVICE, service_state,
 };
 use crate::report::{
     ARCHITECTURE, CODE_INTEGRITY_EVENTS, Check, DRIVER_FILES, DRIVER_POLICY, ELEVATION,
@@ -32,6 +36,20 @@ use crate::report::{
 
 /// The version the driver of the pinned release reports: WinDivert 2.2.
 pub const EXPECTED_VERSION: (u64, u64) = (2, 2);
+
+/// How long `CiTool.exe -lp -json` may take. It answers in about a second.
+pub const CITOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest the programs doctor runs can take together: `whoami.exe`, `sc.exe query`,
+/// `CiTool.exe` and the Event Log query, each with the time its output is given after its
+/// own limit. Whoever runs doctor with a time limit gives it more than this.
+pub const TOOLS_WORST_CASE: Duration = Duration::from_secs(
+    WHOAMI_TIMEOUT.as_secs()
+        + SC_TIMEOUT.as_secs()
+        + CITOOL_TIMEOUT.as_secs()
+        + QUERY_TIMEOUT.as_secs()
+        + 4 * OUTPUT_GRACE.as_secs(),
+);
 
 /// The native architecture badwire runs on, as Windows names it.
 pub const SUPPORTED_ARCHITECTURE: &str = "AMD64";
@@ -61,7 +79,8 @@ pub enum VersionRead {
     /// `WinDivert.dll` was not loaded: why.
     NotLoaded(String),
     /// The handle did not open. [`Win32Error::SERVICE_DOES_NOT_EXIST`] means that no driver
-    /// was loaded any more, and that none was installed.
+    /// was loaded any more, and that the open installed none; the service may still be
+    /// registered.
     OpenFailed(Win32Error),
     /// The handle opened and was closed again.
     Opened {
@@ -415,20 +434,20 @@ fn loaded_driver<H: Host>(
             ),
             details("running", false, json!({ "load_problem": problem })),
         ),
+        // The refused open says that no driver is loaded now. It does not say that the
+        // service is gone too: a driver that stopped can leave it registered. So this is
+        // neither the state "not_installed" nor `ok`.
         VersionRead::OpenFailed(error) if error == Win32Error::SERVICE_DOES_NOT_EXIST => {
             Check::new(
                 LOADED_DRIVER,
-                Status::Ok,
+                Status::Warning,
                 format!(
-                    "no WinDivert driver is loaded: the service {WINDIVERT_SERVICE} ran when it \
-                     was queried and was gone when the handle was opened; the open was refused \
-                     (NO_INSTALL) and nothing was installed"
+                    "the service {WINDIVERT_SERVICE} ran when it was queried, and no driver was \
+                     loaded any more when the handle was opened; the open was refused \
+                     (NO_INSTALL) and nothing was installed. The service may still be \
+                     registered: run doctor again"
                 ),
-                details(
-                    "not_installed",
-                    false,
-                    json!({ "stopped_before_open": true, "open_error": error_info(error) }),
-                ),
+                details("stopped_before_open", false, json!({ "open_error": error_info(error) })),
             )
         }
         VersionRead::OpenFailed(error) if error == Win32Error::DRIVER_FAILED_PRIOR_UNLOAD => {

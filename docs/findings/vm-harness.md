@@ -1169,13 +1169,13 @@ What was added:
   A test that hangs in a guest that still answers is stopped at its time limit, and then the
   file is collected.
   What the host then has is `policy-before.json`, `harness.log` and the step that stopped
-  answering. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
+  answering. Its keys: `test`, `windivert_folder`, `badwire`, `doctor`, `doctor_note`, `before` (the `sc.exe`
   query, the registry key, `absent`, and `sc.exe qc` if a service exists), `files` (length,
   SHA-256, pin, `WinVerifyTrust` result of each), `signers`, `verification` (the decision of
   `badwire-divert`; when the files passed, `library_signature_valid` says whether
   `WinVerifyTrust` accepted a signature of the library and `library_signature_error` holds
   its status if it did not; when they
-  did not, `failed_check` and `failed_file`), `load`, `open` (layer, filter, priority, flags,
+  did not, `failed_check` and `failed_file`), `load`, `load_detail`, `open` (layer, filter, priority, flags,
   `ok`, the error with code, hex, name and text), `version`, `close`, `cleanup` (every
   `sc.exe` call with exit code, state and output; `stop_sent`, `delete_sent`, the registry
   key afterwards and how often it was looked at (`registry_key_looks`), `outcome`,
@@ -1204,7 +1204,8 @@ What was added:
   it up from the constants). The second slice and the review raised that bound: see the
   fourth and the fifth part.
 - **A time limit per test in the catalog** (`Entry::time_limit`; T-SMOKE-1 15 minutes,
-  T-DRV-1 6 minutes, 10 minutes as a placeholder for tests not built). The harness waits for
+  T-DRV-1 6 minutes, 10 minutes as a placeholder for tests not built; since the second slice
+  T-DRV-1 has 10 minutes, so the 7 and 22 minutes below are 11 and 26). The harness waits for
   one process, `badwire-vmtests`, and cannot tell which test is running, so it applies the
   limits as a limit on the run: the sum for the selected, built tests plus one minute, never
   more than the suite's limit. `--filter T-DRV-1` therefore stops after 7 minutes instead of
@@ -1236,7 +1237,8 @@ Unverified until the first real run:
   (already gone; running, so `stop`; stopped and registered, so `delete`; marked for
   deletion and going), and which one happens is not known.
 - Whether `sc.exe stop WinDivert` works right after the handle closed, and how long the
-  service takes to go. The 30 s bound is a guess, and so is the 6 minute limit of the test.
+  service takes to go. The 30 s bound is a guess, and so is the limit of the test (6 minutes
+  then, 10 since the second slice).
 - Whether stopping `badwire-vmtests` works while it is inside `WinDivertOpen`. If the process
   cannot be ended, the stop gets no answer or changes nothing; the collection is still tried
   and the final restore ends it.
@@ -1412,8 +1414,8 @@ cause that. Two things keep it from doing so, and the second does not depend on 
    `ERROR_SERVICE_DOES_NOT_EXIST` and does not reach `WinDivertDriverInstall`. Doctor opens
    only through `WinDivert::open_existing`, which sets the flag whatever the caller passes.
    So the window between the query and the open is closed by the library itself: a driver
-   that stops in between gives error 1060, which doctor reports as "not loaded, nothing was
-   installed" (`stopped_before_open`).
+   that stops in between gives error 1060, which doctor reports as a warning with the state
+   `stopped_before_open`: nothing was installed, and the service may still be registered.
 
 Doctor also loads the library only when the process is elevated and the two files beside it
 passed the verification with the default pins, so the library that interprets the flag is
@@ -1712,3 +1714,69 @@ wherever the function is named, which the review said and a throwaway clippy run
 outside the workspace (the spike, the fuzz crates), doctests, a new loading function in
 `badwire-divert` that is not on the list, and anything built or run without clippy. No code
 changed for this point.
+
+## Sixth part: what the task review of the second slice changed
+
+The `reviewer` subagent read the branch against the spec and `AGENTS.md` after the six
+points above. Its gaps, and what was done with each.
+
+- **A driver that stopped before the open was called "not installed".** The refused open
+  (error 1060 with `NO_INSTALL`) shows that no driver is loaded. Doctor reported the state
+  `not_installed` with status `ok`, and the "clean" rule of T-DRV-1 reads that state as "no
+  service exists", although a driver that stopped can leave its service registered. Now it
+  is a `warning` with the state `stopped_before_open`, which is clean at no moment. A second
+  query would say which it is; it was left out because it adds a fourth `sc.exe` limit to a
+  case that a second doctor run settles.
+- **`WinDivert::open` is on the clippy guard's list.** That doctor installs nothing rested
+  on one call to `open_existing`. `open`, which installs, is now a disallowed method too;
+  its two call sites (T-DRV-1's real machine and `open_existing` itself) carry an
+  `#[expect]`, and the `#[expect]` in doctor's real machine was narrowed from the function to
+  the one statement that loads the library. Checked with clippy only: with `open_existing`
+  changed to `open` in doctor's real machine, clippy fails. The blind spots listed in the
+  third part apply.
+- **`--help` no longer excuses a wrong command line.** `badwire status --help` printed the
+  help and exited 0; it is refused like `badwire status`. The usage text said exit code 3
+  for a check that "could not run"; a skipped check exits 0, and the text says so.
+- **Spec section 7 lists the statuses it left out:** `error` for `architecture` (doctor then
+  goes on) and for `driver_files`, and `skipped` for `loaded_driver` when the elevation is
+  not known.
+- **One definition of doctor's time bound.** `checks::TOOLS_WORST_CASE` (180 s) adds up the
+  limits of the four programs doctor runs; the tests of T-DRV-1's 200 s and of the harness's
+  240 s compare against it, not against numbers written out again.
+- **Tests for branches that had none:** what `badwire doctor` prints and exits with, a
+  doctor report that cannot be saved in the run folder, and a VM that stops answering when
+  doctor is started or polled.
+- **Stale text** in this file, the spec and three doc comments was corrected (time limits,
+  evidence keys, "read-only" for host helpers of which two run what they are given, and the
+  sentence on the command that starts after the 30 s).
+
+Not changed, and for the owner:
+
+- **Typed errors.** `AGENTS.md` asks library code for typed errors. The `Host` trait of
+  `badwire-doctor`, `Report::json` and the host helpers return `String` problems, as the
+  `Machine` trait of T-DRV-1 and the helpers did before they moved. They end up as text in a
+  report and nothing matches on them. Should they get an error type now, or when a second
+  caller needs to tell them apart?
+- **The fourth "Done when" item** (`vm-test --filter T-DRV-1` passes) is open: nothing of the
+  second slice or of the review fixes has run in the VM.
+
+### Needs human review (`AGENTS.md`), second slice and review fixes
+
+- **A host run of `badwire.exe doctor`.** During the second slice the built `badwire.exe`
+  was run on this host, not elevated, after a check that no WinDivert service was registered
+  and no WinDivert file lay beside the program. It read the machine and opened nothing.
+  `AGENTS.md` says never to run a binary on the host that opens the driver, and `badwire.exe`
+  is one that can. It was not repeated. Whether `badwire doctor` may be run on a development
+  host at all is the owner's ruling, and `AGENTS.md` should then say it.
+- **`unsafe`.** No `unsafe` block was added or changed. The `// SAFETY:` comment of the safe
+  `WinDivert::load` and the `# Safety` section of `load_unpinned` were rewritten for the
+  held files (`crates/badwire-divert/src/windivert/sys.rs`): the argument changed, so it
+  needs the same review as code.
+- **Interfaces.** `OpenFlags::NO_INSTALL`, `WinDivert::open_existing`, `Verified` holding the
+  files (and no longer `PartialEq`/`Eq`), the new crate `badwire-doctor` and the document of
+  `badwire doctor --json` (schema 1), the `--badwire` argument of `badwire-vmtests`, the
+  evidence schema 2 of T-DRV-1, the steps `doctor-before` and `doctor-after` and their
+  artefacts, and the answer of the guest's `stop` script.
+- **Spec section 2.** "Only the service opens WinDivert handles" now makes an exception for
+  the one read-only handle of `badwire doctor`.
+- **Section 10.** Not touched; the install-directory control still points at section 3.

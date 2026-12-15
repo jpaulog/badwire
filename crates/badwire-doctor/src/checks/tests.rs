@@ -447,17 +447,27 @@ fn a_service_state_that_cannot_be_read_is_an_error_never_not_loaded() {
 }
 
 #[test]
-fn a_driver_that_stops_between_the_look_and_the_open_is_reported_gone_and_not_installed() {
+fn the_programs_doctor_runs_are_bounded_at_three_minutes_together() {
+    // whoami 30 s, sc.exe 10 s, CiTool 60 s, the Event Log query 60 s, and 5 s for the output
+    // of each. The limits that others give a doctor run (T-DRV-1, the harness) rest on this.
+    assert_eq!(TOOLS_WORST_CASE, Duration::from_secs(30 + 10 + 60 + 60 + 4 * 5));
+}
+
+#[test]
+fn a_driver_that_stops_between_the_look_and_the_open_is_a_warning_and_nothing_is_installed() {
     let version = VersionRead::OpenFailed(Win32Error::SERVICE_DOES_NOT_EXIST);
     let mut host = Fake { service: sc_state(4, "RUNNING"), version, ..Fake::healthy() };
     let report = run(&mut host);
     let loaded = report.check(LOADED_DRIVER).unwrap();
-    assert_eq!(loaded.status, Status::Ok, "{}", loaded.message);
+    // The refused open says that no driver is loaded. It does not say that the service is no
+    // longer registered, so this is not the state "not_installed", and not `ok`.
+    assert_eq!(loaded.status, Status::Warning, "{}", loaded.message);
     assert!(loaded.message.contains("nothing was installed"), "{}", loaded.message);
-    assert_eq!(loaded.details["state"], "not_installed");
+    assert!(loaded.message.contains("may still be registered"), "{}", loaded.message);
+    assert_eq!(loaded.details["state"], "stopped_before_open");
     assert_eq!(loaded.details["opened"], false);
-    assert_eq!(loaded.details["stopped_before_open"], true);
     assert_eq!(loaded.details["open_error"]["code"], 1060);
+    assert_eq!(report.verdict, Verdict::Warning);
 }
 
 #[test]

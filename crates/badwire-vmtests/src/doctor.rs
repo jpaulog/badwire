@@ -367,6 +367,8 @@ mod tests {
     /// event, and a WinDivert service that runs or does not exist.
     struct Machine {
         running: bool,
+        /// The driver stops after the service was queried: the open is refused.
+        stops: bool,
         version: (u64, u64),
         events: Value,
     }
@@ -416,6 +418,9 @@ mod tests {
         }
 
         fn loaded_version(&mut self, _verified: &()) -> VersionRead {
+            if self.stops {
+                return VersionRead::OpenFailed(Win32Error::SERVICE_DOES_NOT_EXIST);
+            }
             VersionRead::Opened {
                 major: Ok(self.version.0),
                 minor: Ok(self.version.1),
@@ -442,7 +447,7 @@ mod tests {
     #[test]
     fn the_reports_of_doctors_own_checks_are_judged_as_the_machine_is() {
         let run = |running, version, events| {
-            text(&checks::run(&mut Machine { running, version, events }))
+            text(&checks::run(&mut Machine { running, stops: false, version, events }))
         };
         let quiet = run(false, (2, 2), json!([]));
         let before = judge(&quiet, Moment::Before).unwrap();
@@ -455,6 +460,18 @@ mod tests {
         assert!(during.summary.contains("reports version 2.2"), "{}", during.summary);
         assert!(judge(&loaded, Moment::Before).is_err());
         assert!(judge(&loaded, Moment::After).is_err());
+        // A driver that ran at the query and was gone at the open may have left its service
+        // registered: that report is clean at no moment.
+        let stopping = text(&checks::run(&mut Machine {
+            running: true,
+            stops: true,
+            version: (2, 2),
+            events: json!([]),
+        }));
+        for moment in [Moment::Before, Moment::During, Moment::After] {
+            let problems = judge(&stopping, moment).unwrap_err();
+            assert!(problems.iter().any(|p| p.contains("stopped_before_open")), "{problems:?}");
+        }
         // A driver of another version is a warning of doctor, and not clean.
         assert!(judge(&run(true, (2, 0), json!([])), Moment::During).is_err());
 

@@ -1426,7 +1426,7 @@ fn the_worst_case_outside_the_driver_adds_up_from_the_limits() {
     assert_eq!(WORST_CASE_OUTSIDE_THE_DRIVER, expected);
     // Doctor's own limits add up to less than the limit it is given here: whoami, sc.exe,
     // CiTool.exe and the event log query, each with the grace for its output.
-    assert!(DOCTOR_TIMEOUT >= Duration::from_secs((30 + 5) + (10 + 5) + (60 + 5) + (60 + 5)));
+    assert!(DOCTOR_TIMEOUT >= badwire_doctor::checks::TOOLS_WORST_CASE);
     assert_eq!(
         (SC_TIMEOUT, GONE_WAIT, POLL),
         (Duration::from_secs(10), Duration::from_secs(30), Duration::from_millis(500))

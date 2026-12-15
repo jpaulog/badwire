@@ -138,8 +138,9 @@ const READ_LIMIT: u32 = 1024 * 1024;
 pub(crate) const POLICY_SETTLE: Duration = Duration::from_secs(15);
 
 /// How long one `badwire doctor --json` may run in the guest before it is stopped. Its own
-/// checks are bounded, each well below this: three bounded commands (`sc.exe`, `CiTool.exe` and
-/// the Event Log query) and one handle on a driver that already runs.
+/// checks are bounded below this: four bounded commands (`whoami.exe`, `sc.exe`, `CiTool.exe`
+/// and the Event Log query, three minutes together at worst) and one handle on a driver that
+/// already runs.
 pub(crate) const DOCTOR_LIMIT: Duration = Duration::from_secs(240);
 
 /// The two WinDivert files `badwire doctor` reads next to `badwire.exe`.

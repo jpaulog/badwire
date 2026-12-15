@@ -767,6 +767,57 @@ fn a_vm_that_stops_answering_during_doctor_is_restored_by_the_watchdog() {
     );
     assert_eq!(bench.runner.count("collect"), 0);
     assert_eq!(bench.runner.count("restore"), 3);
+
+    // No answer when doctor is started, and none when it is polled: the same.
+    for (queue, what) in
+        [("doctor-launch", "starting a process in the VM"), ("doctor-poll", "polling the VM")]
+    {
+        let bench = driver_bench();
+        bench
+            .runner
+            .set(queue, vec![Answer::Error(RunError::TimedOut { after: Duration::from_secs(60) })]);
+        let summary = run_driver(&bench);
+        let reason = summary.reason.as_deref().unwrap();
+        assert!(
+            reason.starts_with(&format!(
+                "the VM stopped answering ({what} gave no answer within 60 s)"
+            )),
+            "{queue}: {reason}"
+        );
+        assert_eq!(
+            names(&summary)[11..],
+            ["doctor-before", "watchdog", "final-restore", "final-start"],
+            "{queue}"
+        );
+        assert_eq!(bench.runner.count_from("launch"), 0, "{queue}: the tests never started");
+    }
+}
+
+#[test]
+fn the_harness_gives_doctor_more_time_than_its_programs_can_take() {
+    assert!(DOCTOR_LIMIT >= badwire_doctor::checks::TOOLS_WORST_CASE + Duration::from_secs(30));
+}
+
+#[test]
+fn a_doctor_report_that_cannot_be_saved_fails_its_step_and_the_run_goes_on() {
+    let bench = driver_bench();
+    // A folder stands where the report belongs, so writing the file fails.
+    fs::create_dir_all(bench.dir.join("doctor-before.json")).unwrap();
+    let summary = run_t_drv_1(&bench);
+    assert!(!summary.passed());
+    let before = step(&summary, "doctor-before");
+    assert_eq!(before.result, StepResult::Failed);
+    assert!(
+        before.detail.starts_with("doctor-before.json could not be written: "),
+        "{}",
+        before.detail
+    );
+    // The tests ran, the second report was saved, and T-DRV-1 carries the error.
+    assert_eq!(bench.runner.count_from("launch"), 1);
+    assert_eq!(step(&summary, "doctor-after").result, StepResult::Ok);
+    let test = t_drv_1(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().contains("could not be written"));
 }
 
 #[test]

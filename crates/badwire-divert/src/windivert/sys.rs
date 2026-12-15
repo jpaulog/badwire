@@ -392,6 +392,11 @@ impl WinDivert {
         priority: i16,
         flags: OpenFlags,
     ) -> Result<Handle<'_>, Win32Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this is the open that installs nothing: NO_INSTALL is added here \
+                      (clippy.toml)"
+        )]
         self.open(filter, layer, priority, flags.with(OpenFlags::NO_INSTALL))
     }
 }

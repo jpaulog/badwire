@@ -8,13 +8,13 @@
 //! with `WINDIVERT_FLAG_NO_INSTALL`.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use badwire_divert::windivert::{
     self, FileDigest, Layer, OpenFlags, Param, PinPolicy, Verified, VerifyError, Win32Error,
     WinDivert,
 };
 
+use crate::checks::CITOOL_TIMEOUT;
 use crate::checks::{
     CODE_INTEGRITY_LOG, CiTool, EVENT_AUDITED, EVENT_BLOCKED, EVENT_LIMIT, Host, VersionRead,
 };
@@ -23,9 +23,6 @@ use crate::host::{architecture, command, elevation, event_log};
 
 /// The program that lists the App Control policies, under `System32`.
 const CITOOL: &str = "CiTool.exe";
-
-/// How long `CiTool.exe -lp -json` may take. It answers in about a second.
-const CITOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The real machine.
 pub(crate) struct Windows;
@@ -69,15 +66,18 @@ impl Host for Windows {
         service::query(WINDIVERT_SERVICE)
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "doctor loads the verified library only to read the version of a driver that \
-                  already runs: `checks::run` calls this only after `sc.exe query` reported the \
-                  WinDivert service as RUNNING, and the handle is opened with NO_INSTALL, so \
-                  nothing is installed or started (clippy.toml)"
-    )]
     fn loaded_version(&mut self, verified: &Verified) -> VersionRead {
-        let library = match WinDivert::load(verified) {
+        // The expectation is on this statement alone: an `open` without NO_INSTALL anywhere
+        // in this function stays a lint error.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "doctor loads the verified library only to read the version of a driver \
+                      that already runs: `checks::run` calls this only after `sc.exe query` \
+                      reported the WinDivert service as RUNNING, and the handle is opened with \
+                      NO_INSTALL, so nothing is installed or started (clippy.toml)"
+        )]
+        let loaded = WinDivert::load(verified);
+        let library = match loaded {
             Ok(library) => library,
             Err(error) => return VersionRead::NotLoaded(error.to_string()),
         };

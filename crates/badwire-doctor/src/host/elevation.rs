@@ -16,7 +16,7 @@ use super::command::run_system32;
 pub const HIGH_INTEGRITY_RID: u32 = 12_288;
 
 /// How long `whoami` may take to exit; its output may end up to 5 s later.
-const WHOAMI_TIMEOUT: Duration = Duration::from_secs(30);
+pub const WHOAMI_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Reads the integrity level from the output of `whoami /groups /fo csv /nh` and says whether
 /// it is High or above. An output without exactly one mandatory label is an error.

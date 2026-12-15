@@ -89,9 +89,9 @@ const SERVICE_MARKED_FOR_DELETE: i32 = 1072;
 const POLL: Duration = Duration::from_millis(500);
 
 /// How long the service and its registry key are waited for, on the clock, before the test
-/// gives up. The look and the command that are under way when it passes still finish, and a
-/// command that was sent then is followed by one pause and one last look: the look before a
-/// command says nothing of what the command did.
+/// gives up. The look that is under way when it passes still finishes, and so does the
+/// command its answer calls for; such a command is followed by one pause and one last look:
+/// the look before a command says nothing of what the command did.
 const GONE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long `Get-AuthenticodeSignature` may take for the two files. It may build a certificate

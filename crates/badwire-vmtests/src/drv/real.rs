@@ -104,6 +104,11 @@ impl Machine for Windows {
 impl Library for WinDivert {
     type Handle<'a> = Handle<'a>;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "T-DRV-1 is the test that installs and starts the driver: a library exists \
+                  only after `load`, which is reached only inside the test VM (clippy.toml)"
+    )]
     fn open(&self) -> Result<Handle<'_>, Win32Error> {
         // SNIFF with a filter that matches nothing: the handle gets no packet and diverts none.
         WinDivert::open(self, c"false", Layer::Network, 0, OpenFlags::SNIFF)
