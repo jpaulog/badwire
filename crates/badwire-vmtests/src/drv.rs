@@ -5,7 +5,8 @@
 //! VM ([`InTestVm`]); see [`crate::dispatch`]. Its steps, each written to
 //! `T-DRV-1/evidence.json` as soon as it is done:
 //!
-//! 1. **Before.** The test must have been given the absolute path of `badwire.exe`; without
+//! 1. **Before.** The test must have been given the path of `badwire.exe` as an absolute path
+//!    on a drive, which is judged from its text on every system; without
 //!    it the test ends there, and the service is not looked at. Then the state of a service
 //!    named `WinDivert`, from `sc.exe query` and from its registry key. It must not exist. If
 //!    it does, or if that cannot be told, nothing is loaded and nothing is removed: the
@@ -610,11 +611,13 @@ pub(crate) fn run_steps<M: Machine>(
             None
         }
         // Nothing is looked for in the current directory or on PATH.
-        Some(badwire) if !badwire.is_absolute() => {
+        Some(badwire) if !is_drive_path(badwire) => {
             verdict.add(
                 TestResult::Error,
                 format!(
-                    "--badwire {} is not an absolute path; the driver was not loaded",
+                    "--badwire {} is not an absolute path on a drive (a drive letter, a colon \
+                     and a backslash, as in C:\\badwire-test\\bin\\badwire.exe); the driver \
+                     was not loaded",
                     badwire.display()
                 ),
             );
@@ -657,6 +660,17 @@ pub(crate) fn run_steps<M: Machine>(
         evidence.reasons.push(format!("the evidence could not be saved: {problem}"));
     }
     evidence
+}
+
+/// Whether `path` is an absolute path on a drive as Windows writes one: a drive letter, a
+/// colon and a backslash, then anything. The text is judged, by this one rule, on every
+/// system: the paths are those of the Windows guest whatever system the code is built and
+/// tested on, and `Path::is_absolute` goes by the rules of the system it runs on, which on
+/// Linux calls `C:\dir\badwire.exe` relative. A UNC path, a path with a `\\?\` prefix, a
+/// drive path written with a slash and a path that is not Unicode are refused.
+fn is_drive_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else { return false };
+    matches!(text.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
 }
 
 /// One look at the service: what `sc.exe query` says of it, and its registry key.

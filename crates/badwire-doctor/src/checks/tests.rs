@@ -381,12 +381,13 @@ fn a_program_folder_that_cannot_be_resolved_is_an_error_and_nothing_is_verified(
 fn a_folder_that_is_still_reached_through_a_link_is_worded_for_whoever_runs_doctor() {
     // Doctor takes no flag that names a folder, so "give the folder by another path" is no
     // remedy here: the program has to be installed elsewhere.
+    // The file's path is the folder joined with the file's name, as the checks build it: the
+    // separator between the two is the one of the system the test runs on.
+    let library = Path::new(FOLDER).join("WinDivert.dll");
+    let redirected =
+        format!("the system resolves {} to D:\\elsewhere\\WinDivert.dll", library.display());
     for (files, detail) in [
-        (
-            Files::Redirected,
-            "the system resolves C:\\Program Files\\badwire\\WinDivert.dll to \
-             D:\\elsewhere\\WinDivert.dll",
-        ),
+        (Files::Redirected, redirected.as_str()),
         (Files::LinkOnPath, "the folder C:\\Program Files on its path is a junction"),
     ] {
         let mut host = Fake { files, service: sc_state(4, "RUNNING"), ..Fake::healthy() };

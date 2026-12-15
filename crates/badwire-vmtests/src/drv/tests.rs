@@ -905,6 +905,60 @@ fn without_the_badwire_program_or_with_a_relative_one_nothing_is_loaded() {
     assert_eq!(fake.log(), ["save", "save"]);
 }
 
+/// The paths are those of the Windows guest, so the rule goes by their text and is the same
+/// on every system the tests run on.
+#[test]
+fn the_path_of_the_badwire_program_is_judged_as_a_windows_path_on_every_system() {
+    for good in [BADWIRE, "c:\\bin\\badwire.exe", "Z:\\badwire.exe", "C:\\a b\\ü\\badwire.exe"] {
+        assert!(is_drive_path(Path::new(good)), "{good}");
+        // Without a folder the test ends after step 1, which is the step that judges the path:
+        // the service was looked at, so the path was accepted.
+        let fake = Fake::clean();
+        let evidence = fake.run_with(None, Some(Path::new(good)));
+        assert_eq!(evidence.badwire.as_deref(), Some(good));
+        assert!(evidence.before.is_some(), "{good}: {:?}", evidence.reasons);
+        assert_eq!(evidence.reasons.len(), 1, "{good}: {:?}", evidence.reasons);
+        assert!(evidence.reasons[0].starts_with("no WinDivert folder was given"), "{good}");
+    }
+    for bad in [
+        "",
+        "badwire.exe",
+        "bin\\badwire.exe",
+        ".\\badwire.exe",
+        // Relative to the current directory of a drive, and to the current drive.
+        "C:badwire.exe",
+        "C:",
+        "\\bin\\badwire.exe",
+        // Written with a slash, as no Windows program reports a path.
+        "C:/bin/badwire.exe",
+        // Absolute where the tests may run, and no path of the guest.
+        "/usr/bin/badwire",
+        "/c/bin/badwire.exe",
+        // Not on a drive letter.
+        "\\\\server\\share\\badwire.exe",
+        "\\\\?\\C:\\bin\\badwire.exe",
+        "1:\\badwire.exe",
+        "é:\\badwire.exe",
+        " C:\\bin\\badwire.exe",
+    ] {
+        assert!(!is_drive_path(Path::new(bad)), "{bad}");
+        let fake = Fake::clean();
+        let evidence = fake.run_with(Some(Path::new(FOLDER)), Some(Path::new(bad)));
+        assert_eq!(evidence.result, Some(TestResult::Error), "{bad}");
+        assert_eq!(
+            evidence.reasons,
+            [format!(
+                "--badwire {bad} is not an absolute path on a drive (a drive letter, a colon and \
+                 a backslash, as in C:\\badwire-test\\bin\\badwire.exe); the driver was not loaded"
+            )],
+            "{bad}"
+        );
+        // Nothing was looked at, loaded or removed.
+        assert_eq!(fake.log(), ["save", "save"], "{bad}");
+        assert!(evidence.before.is_none() && evidence.cleanup.is_none(), "{bad}");
+    }
+}
+
 #[test]
 fn without_the_badwire_program_a_service_that_exists_is_not_looked_at() {
     // The service of someone else is neither queried nor removed when the test cannot run.

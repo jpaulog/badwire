@@ -2382,3 +2382,52 @@ Needs human review, besides what the seventh part lists:
 - **Open questions.** Whether a skipped process should also be a warning of the run; whether
   the new key and the resolved `folder` call for another `schema_version`; the race of the
   two path checks, which needs an `unsafe` call to close (seventh part).
+
+## Ninth part: what CI showed on pull request 13
+
+The commit gate of the pull request failed in its test step on both runners. Nobody had read
+its answer since the first slice. Two causes, one per runner. The local gate did not show
+either: it runs on Windows only, and the Linux check that was run here is clippy for the
+Linux target, which type-checks and runs no test.
+
+### Linux: a Windows path is not absolute there
+
+T-DRV-1 refuses a `--badwire` that is not an absolute path, and asked `Path::is_absolute`.
+That goes by the rules of the system the code runs on: on Linux `C:\badwire-test\bin\badwire.exe`
+is a relative path. The tier 1 tests give the fake machine the guest's paths on every system,
+so on Linux every test that goes past step 1 ended there with "is not an absolute path": 39
+tests of `drv::tests` at `2a85293` (one of them as an index out of bounds on the list of
+reasons that followed from it).
+
+The change: the rule judges the text, by one rule on every system (`is_drive_path` in
+`crates/badwire-vmtests/src/drv.rs`): a drive letter, a colon and a backslash, then anything.
+That is what the path of the guest's program looks like, and the test only ever loads a
+driver on Windows. On Windows this is narrower than before: a UNC path, a path with a
+`\\?\` prefix and a drive path written with a slash were absolute for `Path::is_absolute` and
+are refused now; the harness passes none of these. Spec section 12, step 1, says so.
+
+`--windivert` has no such rule in `badwire-vmtests`: the folder goes to `verify`, which is
+compiled only on Windows and judges it there; the tier 1 tests fake that call.
+
+How the list was checked without a Linux machine: with the rule replaced for one run by the
+rule of a system that is not Windows (a path is absolute when it starts with a slash), the
+tests of `badwire-vmtests` on this host failed in exactly the 39 tests of CI's list, plus
+the two added to `drv::tests` after `2a85293` and the new test of the rule. With the real
+rule all pass here. That shows which tests the rule decides. It does not show that nothing
+else in them depends on the system, since on Windows nothing else does.
+
+For that the tests added on this branch in `badwire-doctor`, `badwire-vmtests` and `xtask`
+that are not Windows-only were read for Windows path literals that go through `join`,
+`parent`, `file_name`, `is_absolute` or `canonicalize`. On Linux `join` puts a slash between
+a folder and a file name, and a path written with backslashes is one single component.
+
+- One test was wrong: `a_folder_that_is_still_reached_through_a_link_is_worded_for_whoever_runs_doctor`
+  in `badwire-doctor` (added after `2a85293`, so CI had not run it) expected the message to
+  hold `C:\Program Files\badwire\WinDivert.dll`, while the checks build that path with `join`.
+  It now builds what it expects the same way.
+- The others compare paths as paths, or build what they expect with `join` too
+  (`drv::tests` look at `parent` and `file_name` of a joined path, which are the folder and
+  the name on every system), or format text from text (`signers_script`), or use folders
+  they make under the temporary folder.
+
+**Unverified until CI runs:** all of this on Linux.
