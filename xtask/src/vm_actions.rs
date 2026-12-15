@@ -4,6 +4,11 @@
 //! collect the results, and link `latest` on the host. The read-only scripts of `--check` are in
 //! `vm_scripts`, and only they run before the setup checks pass.
 //!
+//! For a run with a test that loads a driver there are three more: `archive` hashes the zipped
+//! WinDivert archive on the host, `payload` copies it into the guest and unpacks it there, and
+//! `policy` runs the read-only `policy-report.ps1` in the guest. The archive is never unpacked
+//! on the host.
+//!
 //! On the host the scripts change only the VM (restore, turn off, start) and files under
 //! `target/`; none changes a host network setting. Values enter a script only through [`quote`].
 //! Every script that talks to the guest builds its credential with
@@ -27,6 +32,17 @@ pub(crate) const GUEST_BIN: &str = "C:\\badwire-test\\bin";
 /// The guest folder of the results, copied back at the end of a run.
 pub(crate) const GUEST_RESULTS: &str = "C:\\badwire-test\\results";
 
+/// The guest folder of the WinDivert payload: the archive, and what the guest unpacked from it.
+/// It is outside [`GUEST_RESULTS`], so nothing of WinDivert is ever copied back to the host.
+pub(crate) const GUEST_WINDIVERT: &str = "C:\\badwire-test\\windivert";
+
+/// The folder under [`GUEST_WINDIVERT`] that the archive is unpacked into.
+pub(crate) const GUEST_UNPACKED: &str = "C:\\badwire-test\\windivert\\unpacked";
+
+/// Where `badwire doctor` writes what it prints, in the guest: inside the results folder, so
+/// that the collection brings its stderr and exit code back too.
+pub(crate) const GUEST_DOCTOR: &str = "C:\\badwire-test\\results\\doctor";
+
 /// The name of the firewall rule the harness adds in the guest after each restore.
 pub(crate) const FIREWALL_RULE: &str = "badwire-test-probe-from-host";
 
@@ -38,6 +54,9 @@ pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Time limit of copying the binaries in, or the results out.
 pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Time limit of the policy report in the guest. The report itself gives `CiTool.exe` 60 s.
+pub(crate) const POLICY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// What the restore did.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -96,6 +115,34 @@ pub(crate) struct PrepareReport {
     pub(crate) guest: Vec<FileHash>,
 }
 
+/// The WinDivert archive as the host holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ArchiveReport {
+    /// The file exists.
+    pub(crate) exists: bool,
+    /// Its SHA-256 in hex; empty if it does not exist.
+    pub(crate) sha256: String,
+    /// Its length in bytes.
+    pub(crate) length: u64,
+}
+
+/// The WinDivert archive as copied into the guest and unpacked there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PayloadReport {
+    /// The archive's SHA-256 on the host, read again just before the copy.
+    pub(crate) host_sha256: String,
+    /// The SHA-256 of the copy in the guest.
+    pub(crate) guest_sha256: String,
+    /// The guest unpacked the copy, which it does only when its hash is the pinned one.
+    pub(crate) unpacked: bool,
+    /// Every unpacked folder named `x64` that holds both `WinDivert.dll` and `WinDivert64.sys`.
+    pub(crate) x64: Vec<String>,
+    /// The names of the files the guest copied from that folder into [`GUEST_BIN`], next to
+    /// `badwire.exe`, which it does only when there is exactly one such folder, and never in a
+    /// variant run.
+    pub(crate) placed: Vec<String>,
+}
+
 /// One network connection profile in the guest.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ProfileInfo {
@@ -143,12 +190,79 @@ pub(crate) struct FileText {
     pub(crate) text: Option<String>,
 }
 
-/// The guest processes the harness stopped.
+/// What became of the guest processes the harness told to stop. `Stop-Process` returns before
+/// a process is gone and is silent when it fails, so the guest looks afterwards.
+///
+/// Each process is one string, the name of its program and its ID as the guest writes them,
+/// such as `badwire-probe.exe (104)`: an answer crosses PowerShell Direct, which keeps strings
+/// in a list as they are, as it does for the answers of `collect` and `payload`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Stopped {
-    /// Their process IDs.
-    pub(crate) stopped: Vec<u32>,
+    /// The processes that are gone: told to stop and gone afterwards, or no longer there
+    /// when the guest was about to stop them.
+    pub(crate) stopped: Vec<String>,
+    /// The processes that still ran [`STOP_WAIT_S`] seconds after they were told to stop.
+    pub(crate) alive: Vec<String>,
+    /// The processes that were not told to stop: just before the stop, the process that had
+    /// the listed ID did not have the listed creation time and program path. Nothing was done
+    /// to that process, and the guest did not look for it again.
+    pub(crate) skipped: Vec<String>,
 }
+
+impl Stopped {
+    /// What happened, for a step's detail or a run's reason.
+    pub(crate) fn message(&self) -> String {
+        let gone = self.stopped.len();
+        // Said last of what the guest did: a process it left alone is not one it stopped.
+        let why = "just before the stop the process with that ID did not have the creation time \
+                   and program path listed";
+        let skipped = match self.skipped.len() {
+            0 => String::new(),
+            1 => format!("; 1 was not told to stop, because {why}: {}", self.skipped[0]),
+            count => format!(
+                "; {count} were not told to stop, because {why}: {}",
+                self.skipped.join(", ")
+            ),
+        };
+        if self.alive.is_empty() {
+            let stopped = match gone {
+                0 if self.skipped.is_empty() => {
+                    String::from("none of its processes ran in the VM any more")
+                }
+                0 => String::from("none of its processes in the VM was stopped"),
+                1 => format!("1 of its processes in the VM was stopped: {}", self.stopped[0]),
+                _ => format!(
+                    "{gone} of its processes in the VM were stopped: {}",
+                    self.stopped.join(", ")
+                ),
+            };
+            return format!("{stopped}{skipped}");
+        }
+        let still = match self.alive.len() {
+            1 => String::from("1 of its processes in the VM still runs after it was told to stop"),
+            count => {
+                format!("{count} of its processes in the VM still run after they were told to stop")
+            }
+        };
+        let rest = match gone {
+            0 => String::from("none is gone"),
+            1 => format!("1 is gone: {}", self.stopped[0]),
+            _ => format!("{gone} are gone: {}", self.stopped.join(", ")),
+        };
+        format!("{still}: {}; {rest}{skipped}; {PARTIAL}", self.alive.join(", "))
+    }
+
+    /// The processes that survived, listed; `None` when none did. A process that was not told
+    /// to stop is none of them: the process with its ID was another one by then, so nothing
+    /// says that the listed one still runs. [`Stopped::message`] names it.
+    pub(crate) fn survivors(&self) -> Option<String> {
+        (!self.alive.is_empty()).then(|| self.alive.join(", "))
+    }
+}
+
+/// What a process that survives the stop means for the run: it may hold its output files
+/// open, or still write them, while they are collected.
+pub(crate) const PARTIAL: &str = "what is collected from the VM may be partial";
 
 /// What the collection copied.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -352,6 +466,137 @@ try {{
     Script { name: "prepare", body, timeout: COPY_TIMEOUT }
 }
 
+/// Reads, on the host, whether the WinDivert archive at `path` exists, and its SHA-256 and
+/// length. It changes nothing and does not open the archive as an archive.
+pub(crate) fn archive(path: &Path) -> Script {
+    let body = format!(
+        r#"$path = {path}
+if (Test-Path -LiteralPath $path -PathType Leaf) {{
+    [pscustomobject]@{{
+        exists = $true
+        sha256 = [string](Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        length = [long](Get-Item -LiteralPath $path).Length
+    }}
+}} else {{
+    [pscustomobject]@{{ exists = $false; sha256 = ''; length = [long]0 }}
+}}"#,
+        path = quote(&path.display().to_string())
+    );
+    Script { name: "archive", body, timeout: DIRECT_TIMEOUT }
+}
+
+/// The part of the [`payload`] script, inside the guest, that copies the two WinDivert files
+/// from the one unpacked `x64` folder next to `badwire.exe`. A variant run leaves it out.
+const PLACE_NEXT_TO_BADWIRE: &str = r"
+            if ($x64.Count -eq 1) {
+                $placed = @(foreach ($file in @('WinDivert.dll', 'WinDivert64.sys')) {
+                    Copy-Item -LiteralPath (Join-Path $x64[0] $file) -Destination (Join-Path $bin $file)
+                    [string]$file
+                })
+            }";
+
+/// Copies the zipped WinDivert archive at `archive` into [`GUEST_WINDIVERT`] and unpacks it
+/// there, inside the guest. `sha256` is the pinned hash: the host's file must still have it, or
+/// nothing is copied, and the guest unpacks its copy only if the copy has it too. Returns both
+/// hashes and every unpacked `x64` folder that holds the two WinDivert files.
+///
+/// With `place`, if there is exactly one such folder, the guest also copies its `WinDivert.dll`
+/// and `WinDivert64.sys` into [`GUEST_BIN`], where `badwire doctor` looks for them: next to
+/// `badwire.exe` (section 3). That copy is made by the guest from the guest's own files.
+/// Without `place`, for a variant run (section 12), the script has no such copy: the files of
+/// a release badwire does not ship stay in the unpacked folder, and nothing of them is next to
+/// `badwire.exe`.
+pub(crate) fn payload(
+    vm_id: &str,
+    target: &str,
+    archive: &Path,
+    sha256: &str,
+    place: bool,
+) -> Script {
+    let place = if place { PLACE_NEXT_TO_BADWIRE } else { "" };
+    let body = format!(
+        r#"{credential}$archive = {archive}
+$pin = {pin}
+$folder = {folder}
+$into = {into}
+$bin = {bin}
+$session = New-PSSession -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop
+$credential = $null
+try {{
+    $hostHash = [string](Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($hostHash -ne $pin) {{
+        throw ('The archive ' + $archive + ' has the SHA-256 ' + $hostHash + ', not the pinned ' + $pin + ': it changed since the check; nothing was copied.')
+    }}
+    Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $folder -ScriptBlock {{
+        param($folder)
+        $ErrorActionPreference = 'Stop'
+        if (Test-Path -LiteralPath $folder) {{ Remove-Item -LiteralPath $folder -Recurse -Force }}
+        $null = New-Item -ItemType Directory -Path $folder
+    }}
+    Copy-Item -LiteralPath $archive -Destination $folder -ToSession $session -ErrorAction Stop
+    $name = [System.IO.Path]::GetFileName($archive)
+    $guest = Invoke-Command -Session $session -ErrorAction Stop -ArgumentList $folder, $into, $name, $pin, $bin -ScriptBlock {{
+        param($folder, $into, $name, $pin, $bin)
+        $ErrorActionPreference = 'Stop'
+        $zip = Join-Path $folder $name
+        $hash = [string](Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        $unpacked = $false
+        $x64 = @()
+        $placed = @()
+        if ($hash -eq $pin) {{
+            Expand-Archive -LiteralPath $zip -DestinationPath $into
+            $unpacked = $true
+            $x64 = @(foreach ($directory in @(Get-ChildItem -LiteralPath $into -Recurse -Directory)) {{
+                if ($directory.Name -eq 'x64' -and
+                    (Test-Path -LiteralPath (Join-Path $directory.FullName 'WinDivert.dll') -PathType Leaf) -and
+                    (Test-Path -LiteralPath (Join-Path $directory.FullName 'WinDivert64.sys') -PathType Leaf)) {{
+                    [string]$directory.FullName
+                }}
+            }}){place}
+        }}
+        [pscustomobject]@{{ sha256 = $hash; unpacked = $unpacked; x64 = $x64; placed = $placed }}
+    }}
+    [pscustomobject]@{{
+        host_sha256 = $hostHash
+        guest_sha256 = [string]$guest.sha256
+        unpacked = [bool]$guest.unpacked
+        x64 = @(foreach ($directory in @($guest.x64)) {{ [string]$directory }})
+        placed = @(foreach ($file in @($guest.placed)) {{ [string]$file }})
+    }}
+}} finally {{
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+}}"#,
+        credential = guest_credential(target),
+        archive = quote(&archive.display().to_string()),
+        pin = quote(sha256),
+        folder = quote(GUEST_WINDIVERT),
+        into = quote(GUEST_UNPACKED),
+        bin = quote(GUEST_BIN),
+        id = quote(vm_id),
+    );
+    Script { name: "payload", body, timeout: COPY_TIMEOUT }
+}
+
+/// Runs the read-only policy report at `script` (`spikes/driver-probe/policy-report.ps1`)
+/// inside the guest and returns what it printed: one JSON document, as text.
+///
+/// The host reads the file and hands its text to the guest as the script block of the call, so
+/// no script file runs in the guest and no execution policy is read or changed there. The
+/// result is a string, not an object: the envelope's `ConvertTo-Json -Depth 10` would cut an
+/// object as deep as the report.
+pub(crate) fn policy(vm_id: &str, target: &str, script: &Path) -> Script {
+    let body = format!(
+        r#"{credential}$text = [string](Get-Content -LiteralPath {script} -Raw -Encoding UTF8)
+$answer = @(Invoke-Command -VMId ([guid]{id}) -Credential $credential -ErrorAction Stop -ScriptBlock ([scriptblock]::Create($text)))
+$credential = $null
+[string]($answer -join [string][char]10)"#,
+        credential = guest_credential(target),
+        script = quote(&script.display().to_string()),
+        id = quote(vm_id),
+    );
+    Script { name: "policy", body, timeout: POLICY_TIMEOUT }
+}
+
 /// Adds, in the guest, the inbound rule that lets the host reach `program` on `local`: TCP only,
 /// from `remote` only, for every profile, because a test adapter without a gateway is put in
 /// the Public profile. The guest's network profiles are returned as evidence.
@@ -476,19 +721,70 @@ if (-not (Test-Path -LiteralPath $path)) {
     guest("read", vm_id, target, &[quote(path), limit.to_string()], inner, DIRECT_TIMEOUT)
 }
 
-/// Stops every guest process that runs a program from the harness's bin folder.
-pub(crate) fn stop(vm_id: &str, target: &str) -> Script {
-    let inner = r#"param($bin)
-$stopped = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
+/// How long the guest waits, in seconds, for the processes it told to stop to be gone.
+pub(crate) const STOP_WAIT_S: u32 = 5;
+
+/// The guest's part of [`stop`]. `Stop-Process -Force` returns before the process is gone and,
+/// with its errors silenced, says nothing when it could not end one. So each process is looked
+/// for again, by its ID, its creation time and its program's path, for at most `$wait`
+/// seconds, and the answer says which are gone, which still run and which were left alone,
+/// each as the string `name (id)`.
+///
+/// Between the listing and the stop a listed process can end and its ID go to another one. So
+/// each process is read again by its ID just before `Stop-Process -Id`, and stopped only if
+/// its creation time and its program's path are the ones listed. When that read finds no
+/// process with the ID, the listed one is gone, and the answer says so. When it finds one
+/// with another creation time or program path, nothing is stopped and the answer lists the
+/// process as `skipped`, in neither of the other lists: it was not stopped, and it is not
+/// looked for again. The time between that read and the stop is not closed: PowerShell stops
+/// by ID, not through a handle.
+///
+/// Processes are selected by the start of their program's path, so the first statement
+/// refuses a `$bin` that is not a drive path with at least one folder and a backslash at its
+/// end: an empty one would select every process of the machine, a drive root every one of
+/// that drive. Nothing is listed or stopped before that check.
+const STOP_INNER: &str = r#"param($bin, $wait)
+if (-not ($bin -is [string]) -or $bin -notmatch '^[A-Za-z]:\\[^\\].*\\$') { throw 'the folder whose processes are to be stopped is not a folder below a drive root, written with a backslash at its end: nothing was listed or stopped' }
+$found = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
     $path = [string]$process.ExecutablePath
     if ($path.StartsWith($bin, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
-        [int]$process.ProcessId
+        $id = [int]$process.ProcessId
+        $label = 'process ' + $id
+        if ([string]$process.Name -ne '') { $label = [string]$process.Name + ' (' + $id + ')' }
+        [pscustomobject]@{ id = $id; label = $label; created = $process.CreationDate; path = $path }
     }
 })
-[pscustomobject]@{ stopped = $stopped }"#;
+$skippedIds = @(foreach ($one in $found) {
+    $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
+    if ($null -ne $now) {
+        if ($now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) {
+            $null = Stop-Process -Id $one.id -Force -ErrorAction SilentlyContinue
+        } else { $one.id }
+    }
+})
+$told = @(foreach ($one in $found) { if ($skippedIds -notcontains $one.id) { $one } })
+$deadline = [DateTime]::UtcNow.AddSeconds([int]$wait)
+while ($true) {
+    $alive = @(foreach ($one in $told) {
+        $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
+        if ($null -ne $now -and $now.CreationDate -eq $one.created -and [string]$now.ExecutablePath -ceq $one.path) { $one }
+    })
+    if ($alive.Count -eq 0 -or [DateTime]::UtcNow -ge $deadline) { break }
+    Start-Sleep -Milliseconds 200
+}
+$aliveIds = @(foreach ($one in $alive) { $one.id })
+[pscustomobject]@{
+    stopped = @(foreach ($one in $told) { if ($aliveIds -notcontains $one.id) { [string]$one.label } })
+    alive = @(foreach ($one in $alive) { [string]$one.label })
+    skipped = @(foreach ($one in $found) { if ($skippedIds -contains $one.id) { [string]$one.label } })
+}"#;
+
+/// Stops every guest process that runs a program from the harness's bin folder, and reports
+/// which of them are gone, which still run and which it left alone ([`Stopped`]).
+pub(crate) fn stop(vm_id: &str, target: &str) -> Script {
     let bin = format!("{GUEST_BIN}\\");
-    guest("stop", vm_id, target, &[quote(&bin)], inner, DIRECT_TIMEOUT)
+    let arguments = [quote(&bin), STOP_WAIT_S.to_string()];
+    guest("stop", vm_id, target, &arguments, STOP_INNER, DIRECT_TIMEOUT)
 }
 
 /// Writes the guest's System and Application Event Log entries since `since_ms` to
@@ -556,6 +852,7 @@ mod tests {
 
     const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
     const CHECKPOINT_ID: &str = "8c659387-1111-2222-3333-444455556666";
+    const PIN: &str = "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15";
 
     fn sample_launch() -> Launch {
         Launch {
@@ -612,6 +909,9 @@ mod tests {
             read(VM_ID, "badwire-vm", "C:\\f.txt", 4096),
             stop(VM_ID, "badwire-vm"),
             collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
+            payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, true),
+            payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, false),
+            policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
         ];
         for script in scripts {
             assert!(script.body.starts_with(&guest_credential("badwire-vm")), "{}", script.name);
@@ -682,10 +982,101 @@ mod tests {
         assert!(script.body.contains("-Direction Inbound -Action Allow -Protocol TCP -Program $program -LocalAddress $local -RemoteAddress $remote"));
     }
 
+    #[test]
+    fn the_archive_is_hashed_on_the_host_and_unpacked_only_in_the_guest() {
+        let host = archive(Path::new("C:\\repo\\it's.zip"));
+        assert!(host.body.starts_with("$path = 'C:\\repo\\it''s.zip'\n"), "{}", host.body);
+        for word in ["Credential", "Invoke-Command", "PSSession", "Expand-Archive", "Copy-Item"] {
+            assert!(!host.body.contains(word), "archive contains {word}");
+        }
+
+        let script =
+            payload(VM_ID, "badwire-vm", Path::new("C:\\repo\\WinDivert-2.2.2-A.zip"), PIN, true);
+        let body = &script.body;
+        assert!(body.contains(&format!("$pin = '{PIN}'")), "{body}");
+        assert!(body.contains("$folder = 'C:\\badwire-test\\windivert'"), "{body}");
+        assert!(body.contains("$into = 'C:\\badwire-test\\windivert\\unpacked'"), "{body}");
+        // The host's file is hashed again and compared with the pin before anything is copied.
+        let host_check = body.find("if ($hostHash -ne $pin) {").unwrap();
+        let copy = body.find("Copy-Item -LiteralPath $archive").unwrap();
+        // The guest unpacks its copy only if the copy has the pinned hash.
+        let guest_hash = body.find("$hash = [string](Get-FileHash -LiteralPath $zip").unwrap();
+        let guest_check = body.find("if ($hash -eq $pin) {").unwrap();
+        let unpack = body.find("Expand-Archive -LiteralPath $zip -DestinationPath $into").unwrap();
+        assert!(host_check < copy && copy < guest_hash && guest_hash < guest_check);
+        assert!(guest_check < unpack);
+        assert_eq!(body.matches("Expand-Archive").count(), 1);
+        // Nothing of the archive comes back to the host.
+        assert!(!body.contains("-FromSession"), "{body}");
+
+        // The two files `badwire doctor` reads go next to `badwire.exe`, by a copy that the
+        // guest makes of its own unpacked files: only the zipped archive crosses from the host.
+        assert!(body.contains("$bin = 'C:\\badwire-test\\bin'"), "{body}");
+        let one_folder = body.find("if ($x64.Count -eq 1) {").unwrap();
+        let place = body
+            .find("Copy-Item -LiteralPath (Join-Path $x64[0] $file) -Destination (Join-Path $bin $file)")
+            .unwrap();
+        assert!(unpack < one_folder && one_folder < place);
+        assert!(body.contains("foreach ($file in @('WinDivert.dll', 'WinDivert64.sys')) {"));
+        assert_eq!(body.matches("Copy-Item").count(), 2);
+        assert_eq!(body.matches("-ToSession").count(), 1);
+        assert!(copy < place, "the copy from the host is the first of the two");
+        assert!(body.contains("placed = @(foreach ($file in @($guest.placed)) { [string]$file })"));
+    }
+
+    #[test]
+    fn the_payload_of_a_variant_run_puts_nothing_next_to_badwire() {
+        let archive = Path::new("C:\\repo\\WinDivert-2.2.0-B.zip");
+        let placing = payload(VM_ID, "badwire-vm", archive, PIN, true);
+        let variant = payload(VM_ID, "badwire-vm", archive, PIN, false);
+        assert_eq!(variant.name, "payload");
+        assert_eq!(variant.timeout, placing.timeout);
+        // The two scripts differ in the copy next to `badwire.exe` and in nothing else.
+        assert!(placing.body.contains(PLACE_NEXT_TO_BADWIRE));
+        assert_eq!(placing.body.replace(PLACE_NEXT_TO_BADWIRE, ""), variant.body);
+        let body = &variant.body;
+        // Only the zipped archive is copied, from the host; the guest copies no file.
+        assert_eq!(body.matches("Copy-Item").count(), 1, "{body}");
+        assert_eq!(body.matches("-ToSession").count(), 1, "{body}");
+        assert!(!body.contains("Join-Path $bin"), "{body}");
+        assert!(!body.contains("$x64.Count"), "{body}");
+        // Everything else stays: both hashes against the pin, the unpacking in the guest only,
+        // the search for the one x64 folder, whatever the archive's own folder is called.
+        for kept in [
+            "if ($hostHash -ne $pin) {",
+            "if ($hash -eq $pin) {",
+            "Expand-Archive -LiteralPath $zip -DestinationPath $into",
+            "if ($directory.Name -eq 'x64' -and",
+            "$placed = @()",
+            "placed = @(foreach ($file in @($guest.placed)) { [string]$file })",
+        ] {
+            assert!(body.contains(kept), "{kept}: {body}");
+        }
+        assert!(!body.contains("2.2.2"), "the script names no release: {body}");
+        assert!(!placing.body.replace("WinDivert-2.2.0-B.zip", "").contains("2.2."));
+    }
+
+    #[test]
+    fn the_policy_report_runs_as_a_script_block_and_touches_no_execution_policy() {
+        let script = policy(VM_ID, "badwire-vm", Path::new("C:\\repo\\policy-report.ps1"));
+        let body = &script.body;
+        assert!(body.contains("Get-Content -LiteralPath 'C:\\repo\\policy-report.ps1' -Raw"));
+        assert!(body.contains(&format!(
+            "Invoke-Command -VMId ([guid]'{VM_ID}') -Credential $credential -ErrorAction Stop \
+             -ScriptBlock ([scriptblock]::Create($text))"
+        )));
+        assert_eq!(body.matches("[scriptblock]::Create(").count(), 1);
+        for word in ["ExecutionPolicy", "Set-", "-File", "Invoke-Expression", "Copy-Item"] {
+            assert!(!body.contains(word), "policy contains {word}");
+        }
+        assert_eq!(script.timeout, POLICY_TIMEOUT);
+    }
+
     /// These parse each script with the real Windows PowerShell parser, without running it,
     /// and check every command against the list of what this module may run.
     #[cfg(windows)]
     mod windows {
+        use std::path::PathBuf;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         use serde::Deserialize;
@@ -725,7 +1116,9 @@ mod tests {
                     "New-NetFirewallRule",
                     "Invoke-CimMethod",
                     "Stop-Process",
+                    "Start-Sleep",
                     "Set-Content",
+                    "Expand-Archive",
                 ]
                 .contains(&command)
         }
@@ -766,19 +1159,28 @@ mod tests {
 
         /// The commands that change a network setting, processes or files, which the allow-list
         /// admits only for the guest.
-        const GUEST_ONLY: [&str; 6] = [
+        ///
+        /// `Copy-Item` is one of them only in its local form, without `-ToSession` or
+        /// `-FromSession`: [`placed`] reports that form under the name [`LOCAL_COPY`].
+        const GUEST_ONLY: [&str; 7] = [
             "New-NetFirewallRule",
             "Remove-NetFirewallRule",
             "Stop-Process",
             "Remove-Item",
             "Invoke-CimMethod",
             "Set-Content",
+            "Expand-Archive",
         ];
+
+        /// How [`placed`] names a `Copy-Item` that copies inside one machine: it names neither
+        /// `-ToSession` nor `-FromSession`, so it writes a file where it runs.
+        const LOCAL_COPY: &str = "Copy-Item";
 
         #[derive(Debug, Deserialize)]
         struct Placed {
             errors: Vec<String>,
-            /// Uses of a [`GUEST_ONLY`] command inside a guest script block.
+            /// Uses of a [`GUEST_ONLY`] command, or of a local `Copy-Item`, inside a guest script
+            /// block.
             inside: Vec<String>,
             /// Uses anywhere else, which would run on the host.
             outside: Vec<String>,
@@ -803,7 +1205,11 @@ mod tests {
         /// `-VMId`, `-Credential` and `-ErrorAction`, each with its value; anything else
         /// (`-ComputerName`, a positional or splatted argument, no `-VMId`) is a bad session.
         ///
-        /// Each use of a [`GUEST_ONLY`] command is sorted by where it is. It counts as inside the
+        /// Each use of a [`GUEST_ONLY`] command is sorted by where it is, and so is each
+        /// `Copy-Item` with neither a `-ToSession` nor a `-FromSession` parameter written out in
+        /// full ([`LOCAL_COPY`]): it copies inside the machine it runs on, so on the host it
+        /// would write a host file. A splatted or abbreviated session parameter is not seen and
+        /// makes the copy count as local. It counts as inside the
         /// guest only if one of the script blocks around it is the argument of `-ScriptBlock` of
         /// an `Invoke-Command` that either names the VM (`-VMId`) or names a session with
         /// `-Session $variable`, the variable unqualified (not `$global:s`), that is a VM
@@ -830,7 +1236,8 @@ mod tests {
         ///
         /// Anything that could change what a checked name runs is a shadow, and any shadow
         /// fails the whole script: a function or filter, anywhere, named `Invoke-Command`,
-        /// `New-PSSession` or one of [`GUEST_ONLY`] (with or without a scope qualifier), and any
+        /// `New-PSSession`, `Copy-Item` or one of [`GUEST_ONLY`] (with or without a scope
+        /// qualifier), and any
         /// alias definition at all (`New-Alias`, `Set-Alias`, `Import-Alias`, `nal`, `sal`,
         /// `ipal`), since the alias's name is not resolved.
         ///
@@ -841,9 +1248,11 @@ mod tests {
         /// built at run time; a function or alias made through the `Function:` or `Alias:`
         /// drive, a module or a dot-sourced file; and abbreviated parameter names of
         /// `Invoke-Command` and `New-PSSession`, which simply fail the check. Host-level
-        /// `Copy-Item` and `New-Item` are by design and not in [`GUEST_ONLY`]: `prepare` copies
-        /// into the guest through its session, `collect` copies into the run folder on the host,
-        /// and the junction `latest` is made under the results folder.
+        /// `New-Item`, and `Copy-Item` through a session, are by design and not in
+        /// [`GUEST_ONLY`]: `prepare` and `payload` copy into the guest through their session,
+        /// `collect` copies into the run folder on the host, and the junction `latest` is made
+        /// under the results folder. Whether the session of such a copy is the VM's is the
+        /// session rule above: every `New-PSSession` must name the VM.
         fn placed(text: &str) -> Placed {
             // The text goes through a file: inside the command line it would make it too long.
             static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -891,7 +1300,7 @@ $state = @{{ unknown = $false }}
 $bare = {{ param($path) $path.Substring($path.LastIndexOf(':') + 1) }}
 # A function named like a checked command, or any alias definition, could change what that name
 # runs: the whole script fails.
-$shadowable = @('Invoke-Command', 'New-PSSession') + $guarded
+$shadowable = @('Invoke-Command', 'New-PSSession', 'Copy-Item') + $guarded
 $shadows = New-Object 'System.Collections.Generic.List[string]'
 foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true))) {{
     if ($shadowable -contains (& $bare $node.Name)) {{ $shadows.Add('function ' + $node.Name) }}
@@ -981,9 +1390,19 @@ $inGuest = {{
 }}
 $inside = New-Object 'System.Collections.Generic.List[string]'
 $outside = New-Object 'System.Collections.Generic.List[string]'
+# A Copy-Item that names neither -ToSession nor -FromSession copies inside the machine it runs on.
+$localCopy = {{
+    param($command)
+    if ($command.GetCommandName() -ne 'Copy-Item') {{ return $false }}
+    foreach ($e in @($command.CommandElements)) {{
+        if ($e -is $parameterType -and @('ToSession', 'FromSession') -contains $e.ParameterName) {{ return $false }}
+    }}
+    return $true
+}}
 foreach ($command in $commands) {{
     $name = $command.GetCommandName()
-    if ($null -eq $name -or $guarded -notcontains $name) {{ continue }}
+    if ($null -eq $name) {{ continue }}
+    if ($guarded -notcontains $name -and -not (& $localCopy $command)) {{ continue }}
     if (& $inGuest $command) {{ $inside.Add($name) }} else {{ $outside.Add($name) }}
 }}
 $redirectionsInside = 0
@@ -1028,6 +1447,13 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "Invoke-Command -VMId ([guid]'x') -ScriptBlock { 1 }; Remove-Item x",
                 "Invoke-CimMethod -ClassName Win32_Process -MethodName Create",
                 "'x' | Set-Content -LiteralPath 'C:\\x'",
+                "Expand-Archive -LiteralPath 'C:\\x.zip' -DestinationPath 'C:\\x'",
+                // A copy inside the host, in any form that names no session in full.
+                "Copy-Item -LiteralPath 'C:\\a' -Destination 'C:\\b'",
+                "Copy-Item 'C:\\a' 'C:\\b' -Recurse",
+                "Copy-Item @arguments",
+                "Copy-Item 'C:\\a' 'C:\\b' -ToS $s",
+                "& { Copy-Item 'C:\\a' 'C:\\b' }",
                 // A session that is not the VM's, or not known to be: its script block runs on
                 // the host, or on another computer.
                 "$s = Get-PSSession; Invoke-Command -Session $s -ScriptBlock { Stop-Process -Id 1 }",
@@ -1081,7 +1507,13 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 );
                 let found = placed(&text);
                 assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
-                assert_eq!(found.outside, ["Remove-Item"], "{text}: {found:?}");
+                // The one rebind that uses a local Copy-Item is itself a host-level use.
+                let expected: &[&str] = if rebind.contains("Copy-Item") {
+                    &[LOCAL_COPY, "Remove-Item"]
+                } else {
+                    &["Remove-Item"]
+                };
+                assert_eq!(found.outside, expected, "{text}: {found:?}");
                 assert!(found.inside.is_empty(), "{text}: {found:?}");
             }
             // An automatic variable is never a VM session: PowerShell sets it itself.
@@ -1103,6 +1535,7 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 "function New-PSSession { Get-PSSession }",
                 "function script:Stop-Process { }",
                 "filter Remove-Item { }",
+                "function Copy-Item { }",
                 "Invoke-Command -VMId ([guid]'x') -ScriptBlock { function Set-Content { } }",
                 "New-Alias Invoke-Command ForEach-Object",
                 "Set-Alias -Name New-PSSession -Value Get-PSSession",
@@ -1161,6 +1594,10 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 format!(
                     "{vm_session}\nInvoke-Command -Session $s -ErrorAction Stop -ScriptBlock {{ & {{ Stop-Process -Id 1 }} }}"
                 ),
+                // A copy inside the guest.
+                String::from(
+                    "Invoke-Command -VMId ([guid]'x') -ScriptBlock { Copy-Item -LiteralPath 'C:\\a' -Destination 'C:\\b' }",
+                ),
             ];
             for text in guest {
                 let found = placed(&text);
@@ -1169,6 +1606,21 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 assert!(found.outside.is_empty(), "{text}: {found:?}");
                 assert!(found.bad_sessions.is_empty(), "{text}: {found:?}");
                 assert!(found.shadows.is_empty(), "{text}: {found:?}");
+            }
+            // A copy through a session is neither: it crosses between the host and the guest,
+            // and the session rule says whose session it is.
+            for text in [
+                format!(
+                    "{vm_session}\nCopy-Item -LiteralPath 'C:\\a' -Destination 'C:\\b' -ToSession $s"
+                ),
+                format!(
+                    "{vm_session}\nCopy-Item -FromSession $s -LiteralPath 'C:\\a' -Destination 'C:\\b'"
+                ),
+            ] {
+                let found = placed(&text);
+                assert!(found.errors.is_empty(), "{text}: {:?}", found.errors);
+                assert!(found.inside.is_empty() && found.outside.is_empty(), "{text}: {found:?}");
+                assert_eq!(found.sessions, 1, "{text}: {found:?}");
             }
         }
 
@@ -1194,6 +1646,10 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 stop(VM_ID, "badwire-vm"),
                 collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
+                archive(Path::new("C:\\x\\WinDivert.zip")),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, true),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, false),
+                policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
             ];
             let mut seen = Vec::new();
             let mut with_sessions = Vec::new();
@@ -1230,11 +1686,271 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 seen.extend(found.inside);
             }
             // The session rule saw the sessions the scripts open.
-            assert_eq!(with_sessions, ["ping", "prepare", "collect"]);
+            assert_eq!(with_sessions, ["ping", "prepare", "collect", "payload", "payload"]);
             // The check saw every one of them where the scripts use it.
             for name in GUEST_ONLY {
                 assert!(seen.iter().any(|found| found == name), "{name} was not found: {seen:?}");
             }
+            // The one local copy, which puts the WinDivert files next to `badwire.exe`, is
+            // inside the guest too. The payload script of a variant run has none.
+            assert_eq!(seen.iter().filter(|found| *found == LOCAL_COPY).count(), 1, "{seen:?}");
+        }
+
+        /// `policy` hands `spikes/driver-probe/policy-report.ps1` to the guest, so what that
+        /// file runs matters as much as a script of this module. It is parsed here, never run:
+        /// it must parse, run only commands that read, start no program but
+        /// `CiTool.exe -lp -json` (list policies), and write no file.
+        #[test]
+        fn the_policy_report_parses_and_runs_only_commands_that_read() {
+            let file = crate::vm_build::workspace_root()
+                .join("spikes")
+                .join("driver-probe")
+                .join("policy-report.ps1");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let body = format!(
+                r#"$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({}, [ref]$null, [ref]$errors)
+$functions = @(foreach ($f in @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true))) {{ [string]$f.Name }})
+$found = $ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.CommandAst] }}, $true)
+$commands = @(foreach ($command in @($found)) {{
+    $name = $command.GetCommandName()
+    if ($null -eq $name) {{ $name = '<' + $command.CommandElements[0].GetType().Name + '>' }}
+    if ($functions -notcontains $name) {{ [string]$name }}
+}})
+$redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Automation.Language.FileRedirectionAst] }}, $true)).Count
+[pscustomobject]@{{ errors = @(foreach ($e in @($errors)) {{ [string]$e.Message }}); commands = $commands; functions = $functions; redirections = [int]$redirections }}"#,
+                quote(&file.display().to_string())
+            );
+            #[derive(Deserialize)]
+            struct Report {
+                errors: Vec<String>,
+                commands: Vec<String>,
+                functions: Vec<String>,
+                redirections: u32,
+            }
+            let parser = Script { name: "parse", body, timeout: Duration::from_secs(60) };
+            let report: Report = call(&WindowsPowerShell::new(), &parser).unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.redirections, 0);
+            // Everything else the file calls is one of its own functions, defined in it.
+            let reading = [
+                "Confirm-SecureBootUEFI",
+                "ConvertFrom-Json",
+                "ConvertTo-Json",
+                "ForEach-Object",
+                "Join-Path",
+                "New-Object",
+                "Select-Object",
+                "Set-StrictMode",
+                "Sort-Object",
+                "Test-Path",
+                "Where-Object",
+                "Write-Output",
+            ];
+            for command in &report.commands {
+                assert!(
+                    command.starts_with("Get-") || reading.contains(&command.as_str()),
+                    "policy-report.ps1 runs {command}"
+                );
+            }
+            // None of its functions stands for a command that changes something.
+            for function in &report.functions {
+                assert!(!GUEST_ONLY.contains(&function.as_str()), "{function}");
+                for verb in ["Set-", "Remove-", "Stop-", "Start-", "Restart-", "Clear-", "Disable-"]
+                {
+                    assert!(!function.starts_with(verb), "{function}");
+                }
+            }
+            // The one program it starts is CiTool, to list policies.
+            assert_eq!(text.matches("[Diagnostics.Process]::Start(").count(), 1);
+            assert_eq!(text.matches("Invoke-Program $").count(), 1);
+            assert!(text.contains("Invoke-Program $citool '-lp -json' $CiToolTimeoutMs"));
+            for word in ["Set-ExecutionPolicy", "Invoke-Expression", "Add-Type", "::WriteAll"] {
+                assert!(!text.contains(word), "policy-report.ps1 contains {word}");
+            }
+        }
+
+        /// A copy of `ping.exe` in a folder of its own, pinging this machine for two minutes:
+        /// a process for the stop script to find by its folder. It is ended, and the folder
+        /// removed, when this goes.
+        struct Sleeper {
+            folder: PathBuf,
+            child: std::process::Child,
+        }
+
+        impl Sleeper {
+            fn start() -> Self {
+                static NEXT: AtomicU32 = AtomicU32::new(0);
+                let folder = std::env::temp_dir().join(format!(
+                    "badwire-xtask-stop-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                // The long form of the path, which is the one Windows reports for the process.
+                let folder = std::fs::canonicalize(&folder).unwrap();
+                let folder = PathBuf::from(
+                    folder.display().to_string().trim_start_matches(r"\\?\").to_owned(),
+                );
+                let system = std::env::var("SystemRoot").unwrap();
+                let program = folder.join("sleeper.exe");
+                std::fs::copy(Path::new(&system).join("System32").join("PING.EXE"), &program)
+                    .unwrap();
+                let child = std::process::Command::new(&program)
+                    .args(["-n", "120", "127.0.0.1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                Self { folder, child }
+            }
+
+            /// The folder with a backslash at its end, as the stop script takes it.
+            fn bin(&self) -> String {
+                format!("{}\\", self.folder.display())
+            }
+        }
+
+        impl Drop for Sleeper {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_dir_all(&self.folder);
+            }
+        }
+
+        /// An answer of the stop script with these processes in its three lists.
+        fn stopped(gone: &[&str], alive: &[&str], skipped: &[&str]) -> Stopped {
+            let list = |names: &[&str]| names.iter().map(|name| String::from(*name)).collect();
+            Stopped { stopped: list(gone), alive: list(alive), skipped: list(skipped) }
+        }
+
+        /// Runs the guest's part of the stop script on this machine, for the programs under
+        /// `bin`, after the PowerShell text `before`. The answer goes through PowerShell's
+        /// serializer and back, as an answer from the guest does, before it is read.
+        fn stop_here(bin: &str, before: &str, wait: u32) -> Stopped {
+            try_stop_here(&quote(bin), before, wait).unwrap()
+        }
+
+        /// [`stop_here`] with the folder as a PowerShell expression, and with what failed.
+        fn try_stop_here(bin: &str, before: &str, wait: u32) -> Result<Stopped, String> {
+            let (params, rest) = STOP_INNER.split_once('\n').unwrap();
+            let body = format!(
+                "{before}\n$answer = & {{\n{params}\n$ErrorActionPreference = 'Stop'\n{rest}\n}} \
+                 {bin} {wait}\n[System.Management.Automation.PSSerializer]::Deserialize(\
+                 [System.Management.Automation.PSSerializer]::Serialize($answer, 1))"
+            );
+            let script = Script { name: "stop-here", body, timeout: Duration::from_secs(60) };
+            call(&WindowsPowerShell::new(), &script).map_err(|error| error.to_string())
+        }
+
+        /// The script selects processes by the start of their program's path. A folder that is
+        /// empty, or a drive root, would select every process, or every one of a drive.
+        #[test]
+        fn the_stop_refuses_a_folder_that_is_none_before_it_lists_or_stops_anything() {
+            let mut sleeper = Sleeper::start();
+            // On this machine neither command may run for such a folder, whatever the script
+            // does: both are replaced. The listing fails with a word of its own, so a script
+            // that lists before it checks is told from one that refuses.
+            let harmless =
+                "function Stop-Process { }\nfunction Get-CimInstance { throw 'the listing ran' }";
+            for bad in [
+                r"''",
+                r"'C:\'",
+                r"'C:'",
+                r"'\'",
+                r"'C:\\'",
+                r"'bin\'",
+                r"'C:\bin'",
+                r"$null",
+                r"42",
+            ] {
+                let error = try_stop_here(bad, harmless, 1).unwrap_err();
+                assert!(error.contains("is not a folder below a drive root"), "{bad}: {error}");
+                assert!(!error.contains("the listing ran"), "{bad}: {error}");
+            }
+            assert!(sleeper.child.try_wait().unwrap().is_none(), "the process still runs");
+            // A real folder passes the check and comes to the listing.
+            let error = try_stop_here(&quote(&sleeper.bin()), harmless, 1).unwrap_err();
+            assert!(error.contains("the listing ran"), "{error}");
+        }
+
+        #[test]
+        fn the_stop_reports_the_processes_that_are_gone_and_those_that_still_run() {
+            // Only the process this test starts, from a folder this test makes, is stopped.
+            let mut sleeper = Sleeper::start();
+            let bin = sleeper.bin();
+            let it = format!("sleeper.exe ({})", sleeper.child.id());
+
+            // A stop that does nothing, as when Stop-Process fails and its error is silenced:
+            // the process is looked for again and reported as still running.
+            let answer = stop_here(&bin, "function Stop-Process { }", 1);
+            assert_eq!(answer, stopped(&[], &[&it], &[]));
+            assert!(sleeper.child.try_wait().unwrap().is_none(), "the process was not stopped");
+
+            // The real stop: the process is gone, and reported as gone.
+            let answer = stop_here(&bin, "", STOP_WAIT_S);
+            assert_eq!(answer, stopped(&[&it], &[], &[]));
+            assert!(!sleeper.child.wait().unwrap().success());
+
+            // Nothing is left to stop.
+            let answer = stop_here(&bin, "", STOP_WAIT_S);
+            assert_eq!(answer, stopped(&[], &[], &[]));
+        }
+
+        /// Between the listing and the stop a listed process can end and its ID go to another
+        /// process. So each one is read again by its ID just before it is stopped, and stopped
+        /// only if it is still the process that was listed. One that is not is reported as
+        /// skipped, not as stopped: nothing was stopped.
+        #[test]
+        fn the_stop_leaves_a_process_that_is_no_longer_the_one_listed() {
+            // The listing is the real one. Each later look by ID is changed as `change` says,
+            // as if another process held the ID by then. `Stop-Process` is the real cmdlet: a
+            // script that stops by ID alone ends the process this test started, and fails here.
+            let reused = |change: &str| {
+                format!(
+                    "$real = Get-Command -Name Get-CimInstance -CommandType Cmdlet\n\
+                     function Get-CimInstance {{\n    param($ClassName, $Filter)\n    \
+                     if (-not $Filter) {{ return (& $real -ClassName $ClassName) }}\n    \
+                     $now = & $real -ClassName $ClassName -Filter $Filter\n    \
+                     if ($null -eq $now) {{ return $null }}\n    \
+                     $seen = [pscustomobject]@{{ ProcessId = $now.ProcessId; Name = $now.Name; \
+                     CreationDate = $now.CreationDate; ExecutablePath = $now.ExecutablePath }}\n    \
+                     {change}\n    $seen\n}}"
+                )
+            };
+            for (what, change) in [
+                ("another creation date", "$seen.CreationDate = $seen.CreationDate.AddSeconds(-1)"),
+                ("another program", "$seen.ExecutablePath = 'C:\\other\\sleeper.exe'"),
+                ("no program path", "$seen.ExecutablePath = $null"),
+            ] {
+                let mut sleeper = Sleeper::start();
+                let it = format!("sleeper.exe ({})", sleeper.child.id());
+                let answer = stop_here(&sleeper.bin(), &reused(change), 1);
+                assert!(
+                    sleeper.child.try_wait().unwrap().is_none(),
+                    "{what}: the process was stopped although it was no longer the one listed"
+                );
+                // It is neither stopped nor still running after a stop: it was left alone.
+                assert_eq!(answer, stopped(&[], &[], &[&it]), "{what}");
+            }
+
+            // A listed process that is no longer there at that read is gone, not skipped. Here
+            // every look by ID finds nothing, so the process itself is not told to stop either.
+            let mut sleeper = Sleeper::start();
+            let it = format!("sleeper.exe ({})", sleeper.child.id());
+            let answer = stop_here(&sleeper.bin(), &reused("return $null"), 1);
+            assert!(sleeper.child.try_wait().unwrap().is_none(), "nothing was stopped");
+            assert_eq!(answer, stopped(&[&it], &[], &[]));
+
+            // Unchanged, the same looks let the process be stopped: the test's functions work.
+            let mut sleeper = Sleeper::start();
+            let it = format!("sleeper.exe ({})", sleeper.child.id());
+            let answer = stop_here(&sleeper.bin(), &reused(""), STOP_WAIT_S);
+            assert_eq!(answer, stopped(&[&it], &[], &[]));
+            assert!(!sleeper.child.wait().unwrap().success());
         }
 
         #[test]
@@ -1258,6 +1974,10 @@ foreach ($node in @($ast.FindAll({{ param($n) $n -is [System.Management.Automati
                 stop(VM_ID, "badwire-vm"),
                 collect(VM_ID, "badwire-vm", Path::new("C:\\host\\vm"), 1),
                 junction(Path::new("C:\\r\\latest"), Path::new("C:\\r\\run")),
+                archive(Path::new("C:\\x\\WinDivert.zip")),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, true),
+                payload(VM_ID, "badwire-vm", Path::new("C:\\x\\WinDivert.zip"), PIN, false),
+                policy(VM_ID, "badwire-vm", Path::new("C:\\x\\policy-report.ps1")),
             ];
             for script in scripts {
                 let body = format!(

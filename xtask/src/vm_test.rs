@@ -5,9 +5,9 @@
 //!
 //! 1. `check`: the checks of `vm-setup --check`. If any is not ok or a warning, the run stops
 //!    here and changes nothing. Warnings are listed and do not stop it.
-//! 2. `build`: the release build of `badwire-probe` and `badwire-vmtests` with a static C
-//!    runtime, checked to import no C runtime DLL. It comes before the restore, so a build
-//!    error leaves the VM untouched.
+//! 2. `build`: the release build of `badwire-probe`, `badwire-vmtests` and `badwire` with a
+//!    static C runtime, checked to import no C runtime DLL. It comes before the restore, so a
+//!    build error leaves the VM untouched.
 //! 3. `restore`: the checkpoint that step 1 read, told from any other of that name by its ID,
 //!    after turning the VM off if it runs. Then `start`, if the VM is saved or off afterwards,
 //!    which the harness refuses while automatic checkpoints are on.
@@ -17,7 +17,8 @@
 //! 6. `copy`: the binaries into `C:\badwire-test\bin`, checked by SHA-256 on both sides.
 //! 7. `firewall`: for a test with a part across the internal switch, an inbound rule in the
 //!    guest for `badwire-probe`, from the host's address to the VM's only.
-//! 8. `service`: skipped until `badwired` exists (section 12's step 3).
+//! 8. `service`: skipped until `badwired` exists (the service half of section 12's step 3; its
+//!    doctor half is the two `doctor` steps of a run with a driver test, below).
 //! 9. `run`: `badwire-vmtests`, started detached in the guest and polled every 10 s.
 //! 10. `switch`: the host's part of T-SMOKE-1: an echo server in the guest, `connect` and `tcp`
 //!     runs from the host.
@@ -30,6 +31,58 @@
 //! again. Any other failure after that first answer (a quick error in the copy, the firewall
 //! rule or the launch, a clock that stays off, a session that is not elevated) restores
 //! nothing, since the next run restores anyway, but still runs step 11 before the run ends.
+//!
+//! A run whose selected tests include one that loads a driver has more steps, and ends as it
+//! began, with the VM running from the checkpoint:
+//!
+//! - `archive`, after `check` and before `build`: the zipped WinDivert archive of
+//!   `xtask.toml`'s `[windivert]` table exists on the host and has the pinned SHA-256. If not,
+//!   the run stops here, before the VM is touched, and says what to download.
+//! - `payload`, after `copy`: the archive is copied into the guest, checked there against the
+//!   same pin and unpacked there. It is never unpacked on the host. `badwire-vmtests` gets the
+//!   unpacked `x64` folder as `--windivert`. The guest also copies the two WinDivert files from
+//!   that folder next to `badwire.exe`, where `badwire doctor` looks for them (not in a variant
+//!   run, below).
+//! - `doctor-before`, after `service`, and `doctor-after`, after `policy-after`:
+//!   `badwire doctor --json` runs in the guest, what it printed is saved in the run folder as
+//!   `doctor-before.json` and `doctor-after.json`, and each report must be clean as
+//!   [`badwire_vmtests::doctor`] defines it. A report that is not clean, or that could not be
+//!   taken, fails its step and so the run. For `doctor-before` that is the environment problem
+//!   of section 12's step 3, and the run fails there: `policy-before` and `run` do not happen,
+//!   so no test loads a driver, and the selected tests are reported as not run, T-DRV-1 with
+//!   the report among its files. Step 11 and the final restore and start still follow. After
+//!   a `doctor-after` that fails, the run goes on to step 11. Both reports are also part of
+//!   the verdict of T-DRV-1, whose criterion asks for them. `badwire-vmtests` gets
+//!   `badwire.exe` as `--badwire`, for the report T-DRV-1 takes while its handle is open.
+//! - `policy-before`, just before `run`, and `policy-after`, after `run` and a settle wait:
+//!   the read-only `spikes/driver-probe/policy-report.ps1` runs in the guest and its JSON is
+//!   saved in the run folder. A failure is a warning and a skipped step, never a failed one.
+//! - `final-restore` and `final-start`, after everything else, whatever happened once the
+//!   first restore and start had succeeded: the checkpoint is restored again and the VM
+//!   started, so no driver stays loaded in it. If that fails, the run fails and says that the
+//!   VM may still hold the driver.
+//!
+//! A variant run (`--variant <name>`, with `--filter T-DRV-1` and no suite; section 12, Variant
+//! runs) is a driver run of T-DRV-1 alone with another official WinDivert release, one of the
+//! `[windivert.variants]` tables of `xtask.toml`. It differs from a driver run in this:
+//!
+//! - `archive` and `payload` take the variant's archive and its pin, and the guest copies
+//!   nothing next to `badwire.exe`;
+//! - `doctor-before` and `doctor-after` are recorded as skipped: `badwire doctor` checks the
+//!   release badwire ships only, and would report any other as a failed check. The verdict of
+//!   T-DRV-1 is then what `badwire-vmtests` reported, with no doctor report folded into it;
+//! - `badwire-vmtests` gets `--variant` and no `--badwire`;
+//! - `summary.json` names the variant under `variant` and carries a warning that the run is
+//!   not a result of T-DRV-1's criterion;
+//! - the harness reads the test's evidence, `vm/T-DRV-1/evidence.json`: the release the test
+//!   verified must be the one the variant's name stands for ([`variant_release`]), or the
+//!   test is an error whatever it reported ([`variant_verdict`]);
+//! - every message of the test starts with `variant run of`, the ones the harness writes
+//!   itself included, and in `junit.xml` the test case is named
+//!   `T-DRV-1 (variant <name>)`, since that file holds no message for a test that passed.
+//!
+//! The policy reports, the time limits, the collection and the final restore and start are
+//! those of every driver run.
 //!
 //! The run passes when no step failed and every implemented test that was selected passed. It
 //! fails too when `results.json` does not say that `badwire-vmtests` ran elevated, when it holds
@@ -48,18 +101,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use badwire_vmtests::catalog::{self, Entry, Parts, Selection, Suite};
 use badwire_vmtests::checks::{self, CheckError};
+use badwire_vmtests::doctor::{self, Moment};
 use badwire_vmtests::report::{self, GuestReport, RESULTS_FILE, TestReport, TestResult};
-use badwire_vmtests::smoke;
+use badwire_vmtests::{drv, smoke};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, VariantConfig, WindivertConfig};
 use crate::powershell::{
     CallError, Recorder, RunError, Runner, Script, WindowsPowerShell, call, quote,
 };
 use crate::process::{self, Ended};
 use crate::vm_actions::{
-    self, Collected, FirewallReport, GUEST_BIN, GUEST_RESULTS, Launch, Launched, Linked,
+    self, ArchiveReport, Collected, FileText, FirewallReport, GUEST_BIN, GUEST_DOCTOR,
+    GUEST_RESULTS, GUEST_UNPACKED, GUEST_WINDIVERT, Launch, Launched, Linked, PayloadReport,
     PingReport, PollReport, PrepareReport, RestoreReport, StartReport, Stopped,
 };
 use crate::vm_build::{self, Built};
@@ -104,13 +159,61 @@ const RESULTS_LIMIT: u64 = 16 * 1024 * 1024;
 /// The most bytes read from a guest file in one call.
 const READ_LIMIT: u32 = 1024 * 1024;
 
-/// How long `badwire-vmtests` may run in each suite before it is stopped.
+/// How long the harness waits after a driver test before the second policy report: Code
+/// Integrity can log its events a little after the load it judged.
+pub(crate) const POLICY_SETTLE: Duration = Duration::from_secs(15);
+
+/// How long one `badwire doctor --json` may run in the guest before it is stopped. Its own
+/// checks are bounded below this: four bounded commands (`whoami.exe`, `sc.exe`, `CiTool.exe`
+/// and the Event Log query, three minutes together at worst) and one handle on a driver that
+/// already runs.
+pub(crate) const DOCTOR_LIMIT: Duration = Duration::from_secs(240);
+
+/// The two WinDivert files `badwire doctor` reads next to `badwire.exe`.
+const WINDIVERT_FILES: [&str; 2] = ["WinDivert.dll", "WinDivert64.sys"];
+
+/// Where the WinDivert 2.2.2-A archive is published, for the message of a missing archive.
+const WINDIVERT_URL: &str =
+    "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip";
+
+/// Where every official WinDivert release is published, for the message of a variant's missing
+/// archive: a variant's name says which archive, and the harness builds no URL from it.
+const WINDIVERT_RELEASES_URL: &str = "https://github.com/basil00/WinDivert/releases";
+
+/// The detail of the two doctor steps of a variant run, which are skipped.
+const VARIANT_DOCTOR_SKIPPED: &str = "not run: this is a variant run, and badwire doctor checks \
+     the WinDivert release badwire ships only";
+
+/// The policy report the harness runs in the guest, relative to the repository root.
+const POLICY_SCRIPT: [&str; 3] = ["spikes", "driver-probe", "policy-report.ps1"];
+
+/// The most `badwire-vmtests` may run in each suite before it is stopped, whatever its tests'
+/// own limits add up to ([`tests_timeout`]).
 pub(crate) fn suite_timeout(suite: Option<Suite>) -> Duration {
     match suite {
         Some(Suite::Smoke) => Duration::from_secs(15 * 60),
         Some(Suite::Soak) => Duration::from_secs(3 * 3600),
         Some(Suite::Full) | None => Duration::from_secs(4 * 3600),
     }
+}
+
+/// What `badwire-vmtests` itself may take besides its tests: starting, reading whether it runs
+/// elevated and inside the test VM, writing its results.
+pub(crate) const VMTESTS_OVERHEAD: Duration = Duration::from_secs(60);
+
+/// How long `badwire-vmtests` may run for `plan` before it is stopped: the time limits of the
+/// selected, built tests (in the catalog) added up, plus [`VMTESTS_OVERHEAD`], and never more
+/// than the suite's limit. So a test that hangs, such as a driver test inside `WinDivertOpen`,
+/// is stopped after minutes, not after the hours of a suite. Limits that add up to more than a
+/// `Duration` holds count as the longest one there is, which the suite's limit then caps.
+pub(crate) fn tests_timeout(plan: &Plan) -> Duration {
+    // Not `sum()`: that panics when the durations overflow.
+    let tests = plan
+        .selection
+        .run
+        .iter()
+        .fold(Duration::ZERO, |total, entry| total.saturating_add(entry.time_limit));
+    suite_timeout(plan.suite).min(tests.saturating_add(VMTESTS_OVERHEAD))
 }
 
 /// What the host does besides PowerShell: time, the build, host processes and the `latest`
@@ -150,14 +253,218 @@ pub(crate) struct Plan {
     pub(crate) suite: Option<Suite>,
     /// `--filter`.
     pub(crate) filter: Option<String>,
+    /// `--variant`: the name of the `[windivert.variants]` table whose archive the run loads
+    /// in place of the one badwire ships. Only a run of T-DRV-1 alone has one
+    /// ([`variant_problem`]).
+    pub(crate) variant: Option<String>,
     /// The tests.
     pub(crate) selection: Selection,
+}
+
+/// Why `--variant` cannot be used with `suite` and `selection`, if it cannot: a variant run is
+/// a run of T-DRV-1 alone, by `--filter T-DRV-1` and without a suite. Another selection would
+/// run other tests against a release badwire does not ship, or put T-DRV-1's variant result
+/// among a suite's. `badwire-vmtests` refuses the same selections.
+pub(crate) fn variant_problem(suite: Option<Suite>, selection: &Selection) -> Option<String> {
+    let ids = |entries: &[&Entry]| -> Vec<&'static str> {
+        entries.iter().map(|entry| entry.id).collect()
+    };
+    let rule = format!(
+        "--variant is for a run of {} alone (--filter {}, without --suite)",
+        drv::ID,
+        drv::ID
+    );
+    if let Some(suite) = suite {
+        return Some(format!("{rule}; this run has --suite {}", suite.name()));
+    }
+    if ids(&selection.run) == [drv::ID] && selection.not_implemented.is_empty() {
+        return None;
+    }
+    let mut selected = ids(&selection.run);
+    selected.extend(ids(&selection.not_implemented));
+    Some(format!("{rule}; this run selects {}", selected.join(", ")))
+}
+
+/// The `[windivert.variants]` table of `config` that `--variant name` asks for, or why there
+/// is none. The name is taken as `xtask.toml` spells it.
+pub(crate) fn variant_of<'a>(config: &'a Config, name: &str) -> Result<&'a VariantConfig, String> {
+    let table = format!("[windivert.variants.\"{name}\"]");
+    let add = format!(
+        "add a {table} table with `archive`, the path of the zipped {name}.zip, and `sha256`, \
+         its SHA-256"
+    );
+    let Some(windivert) = &config.windivert else {
+        return Err(format!(
+            "--variant {name}: xtask.toml has no [windivert] table, which names the archive \
+             badwire ships and, under it, the variants"
+        ));
+    };
+    if let Some(variant) = windivert.variant(name) {
+        return Ok(variant);
+    }
+    if windivert.variants.is_empty() {
+        return Err(format!("--variant {name}: xtask.toml names no variant: {add}"));
+    }
+    let names: Vec<&str> = windivert.variants.iter().map(|variant| variant.name.as_str()).collect();
+    let mut problem = format!(
+        "--variant {name}: xtask.toml has no {table} table; xtask.toml names these: {}",
+        names.join(", ")
+    );
+    let shipped = windivert.archive.file_stem().and_then(|stem| stem.to_str());
+    if shipped.is_some_and(|stem| stem.eq_ignore_ascii_case(name)) {
+        let _ = write!(
+            problem,
+            "; {name} is the archive of [windivert], the release badwire ships: run {} with it \
+             without --variant",
+            drv::ID
+        );
+    }
+    Err(problem)
+}
+
+/// The name `badwire-divert` gives the release whose archive the variant `name` is called
+/// after: the first hyphen becomes a space, and ` x64` follows. `WinDivert-2.2.1-A` is
+/// `WinDivert 2.2.1-A x64`. This is the one mapping between the two tables of names, the
+/// `[windivert.variants]` tables of `xtask.toml` and `KNOWN_RELEASES` in `badwire-divert`; a
+/// test holds that it maps the four variants of the repository onto the four known releases
+/// that are not the default.
+pub(crate) fn variant_release(name: &str) -> String {
+    format!("{} x64", name.replacen('-', " ", 1))
+}
+
+/// What the harness reads from the evidence of T-DRV-1 after a variant run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VariantEvidence {
+    /// `variant` is true: the test ran as a variant run.
+    pub(crate) variant: bool,
+    /// `verification.release`: the name of the release the two files verified as, if the
+    /// verification named one.
+    pub(crate) release: Option<String>,
+}
+
+/// Reads `text`, the evidence of T-DRV-1, as far as a variant run's verdict needs it.
+pub(crate) fn variant_evidence(text: &str) -> Result<VariantEvidence, String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|problem| format!("it is malformed: {problem}"))?;
+    if !value.is_object() {
+        return Err(String::from("it is not a JSON object"));
+    }
+    Ok(VariantEvidence {
+        variant: value["variant"].as_bool() == Some(true),
+        release: value["verification"]["release"].as_str().map(str::to_owned),
+    })
+}
+
+/// The verdict of T-DRV-1 in a variant run with the variant `name`: `report`, what
+/// `badwire-vmtests` reported, unless `evidence`, what the test's evidence file says, does not
+/// show that the test verified the release `name` stands for. Then the test is an error that
+/// names both, whatever it reported:
+///
+/// - the evidence does not say that the test ran as a variant run;
+/// - the evidence names another release than [`variant_release`] gives for `name`: an
+///   archive under another's name, or pins of another release, would otherwise be reported
+///   under the name that was asked for;
+/// - the test passed, but the evidence names no release or could not be read: nothing then
+///   shows which release passed.
+///
+/// A test that did not pass and whose evidence names no release, or cannot be read, keeps its
+/// result: it verified nothing, or died before it wrote what it found.
+pub(crate) fn variant_verdict(
+    name: &str,
+    report: TestReport,
+    evidence: Result<VariantEvidence, String>,
+) -> TestReport {
+    let expected = variant_release(name);
+    let file = format!("vm/{}/{}", drv::ID, drv::EVIDENCE_FILE);
+    let problem = match evidence {
+        Ok(evidence) if !evidence.variant => format!(
+            "{file} does not say that the test ran as a variant run (`variant` is not true), \
+             so nothing shows that it verified {expected}, the release of the variant {name}"
+        ),
+        Ok(VariantEvidence { release: Some(release), .. }) if release == expected => {
+            return report;
+        }
+        Ok(VariantEvidence { release: Some(release), .. }) => format!(
+            "the test verified the files as {}, not as {expected}, the release of the variant \
+             {name} that was asked for ({file})",
+            scrub_short(&release, RELEASE_SHOWN)
+        ),
+        Ok(VariantEvidence { release: None, .. }) if report.result != TestResult::Passed => {
+            return report;
+        }
+        Ok(VariantEvidence { release: None, .. }) => format!(
+            "the test reports passed, but {file} names no verified release, so nothing shows \
+             that it verified {expected}, the release of the variant {name}"
+        ),
+        Err(_) if report.result != TestResult::Passed => return report,
+        Err(why) => format!(
+            "the test reports passed, but {file} could not be read ({why}), so nothing shows \
+             that it verified {expected}, the release of the variant {name}"
+        ),
+    };
+    let said = report.message.as_deref().unwrap_or("no message");
+    TestReport {
+        result: TestResult::Error,
+        message: Some(format!(
+            "{}{name}: {problem}; badwire-vmtests reported {}: {said}",
+            drv::VARIANT_PREFIX,
+            report.result.name()
+        )),
+        ..report
+    }
+}
+
+/// Starts the message of `report`, a test of a variant run with the variant `name`, with
+/// `variant run of`, unless it starts so already: what `badwire-vmtests --variant` wrote
+/// does, with the name of the release it verified, and what the harness writes itself (a test
+/// that did not run, results that are missing) gets the variant's name.
+pub(crate) fn mark_variant(name: &str, report: &mut TestReport) {
+    let message = report.message.take().unwrap_or_default();
+    report.message = Some(if message.starts_with(drv::VARIANT_PREFIX) {
+        message
+    } else if message.is_empty() {
+        format!("{}{name}", drv::VARIANT_PREFIX)
+    } else {
+        format!("{}{name}: {message}", drv::VARIANT_PREFIX)
+    });
+}
+
+/// How much of the release name from the guest's evidence a message shows. The longest name
+/// `badwire-divert` knows has 21 characters; the evidence file may hold up to
+/// [`RESULTS_LIMIT`] bytes, and the message goes whole into `summary.json` and `junit.xml`.
+const RELEASE_SHOWN: usize = 80;
+
+/// [`scrub`] of `text`, cut to `limit` characters when it has more: the last three are then
+/// `...`.
+fn scrub_short(text: &str, limit: usize) -> String {
+    let clean = scrub(text);
+    if clean.chars().count() > limit {
+        format!("{}...", clean.chars().take(limit.saturating_sub(3)).collect::<String>())
+    } else {
+        clean
+    }
+}
+
+/// The warning every variant run carries in `summary.json` and on the screen.
+pub(crate) fn variant_warning(name: &str) -> String {
+    format!(
+        "variant run with {name}: not the WinDivert release badwire ships; this is not a result \
+         of {}'s criterion",
+        drv::ID
+    )
 }
 
 impl Plan {
     /// True if a selected test has a part the host runs across the internal switch.
     fn has_host_part(&self) -> bool {
         self.selection.run.iter().any(|entry| entry.parts == Parts::GuestAndHost)
+    }
+
+    /// True if a test that will run loads a driver: the run then needs the WinDivert archive,
+    /// reports the guest's driver policy around the tests and restores the checkpoint again at
+    /// its end.
+    pub(crate) fn loads_driver(&self) -> bool {
+        self.selection.run.iter().any(|entry| entry.loads_driver)
     }
 }
 
@@ -214,6 +521,10 @@ pub(crate) struct Summary {
     pub(crate) suite: Option<String>,
     /// The filter, or `null`.
     pub(crate) filter: Option<String>,
+    /// The name of the variant, for a variant run (`--variant`); otherwise `null`. A run with
+    /// a variant is not a result of T-DRV-1's criterion: it loaded a WinDivert release that
+    /// badwire does not ship.
+    pub(crate) variant: Option<String>,
     /// Start of the run, RFC 3339 UTC, from the host's clock.
     pub(crate) started_at: String,
     /// End of the run, likewise.
@@ -231,9 +542,12 @@ pub(crate) struct Summary {
     pub(crate) windows_build: Option<String>,
     /// The VM and checkpoint.
     pub(crate) vm: VmSummary,
-    /// The warnings of the setup checks, after the `latest is STALE` message when `latest` could
-    /// not be removed as the run opened. [`finish`] replaces that message with
-    /// [`STALE_REPLACED`] when it then makes `latest` show this run.
+    /// The warnings of the setup checks and then of the run's steps (doctor's Code Integrity
+    /// warnings, a policy report that was not collected, processes that outlived a stop),
+    /// after the `latest is STALE` message when `latest` could not be removed as the run
+    /// opened, and after the [`variant_warning`] of a variant run. [`finish`] replaces the
+    /// `latest is STALE` message with [`STALE_REPLACED`] when it then makes `latest` show this
+    /// run.
     pub(crate) warnings: Vec<String>,
     /// The steps, in order.
     pub(crate) steps: Vec<Step>,
@@ -326,7 +640,18 @@ struct Run<'a> {
     tests_started: bool,
     vmtests_exit: Option<Option<i32>>,
     switch: Option<Part>,
+    /// What each `badwire doctor` run of this harness gave, for the verdict of T-DRV-1.
+    doctor: Vec<(Moment, Part)>,
     host_probe: Option<PathBuf>,
+    /// The WinDivert archive on the host, once the `archive` step found it with the pinned
+    /// hash, and that hash.
+    archive: Option<(PathBuf, String)>,
+    /// The guest folder with the unpacked x64 WinDivert files, once the `payload` step put
+    /// them there.
+    windivert_dir: Option<String>,
+    /// The first restore and start succeeded, so the VM ran this run's guest steps: a run with
+    /// a driver test owes it a final restore.
+    restored: bool,
 }
 
 /// Runs `plan` against the VM of `config`, writing into the run folder `dir`. `stale` is what
@@ -361,11 +686,21 @@ pub(crate) fn run(
         tests_started: false,
         vmtests_exit: None,
         switch: None,
+        doctor: Vec::new(),
         host_probe: None,
+        archive: None,
+        windivert_dir: None,
+        restored: false,
     };
     if let Some(stale) = stale {
         run.say(stale);
         run.warnings.push(stale.to_owned());
+    }
+    if let Some(name) = &plan.variant {
+        // Said first and kept whatever happens: nobody may read this run as T-DRV-1's result.
+        let warning = variant_warning(name);
+        run.say(&warning);
+        run.warnings.push(warning);
     }
     let halt = run.execute(plan).err();
     let reason = match halt {
@@ -373,19 +708,23 @@ pub(crate) fn run(
         Some(Halt::Refused(reason)) => Some(format!("{reason}; nothing was changed")),
         Some(Halt::Failed(reason)) => Some(reason),
         Some(Halt::Unresponsive(reason)) => {
-            let watchdog = run.watchdog(&reason);
+            let watchdog = run.watchdog(&reason, plan.loads_driver() && run.restored);
             Some(match run.earlier.take() {
                 Some(first) => format!("{first}; then {watchdog}"),
                 None => watchdog,
             })
         }
     };
+    // A run that could have loaded a driver ends as it began: from the checkpoint, running.
+    let final_restore =
+        if plan.loads_driver() && run.restored { run.final_restore() } else { None };
     let guest = if run.tests_started { Some(run.guest_results()) } else { None };
     let tests = run.tests(plan, guest.as_ref(), reason.as_deref());
     let mut reasons: Vec<String> = reason.into_iter().collect();
     if let Some(Ok(results)) = &guest {
         reasons.extend(run.result_problems(plan, results));
     }
+    reasons.extend(final_restore);
     let reason = if reasons.is_empty() { None } else { Some(reasons.join("; ")) };
     let failed = reason.is_some()
         || run.steps.iter().any(|step| step.result == StepResult::Failed)
@@ -394,6 +733,7 @@ pub(crate) fn run(
         schema_version: SUMMARY_SCHEMA_VERSION,
         suite: plan.suite.map(|suite| suite.name().to_owned()),
         filter: plan.filter.clone(),
+        variant: plan.variant.clone(),
         started_at: rfc3339(started_ms),
         ended_at: rfc3339(host.utc_ms()),
         duration_s: host.now().saturating_sub(started).as_secs_f64(),
@@ -449,6 +789,12 @@ impl Run<'_> {
         halt(reason)
     }
 
+    /// Records step `name` as failed with `reason` and returns the reason.
+    fn fail_step(&mut self, name: &'static str, since: Duration, reason: String) -> String {
+        self.step(name, since, StepResult::Failed, reason.clone());
+        reason
+    }
+
     /// Runs a guest script. A good answer resets the watchdog.
     fn guest<T: DeserializeOwned>(&mut self, what: &str, script: &Script) -> Result<T, GuestError> {
         match call::<T>(self.runner, script) {
@@ -473,8 +819,9 @@ impl Run<'_> {
     }
 
     /// The watchdog: restores the checkpoint after the VM stopped answering, and returns the
-    /// run's reason.
-    fn watchdog(&mut self, reason: &str) -> String {
+    /// run's reason. `restored_again` says that a final restore and start follow, so a VM this
+    /// restore leaves saved or off needs no start by hand.
+    fn watchdog(&mut self, reason: &str, restored_again: bool) -> String {
         let since = self.host.now();
         let checkpoint = quote(&self.config.vm.checkpoint);
         let script =
@@ -486,7 +833,7 @@ impl Run<'_> {
                     report.state
                 );
                 self.step("watchdog", since, StepResult::Ok, detail);
-                let next = if report.state == "Running" {
+                let next = if report.state == "Running" || restored_again {
                     String::new()
                 } else {
                     format!(
@@ -518,8 +865,12 @@ impl Run<'_> {
         let (vm_id, checkpoint_id) = self.preflight()?;
         self.vm_id = vm_id;
         self.checkpoint_id = checkpoint_id;
+        if plan.loads_driver() {
+            self.check_archive(plan)?;
+        }
         let built = self.build()?;
         self.restore_and_start()?;
+        self.restored = true;
         let first = match self.in_guest(plan, &built) {
             Ok(()) => None,
             // The watchdog restores a VM that stopped answering; there is nothing to collect.
@@ -547,6 +898,9 @@ impl Run<'_> {
         let ping = self.wait_for_guest()?;
         self.wait_for_clock(&ping)?;
         self.copy_in(built)?;
+        if plan.loads_driver() {
+            self.copy_payload(plan)?;
+        }
         if plan.has_host_part() {
             self.add_firewall_rule()?;
         } else {
@@ -559,17 +913,343 @@ impl Run<'_> {
             );
         }
         let now = self.host.now();
+        let doctor = if plan.variant.is_some() {
+            "badwire doctor --json is not run in a variant run (the doctor steps)"
+        } else {
+            "badwire doctor --json runs in the doctor steps of a run with a driver test"
+        };
         self.step(
             "service",
             now,
             StepResult::Skipped,
-            String::from(
-                "section 12's step 3 (install badwired, run badwire doctor --json) waits for the \
-                 service, which is not built yet",
+            format!(
+                "the service half of section 12's step 3 (install badwired) waits for the \
+                 service, which is not built yet; {doctor}"
             ),
         );
-        self.run_tests(plan)?;
+        if plan.loads_driver() {
+            if plan.variant.is_some() {
+                self.skip_doctor("doctor-before");
+            } else {
+                // A first report that is not clean, or that could not be taken, ends here: the
+                // caller still collects, and the run still restores and starts the VM at its
+                // end.
+                self.doctor_report("doctor-before", Moment::Before)?;
+            }
+            self.policy_report("policy-before", Duration::ZERO);
+        }
+        let ran = self.run_tests(plan);
+        // The second reports come whatever the tests did, unless the VM stopped answering:
+        // then the watchdog restores it, and nothing can be read from it.
+        if plan.loads_driver() && !matches!(ran, Err(Halt::Unresponsive(_))) {
+            self.policy_report("policy-after", POLICY_SETTLE);
+            if plan.variant.is_some() {
+                self.skip_doctor("doctor-after");
+            } else if let Err(halt) = self.doctor_report("doctor-after", Moment::After) {
+                // Only a VM that stopped answering ends here. It outranks what the tests did,
+                // whose reason stays first.
+                if let Err(first) = ran {
+                    self.earlier = Some(first.into_reason());
+                }
+                return Err(halt);
+            }
+        }
+        ran?;
         if plan.has_host_part() { self.switch_part() } else { Ok(()) }
+    }
+
+    /// The `archive` step: the zipped WinDivert archive of `xtask.toml` is on the host and has
+    /// the pinned SHA-256. Nothing has touched the VM yet, and the archive is only hashed,
+    /// never opened. In a variant run the archive and the pin are the variant's.
+    fn check_archive(&mut self, plan: &Plan) -> Result<(), Halt> {
+        let since = self.host.now();
+        // The archive, its pin, the key of xtask.toml that holds the pin, and where the
+        // archive is published.
+        let (archive, sha256, key, source) = if let Some(name) = &plan.variant {
+            match variant_of(self.config, name) {
+                Ok(variant) => (
+                    variant.archive.clone(),
+                    variant.sha256.clone(),
+                    format!("windivert.variants.\"{name}\".sha256"),
+                    format!(
+                        "the official release archive of that name, from {WINDIVERT_RELEASES_URL}"
+                    ),
+                ),
+                Err(reason) => return Err(self.fail("archive", since, reason, Halt::Refused)),
+            }
+        } else {
+            let Some(WindivertConfig { archive, sha256, .. }) = self.config.windivert.clone()
+            else {
+                let reason = format!(
+                    "a selected test loads a driver, and xtask.toml has no [windivert] table: \
+                     add one with `archive`, the path of the zipped WinDivert archive \
+                     ({WINDIVERT_URL}), and `sha256`, its SHA-256"
+                );
+                return Err(self.fail("archive", since, reason, Halt::Refused));
+            };
+            (
+                archive,
+                sha256,
+                String::from("windivert.sha256"),
+                format!("WinDivert 2.2.2-A is at {WINDIVERT_URL}"),
+            )
+        };
+        let path =
+            if archive.is_absolute() { archive } else { vm_build::workspace_root().join(archive) };
+        let shown = path.display().to_string();
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let name = name.unwrap_or_else(|| shown.clone());
+        let how = format!(
+            "download {name} ({source}), put it at {shown} without unpacking it, since the \
+             harness unpacks it only inside the VM, and run again; its SHA-256 must be \
+             {sha256}, the value of {key} in xtask.toml"
+        );
+        let report: ArchiveReport = match call(self.runner, &vm_actions::archive(&path)) {
+            Ok(report) => report,
+            Err(error) => {
+                let reason = format!("the WinDivert archive at {shown} could not be read: {error}");
+                return Err(self.fail("archive", since, reason, Halt::Refused));
+            }
+        };
+        if !report.exists {
+            let reason = format!("the WinDivert archive is missing: {how}");
+            return Err(self.fail("archive", since, reason, Halt::Refused));
+        }
+        if !report.sha256.eq_ignore_ascii_case(&sha256) {
+            let reason = format!(
+                "the WinDivert archive at {shown} ({} bytes) has the SHA-256 {}, not the pinned \
+                 one: {how}",
+                report.length,
+                report.sha256.to_ascii_lowercase()
+            );
+            return Err(self.fail("archive", since, reason, Halt::Refused));
+        }
+        let detail = format!(
+            "{shown}: {} bytes, SHA-256 {sha256} as {key} pins it; still zipped",
+            report.length
+        );
+        self.step("archive", since, StepResult::Ok, detail);
+        self.archive = Some((path, sha256));
+        Ok(())
+    }
+
+    /// The `payload` step: the archive into the guest, checked there against the pin and
+    /// unpacked there. Sets the folder `badwire-vmtests` gets as `--windivert`. In a variant
+    /// run nothing is copied next to `badwire.exe`: no doctor runs, and the files are not
+    /// those of the release badwire ships.
+    fn copy_payload(&mut self, plan: &Plan) -> Result<(), Halt> {
+        let since = self.host.now();
+        let place = plan.variant.is_none();
+        let Some((archive, pin)) = self.archive.clone() else {
+            let reason = String::from("the archive step did not run before the payload step");
+            return Err(self.fail("payload", since, reason, Halt::Failed));
+        };
+        let script =
+            vm_actions::payload(&self.vm_id, &self.config.vm.credential, &archive, &pin, place);
+        let report: PayloadReport = match self.guest("copying the WinDivert archive", &script) {
+            Ok(report) => report,
+            Err(error) => return Err(self.halt_on("payload", since, error)),
+        };
+        let folder = match payload_folder(&report, &pin, place) {
+            Ok(folder) => folder,
+            Err(reason) => return Err(self.fail("payload", since, reason, Halt::Failed)),
+        };
+        let placed = if place {
+            format!(", and the VM copied both to {GUEST_BIN}, next to badwire.exe")
+        } else {
+            String::from("; nothing was copied next to badwire.exe, since this is a variant run")
+        };
+        let detail = format!(
+            "the archive was copied to {GUEST_WINDIVERT} (SHA-256 equal to the pin on both \
+             sides) and unpacked in the VM; WinDivert.dll and WinDivert64.sys are in \
+             {folder}{placed}"
+        );
+        self.step("payload", since, StepResult::Ok, detail);
+        self.windivert_dir = Some(folder);
+        Ok(())
+    }
+
+    /// The `doctor-before` and `doctor-after` steps of a variant run: recorded, and skipped.
+    /// `badwire doctor` verifies the files next to `badwire.exe` against the pins of the
+    /// release badwire ships, so it has nothing to say of another release but that it is not
+    /// that one. Nothing is kept for the verdict of T-DRV-1 ([`Run::test`]).
+    fn skip_doctor(&mut self, name: &'static str) {
+        let now = self.host.now();
+        self.step(name, now, StepResult::Skipped, VARIANT_DOCTOR_SKIPPED.to_owned());
+    }
+
+    /// The `doctor-before` and `doctor-after` steps: `badwire doctor --json` runs in the guest,
+    /// what it printed is saved in the run folder, and the report must be clean for `moment`
+    /// ([`doctor::judge`]). The report is judged from its document, never from the exit code.
+    ///
+    /// A report that is not clean or could not be taken fails the step, and what happened is
+    /// kept for the verdict of T-DRV-1. Before the tests that is an environment problem, and
+    /// it ends the run's work in the guest there (section 12, step 3): no test starts, so
+    /// nothing loads a driver in a VM that doctor did not show to be clean. After the tests the
+    /// run goes on, to collect what they left. A VM that stopped answering ends the run at
+    /// either moment.
+    fn doctor_report(&mut self, name: &'static str, moment: Moment) -> Result<(), Halt> {
+        let since = self.host.now();
+        let part = self.doctor_part(name, moment, since)?;
+        let duration_s = self.host.now().saturating_sub(since).as_secs_f64();
+        // The step is recorded as failed already; the halt only carries its reason.
+        let halt = (moment == Moment::Before && part.result != TestResult::Passed)
+            .then(|| Halt::Failed(part.message.clone()));
+        self.doctor.push((moment, Part { duration_s, ..part }));
+        halt.map_or(Ok(()), Err)
+    }
+
+    /// Runs doctor, records the step `name` and returns its part of the verdict of T-DRV-1.
+    fn doctor_part(
+        &mut self,
+        name: &'static str,
+        moment: Moment,
+        since: Duration,
+    ) -> Result<Part, Halt> {
+        let part = |result: TestResult, message: String, artefacts: Vec<String>| Part {
+            result,
+            message,
+            artefacts,
+            duration_s: 0.0,
+        };
+        let launch = Launch {
+            program: format!("{GUEST_BIN}\\badwire.exe"),
+            arguments: vec![String::from("doctor"), String::from("--json")],
+            stdout: format!("{GUEST_DOCTOR}\\{}", moment.file()),
+            stderr: format!("{GUEST_DOCTOR}\\{name}.stderr.txt"),
+            exit: format!("{GUEST_DOCTOR}\\{name}.exit.txt"),
+            folder: GUEST_DOCTOR.to_owned(),
+        };
+        let stderr = format!("its stderr is collected as vm/doctor/{name}.stderr.txt");
+        self.say(&format!("running badwire doctor --json in the VM ({name})"));
+        let code = match self.launch_and_wait(name, since, &launch, DOCTOR_LIMIT) {
+            Ok(code) => code,
+            Err(Halt::Unresponsive(reason)) => return Err(Halt::Unresponsive(reason)),
+            // The step is recorded as failed already.
+            Err(halt) => {
+                let reason = halt.into_reason();
+                return Ok(part(TestResult::Error, format!("{name}: {reason}"), Vec::new()));
+            }
+        };
+        let exited = code.map_or_else(
+            || String::from("ended without an exit code"),
+            |code| format!("exited with {code}"),
+        );
+        let failed = |run: &mut Self, result: TestResult, detail: String, files: Vec<String>| {
+            run.step(name, since, StepResult::Failed, detail.clone());
+            part(result, format!("{name}: {detail}"), files)
+        };
+        let script =
+            vm_actions::read(&self.vm_id, &self.config.vm.credential, &launch.stdout, READ_LIMIT);
+        let text = match self.guest::<FileText>("reading the doctor report", &script) {
+            Ok(FileText { exists: true, text: Some(text) }) => text,
+            Ok(_) => {
+                let detail = format!("badwire doctor (it {exited}) wrote no report; {stderr}");
+                return Ok(failed(self, TestResult::Error, detail, Vec::new()));
+            }
+            Err(GuestError::NoAnswer(reason)) => {
+                return Err(self.fail(name, since, reason, Halt::Unresponsive));
+            }
+            Err(GuestError::Failed(reason)) => {
+                return Ok(failed(self, TestResult::Error, reason, Vec::new()));
+            }
+        };
+        // What it printed is kept as it came. Text that is not a JSON object gets another name,
+        // so that a `.json` file in the run folder is always one.
+        let is_document =
+            serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|value| value.is_object());
+        let file = if is_document { moment.file().to_owned() } else { format!("{name}.txt") };
+        if let Err(error) = fs::write(self.dir.join(&file), &text) {
+            let detail = format!("{file} could not be written: {error}");
+            return Ok(failed(self, TestResult::Error, detail, Vec::new()));
+        }
+        Ok(match doctor::judge(&text, moment) {
+            Ok(clean) => {
+                self.warnings.extend(clean.warnings);
+                let detail = format!("saved as {file}; badwire doctor {exited}; {}", clean.summary);
+                self.step(name, since, StepResult::Ok, detail);
+                part(TestResult::Passed, clean.summary, vec![file])
+            }
+            Err(not_clean) => {
+                let detail = format!(
+                    "badwire doctor is not clean (saved as {file}; it {exited}): {}; {stderr}",
+                    scrub(&not_clean.to_string())
+                );
+                failed(self, TestResult::Failed, detail, vec![file])
+            }
+        })
+    }
+
+    /// The `policy-before` and `policy-after` steps: the read-only policy report runs in the
+    /// guest, after waiting `settle`, and its JSON is saved in the run folder as `<name>.json`.
+    /// Evidence only: whatever goes wrong is a warning and a skipped step, and the run goes
+    /// on.
+    fn policy_report(&mut self, name: &'static str, settle: Duration) {
+        let since = self.host.now();
+        if !settle.is_zero() {
+            self.host.sleep(settle);
+        }
+        let script_path =
+            POLICY_SCRIPT.iter().fold(vm_build::workspace_root(), |path, part| path.join(part));
+        let script = vm_actions::policy(&self.vm_id, &self.config.vm.credential, &script_path);
+        let outcome = match self.guest::<String>("the policy report", &script) {
+            Ok(text) => self.save_policy_report(name, &text),
+            Err(GuestError::NoAnswer(reason) | GuestError::Failed(reason)) => Err(reason),
+        };
+        match outcome {
+            Ok(detail) => self.step(name, since, StepResult::Ok, detail),
+            Err(problem) => {
+                let warning = format!(
+                    "{name}: the policy report was not collected ({problem}); it is evidence \
+                     only, so the run went on"
+                );
+                self.warnings.push(warning.clone());
+                self.step(name, since, StepResult::Skipped, warning);
+            }
+        }
+    }
+
+    /// Saves the policy report's text and returns the step's detail. Text that is not a JSON
+    /// object is kept too, as `<file>.txt`, and is an error.
+    fn save_policy_report(&self, file: &str, text: &str) -> Result<String, String> {
+        let text = text.trim_start_matches('\u{feff}').trim();
+        let save = |name: &str| {
+            fs::write(self.dir.join(name), text)
+                .map_err(|error| format!("{name} could not be written: {error}"))
+        };
+        let report = match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(report) if report.is_object() => report,
+            _ => {
+                save(&format!("{file}.txt"))?;
+                return Err(format!(
+                    "what the script printed is not a JSON document; it is kept as {file}.txt"
+                ));
+            }
+        };
+        save(&format!("{file}.json"))?;
+        let mode = report["driver_policy"]["mode"].as_str().unwrap_or("not reported");
+        let incomplete: Vec<&str> = report["incomplete_sections"]
+            .as_array()
+            .map(|sections| sections.iter().filter_map(|section| section.as_str()).collect())
+            .unwrap_or_default();
+        let incomplete =
+            if incomplete.is_empty() { String::from("none") } else { incomplete.join(", ") };
+        Ok(format!(
+            "saved as {file}.json; Windows Driver Policy mode: {mode}; incomplete sections: \
+             {incomplete}"
+        ))
+    }
+
+    /// The end of a run with a driver test: restores the checkpoint again and starts the VM,
+    /// so that no driver stays loaded in it. Returns why the run fails if that did not work.
+    fn final_restore(&mut self) -> Option<String> {
+        self.say("restoring the checkpoint again: a selected test loads a driver");
+        let failed = self.restore_then_start("final-restore", "final-start").err()?;
+        Some(format!(
+            "the final restore failed ({failed}): the VM may still hold the WinDivert driver; \
+             restore the checkpoint {} and start the VM before anything else uses it",
+            quote(&self.config.vm.checkpoint)
+        ))
     }
 
     /// Step 1: the setup checks. Returns the VM's ID and the ID of the checkpoint that was
@@ -654,9 +1334,19 @@ impl Run<'_> {
 
     /// Step 3: restore, then start the VM if the restore left it saved or off.
     fn restore_and_start(&mut self) -> Result<(), Halt> {
-        let since = self.host.now();
         self.events_since_ms = self.host.utc_ms();
-        self.last_answer = since;
+        self.last_answer = self.host.now();
+        self.restore_then_start("restore", "start").map_err(Halt::Failed)
+    }
+
+    /// Restores the checkpoint, then starts the VM if the restore left it saved or off,
+    /// recording the two steps under the names given. Returns why it failed.
+    fn restore_then_start(
+        &mut self,
+        restore: &'static str,
+        start: &'static str,
+    ) -> Result<(), String> {
+        let since = self.host.now();
         let checkpoint = quote(&self.config.vm.checkpoint);
         self.say(&format!("restoring {checkpoint}"));
         let script =
@@ -673,7 +1363,7 @@ impl Run<'_> {
                     ""
                 };
                 let reason = format!("restoring {checkpoint} failed: {error}{unknown}");
-                return Err(self.fail("restore", since, reason, Halt::Failed));
+                return Err(self.fail_step(restore, since, reason));
             }
         };
         let turned_off = if report.turned_off { ", turned off first" } else { "" };
@@ -688,25 +1378,25 @@ impl Run<'_> {
                  checkpoint again",
                 quote(&self.config.vm.name)
             );
-            return Err(self.fail("restore", since, reason, Halt::Failed));
+            return Err(self.fail_step(restore, since, reason));
         }
-        self.step("restore", since, StepResult::Ok, detail);
+        self.step(restore, since, StepResult::Ok, detail);
         let since = self.host.now();
         match report.state.as_str() {
             "Running" => {
-                self.step("start", since, StepResult::Skipped, String::from("the VM runs"));
+                self.step(start, since, StepResult::Skipped, String::from("the VM runs"));
                 Ok(())
             }
             "Saved" | "Off" => {
                 match call::<StartReport>(self.runner, &vm_actions::start(&self.vm_id)) {
                     Ok(started) if started.state == "Running" => {
                         let detail = format!("started from {}; the VM is Running", report.state);
-                        self.step("start", since, StepResult::Ok, detail);
+                        self.step(start, since, StepResult::Ok, detail);
                         Ok(())
                     }
                     Ok(started) => {
                         let reason = format!("Start-VM left the VM {}", started.state);
-                        Err(self.fail("start", since, reason, Halt::Failed))
+                        Err(self.fail_step(start, since, reason))
                     }
                     Err(error) => {
                         let reason = format!(
@@ -714,14 +1404,14 @@ impl Run<'_> {
                              not be running",
                             report.state
                         );
-                        Err(self.fail("start", since, reason, Halt::Failed))
+                        Err(self.fail_step(start, since, reason))
                     }
                 }
             }
             other => {
                 let reason =
                     format!("the restore left the VM {other}, which the harness does not start");
-                Err(self.fail("start", since, reason, Halt::Failed))
+                Err(self.fail_step(start, since, reason))
             }
         }
     }
@@ -954,12 +1644,23 @@ impl Run<'_> {
     }
 
     /// Stops the harness's processes in the guest. Returns what happened, for a message, or
-    /// why the guest gave no answer.
+    /// why the guest gave no answer. A process that survives is a warning of the run: it may
+    /// hold its output files open, or still write them, while they are collected.
     fn stop_guest_processes(&mut self) -> Result<String, String> {
         let script = vm_actions::stop(&self.vm_id, &self.config.vm.credential);
         match self.guest::<Stopped>("stopping the processes in the VM", &script) {
             Ok(stopped) => {
-                Ok(format!("{} of its processes in the VM were stopped", stopped.stopped.len()))
+                if let Some(survivors) = stopped.survivors() {
+                    let run = if stopped.alive.len() == 1 { "runs" } else { "run" };
+                    let told = if stopped.alive.len() == 1 { "it was" } else { "they were" };
+                    let warning = format!(
+                        "{survivors} still {run} in the VM after {told} told to stop: {}",
+                        vm_actions::PARTIAL
+                    );
+                    self.say(&warning);
+                    self.warnings.push(warning);
+                }
+                Ok(stopped.message())
             }
             Err(GuestError::Failed(reason)) => Ok(reason),
             Err(GuestError::NoAnswer(reason)) => Err(reason),
@@ -986,6 +1687,18 @@ impl Run<'_> {
             String::from("--vm-id"),
             self.vm_id.clone(),
         ]);
+        if let Some(folder) = &self.windivert_dir {
+            // The unpacked x64 WinDivert files, for the tests that load the driver.
+            arguments.extend([String::from("--windivert"), folder.clone()]);
+            if plan.variant.is_some() {
+                // T-DRV-1 then verifies the files against the releases the binding knows, and
+                // takes no doctor report: it gets no `--badwire`.
+                arguments.push(String::from("--variant"));
+            } else {
+                // The doctor that T-DRV-1 runs while its handle is open.
+                arguments.extend([String::from("--badwire"), format!("{GUEST_BIN}\\badwire.exe")]);
+            }
+        }
         let launch = Launch {
             program: format!("{GUEST_BIN}\\badwire-vmtests.exe"),
             arguments,
@@ -996,7 +1709,7 @@ impl Run<'_> {
         };
         self.tests_started = true;
         self.say("running badwire-vmtests in the VM");
-        let code = self.launch_and_wait("run", since, &launch, suite_timeout(plan.suite))?;
+        let code = self.launch_and_wait("run", since, &launch, tests_timeout(plan))?;
         self.vmtests_exit = Some(code);
         match code {
             // 1 means that a test failed. The results, read after the collection, must agree:
@@ -1027,15 +1740,19 @@ impl Run<'_> {
     fn switch_part(&mut self) -> Result<(), Halt> {
         let since = self.host.now();
         let part = self.switch_part_inner(since)?;
+        let mut detail = part.message.clone();
         if part.result != TestResult::Passed {
             // The echo server may still run and hold its files open; collect needs them closed.
-            if let Err(reason) = self.stop_guest_processes() {
-                return Err(self.fail("switch", since, reason, Halt::Unresponsive));
+            // What the stop found goes into the step's detail: a process it left alone, or a
+            // stop that failed, is named nowhere else.
+            match self.stop_guest_processes() {
+                Ok(stopped) => detail = format!("{detail}; {stopped}"),
+                Err(reason) => return Err(self.fail("switch", since, reason, Halt::Unresponsive)),
             }
         }
         let result =
             if part.result == TestResult::Passed { StepResult::Ok } else { StepResult::Failed };
-        self.step("switch", since, result, part.message.clone());
+        self.step("switch", since, result, detail);
         self.switch =
             Some(Part { duration_s: self.host.now().saturating_sub(since).as_secs_f64(), ..part });
         Ok(())
@@ -1245,10 +1962,14 @@ impl Run<'_> {
                 // evidence and not listed as the run's artefacts (see `finish`).
                 let before = if self.tests_started {
                     ""
-                } else {
+                } else if self.doctor.is_empty() {
                     "; the tests did not start, so any file in vm/ other than eventlog.json \
                      predates them (it may come from the checkpoint) and is not listed as an \
                      artefact"
+                } else {
+                    "; the tests did not start, so any file in vm/ other than eventlog.json and \
+                     what badwire doctor wrote to vm/doctor/ predates them (it may come from \
+                     the checkpoint) and is not listed as an artefact"
                 };
                 let detail = format!(
                     "{} files copied to vm/, {} Event Log entries since the restore{before}",
@@ -1278,7 +1999,11 @@ impl Run<'_> {
     ) -> Vec<TestReport> {
         let mut tests = Vec::new();
         for entry in &plan.selection.run {
-            tests.push(self.test(entry, guest, reason));
+            let mut report = self.test(plan, entry, guest, reason);
+            if let Some(name) = &plan.variant {
+                mark_variant(name, &mut report);
+            }
+            tests.push(report);
         }
         for entry in &plan.selection.not_implemented {
             tests.push(TestReport {
@@ -1295,6 +2020,7 @@ impl Run<'_> {
 
     fn test(
         &self,
+        plan: &Plan,
         entry: &Entry,
         guest: Option<&Result<GuestReport, String>>,
         reason: Option<&str>,
@@ -1307,7 +2033,15 @@ impl Run<'_> {
             artefacts: Vec::new(),
         };
         let mut report = match guest {
-            None => return error(format!("not run: {}", reason.unwrap_or("the run stopped"))),
+            None => {
+                let mut report = error(format!("not run: {}", reason.unwrap_or("the run stopped")));
+                if entry.id == drv::ID {
+                    // A first doctor report that ended the run is T-DRV-1's evidence of why.
+                    let taken = self.doctor.iter().flat_map(|(_, part)| part.artefacts.clone());
+                    report.artefacts.extend(taken);
+                }
+                return report;
+            }
             Some(Err(why)) => error(why.clone()),
             Some(Ok(results)) => match results.tests.iter().find(|test| test.id == entry.id) {
                 Some(found) if found.result == TestResult::Skipped => error(format!(
@@ -1315,7 +2049,16 @@ impl Run<'_> {
                     found.message.as_deref().unwrap_or("no reason given")
                 )),
                 Some(found) => match guest_artefacts(&found.artefacts) {
-                    Ok(artefacts) => TestReport { artefacts, ..found.clone() },
+                    Ok(artefacts) => {
+                        let report = TestReport { artefacts, ..found.clone() };
+                        match &plan.variant {
+                            // What the test verified must be what was asked for.
+                            Some(name) if entry.id == drv::ID => {
+                                variant_verdict(name, report, self.read_variant_evidence())
+                            }
+                            _ => report,
+                        }
+                    }
                     Err(problem) => error(problem),
                 },
                 None => error(String::from("vm/results.json has no result for it")),
@@ -1338,6 +2081,36 @@ impl Run<'_> {
                 None => part.message,
             });
             report.artefacts.extend(part.artefacts);
+        }
+        // A variant run takes no doctor report, by design and not by accident: its verdict is
+        // what `badwire-vmtests --variant` reported, and it is not a result of the criterion.
+        if entry.id == drv::ID && plan.variant.is_none() {
+            // The criterion of T-DRV-1 asks that doctor is clean before and after. A report
+            // that was not taken has not shown that, and is an error.
+            for (moment, name) in
+                [(Moment::Before, "doctor-before"), (Moment::After, "doctor-after")]
+            {
+                let found = self.doctor.iter().find(|(taken, _)| *taken == moment);
+                let part = found.map_or_else(
+                    || Part {
+                        result: TestResult::Error,
+                        message: format!(
+                            "{name}: not run ({})",
+                            reason.unwrap_or("the run did not come to it")
+                        ),
+                        artefacts: Vec::new(),
+                        duration_s: 0.0,
+                    },
+                    |(_, part)| part.clone(),
+                );
+                report.result = report.result.worst(part.result);
+                report.duration_s += part.duration_s;
+                report.message = Some(match report.message.take() {
+                    Some(message) => format!("{message}; {}", part.message),
+                    None => part.message,
+                });
+                report.artefacts.extend(part.artefacts);
+            }
         }
         report
     }
@@ -1407,6 +2180,23 @@ impl Run<'_> {
         problems
     }
 
+    /// Reads the evidence of T-DRV-1 that the collection copied, `vm/T-DRV-1/evidence.json`,
+    /// as far as a variant run's verdict needs it, or says why it cannot be read.
+    fn read_variant_evidence(&self) -> Result<VariantEvidence, String> {
+        let path = self.dir.join("vm").join(drv::ID).join(drv::EVIDENCE_FILE);
+        let size = fs::metadata(&path)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => String::from("there is no such file"),
+                _ => error.to_string(),
+            })?
+            .len();
+        if size > RESULTS_LIMIT {
+            return Err(format!("it is {size} bytes, more than {RESULTS_LIMIT}"));
+        }
+        let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        variant_evidence(&text)
+    }
+
     /// Reads `vm/results.json`, or says why it cannot be used.
     fn guest_results(&self) -> Result<GuestReport, String> {
         let exit = match self.vmtests_exit {
@@ -1451,6 +2241,82 @@ pub(crate) fn scrub(text: &str) -> String {
 /// [`scrub`] for text of several lines: the line breaks stay, as `\n`.
 pub(crate) fn scrub_lines(text: &str) -> String {
     text.lines().map(scrub).collect::<Vec<_>>().join("\n")
+}
+
+/// The one unpacked `x64` folder of a payload, after checking what the `payload` script
+/// reported: both hashes are the pinned one, the guest unpacked the archive, exactly one
+/// folder holds the two files, and the guest copied both next to `badwire.exe`, if `place`
+/// asked for that, and neither if not (a variant run). The folder comes from the guest, so it
+/// must be a plain path under [`GUEST_UNPACKED`] before it goes onto a command line.
+pub(crate) fn payload_folder(
+    report: &PayloadReport,
+    pin: &str,
+    place: bool,
+) -> Result<String, String> {
+    if !report.host_sha256.eq_ignore_ascii_case(pin) {
+        return Err(format!(
+            "the WinDivert archive on the host has the SHA-256 {}, not the pinned {pin}",
+            scrub(&report.host_sha256)
+        ));
+    }
+    if !report.guest_sha256.eq_ignore_ascii_case(pin) {
+        return Err(format!(
+            "the WinDivert archive differs in the VM after the copy: its SHA-256 there is {}, \
+             not the pinned {pin}; it was not unpacked",
+            scrub(&report.guest_sha256)
+        ));
+    }
+    if !report.unpacked {
+        return Err(String::from("the VM did not unpack the WinDivert archive"));
+    }
+    let [folder] = report.x64.as_slice() else {
+        return Err(format!(
+            "the unpacked WinDivert archive holds {} folders named x64 with WinDivert.dll and \
+             WinDivert64.sys; exactly one is expected",
+            report.x64.len()
+        ));
+    };
+    let prefix = format!("{GUEST_UNPACKED}\\");
+    let inside =
+        folder.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(&prefix));
+    let plain = folder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    let parts_ok = folder.get(prefix.len()..).is_some_and(|rest| {
+        rest.split('\\').all(|part| !part.is_empty() && part != ".." && part != ".")
+    });
+    let named = folder.to_ascii_lowercase().ends_with("\\x64");
+    // WinDivert builds the driver's path from this folder in a 260-unit buffer.
+    if !(inside && plain && parts_ok && named) || folder.len() > 200 {
+        return Err(format!(
+            "the VM reported the unpacked folder {:?}, which is not a plain path under \
+             {GUEST_UNPACKED} that ends in x64",
+            scrub(folder)
+        ));
+    }
+    if !place {
+        // The script of a variant run has no such copy; a guest that reports one ran another.
+        if !report.placed.is_empty() {
+            return Err(format!(
+                "the VM put {} next to badwire.exe in {GUEST_BIN}, which the payload of a \
+                 variant run does not do",
+                scrub(&report.placed.join(", "))
+            ));
+        }
+        return Ok(folder.clone());
+    }
+    let missing: Vec<&str> = WINDIVERT_FILES
+        .into_iter()
+        .filter(|file| !report.placed.iter().any(|placed| placed.eq_ignore_ascii_case(file)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the VM did not put {} next to badwire.exe in {GUEST_BIN}, where badwire doctor \
+             looks for it",
+            missing.join(", ")
+        ));
+    }
+    Ok(folder.clone())
 }
 
 /// The guest's artefact paths, under `vm/`. Each must be relative and stay inside the results
@@ -1588,8 +2454,16 @@ fn stale_latest(root: &Path, why: &str) -> String {
 /// them failed or ended in an error, one more, [`HARNESS_CASE`], as an error that carries the
 /// run's `reason`, or the failed steps when there is none. A CI system that reads only
 /// `junit.xml` then sees the failure too. `summary.json` lists the tests alone.
+///
+/// In a variant run each test's case is named `<id> (variant <name>)`
+/// ([`report::variant_cases`]): the file holds no message for a test that passed, so the name
+/// is what says that the case is not a result of the release badwire ships. Every other run's
+/// file is as it was.
 pub(crate) fn junit_cases(summary: &Summary) -> Vec<TestReport> {
-    let mut cases = summary.tests.clone();
+    let mut cases = match &summary.variant {
+        Some(name) => report::variant_cases(&summary.tests, &format!("variant {name}")),
+        None => summary.tests.clone(),
+    };
     let any_failed = summary.tests.iter().any(|test| test.result.is_failure());
     if summary.passed() || any_failed {
         return cases;
@@ -1661,6 +2535,14 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
         "powershell.log",
         "setup-check.txt",
         "build.log",
+        "doctor-before.json",
+        "doctor-before.txt",
+        "doctor-after.json",
+        "doctor-after.txt",
+        "policy-before.json",
+        "policy-before.txt",
+        "policy-after.json",
+        "policy-after.txt",
         "vm/eventlog.json",
         "vm/vmtests.stdout.txt",
         "vm/vmtests.stderr.txt",
@@ -1742,8 +2624,14 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
 
 /// The one-screen summary.
 pub(crate) fn render(summary: &Summary, dir: &Path, latest: &str) -> String {
+    // Only a variant run names a variant: the first line of every other run is as it was.
+    let variant = summary
+        .variant
+        .as_deref()
+        .map(|name| format!(", variant {}", scrub(name)))
+        .unwrap_or_default();
     let mut text = format!(
-        "vm-test: suite {}, filter {}, VM {}, checkpoint {}, Windows build {}\n",
+        "vm-test: suite {}, filter {}{variant}, VM {}, checkpoint {}, Windows build {}\n",
         summary.suite.as_deref().unwrap_or("none"),
         summary.filter.as_deref().unwrap_or("none"),
         quote(&summary.vm.name),
@@ -1751,14 +2639,7 @@ pub(crate) fn render(summary: &Summary, dir: &Path, latest: &str) -> String {
         // The build number is the guest's own answer.
         scrub(summary.windows_build.as_deref().unwrap_or("unknown")),
     );
-    let short = |text: &str| -> String {
-        let clean = scrub(text);
-        if clean.chars().count() > 160 {
-            format!("{}...", clean.chars().take(157).collect::<String>())
-        } else {
-            clean
-        }
-    };
+    let short = |text: &str| scrub_short(text, 160);
     for step in &summary.steps {
         let label = match step.result {
             StepResult::Ok => "ok",
@@ -1937,8 +2818,13 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `cargo xtask vm-test`.
-pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Path) -> ExitCode {
+/// `cargo xtask vm-test`. `variant` is the value of `--variant`, if it was given.
+pub(crate) fn main(
+    suite: Option<Suite>,
+    filter: Option<&str>,
+    variant: Option<&str>,
+    config_path: &Path,
+) -> ExitCode {
     let selection = match catalog::select(suite, filter) {
         Ok(selection) => selection,
         Err(error) => {
@@ -1946,6 +2832,13 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
             return ExitCode::from(2);
         }
     };
+    // A usage error, like a filter that selects nothing: nothing is read or removed.
+    if variant.is_some()
+        && let Some(problem) = variant_problem(suite, &selection)
+    {
+        eprintln!("vm-test: {}", scrub(&problem));
+        return ExitCode::from(2);
+    }
     let root = vm_build::workspace_root().join("target").join("vm-results");
     // A run that ends before it has a folder of its own removes `latest` too, so that an older
     // run is not read as this one's result.
@@ -1969,6 +2862,13 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
         Ok(config) => config,
         Err(error) => return stop(error.to_string()),
     };
+    // A variant that xtask.toml does not name ends the run here, before it has a folder. The
+    // archive itself is checked by the run's `archive` step, before the VM is touched.
+    if let Some(name) = variant
+        && let Err(problem) = variant_of(&config, name)
+    {
+        return stop(format!("{problem}. Nothing was changed."));
+    }
     let started = Instant::now();
     let opening = RealHost { started, log: PathBuf::new() };
     // `latest` goes as soon as the run has a folder and before anything touches the VM.
@@ -1977,7 +2877,12 @@ pub(crate) fn main(suite: Option<Suite>, filter: Option<&str>, config_path: &Pat
         Err(error) => return stop(error),
     };
     let host = RealHost { started, log: dir.join("powershell.log") };
-    let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
+    let plan = Plan {
+        suite,
+        filter: filter.map(str::to_owned),
+        variant: variant.map(str::to_owned),
+        selection,
+    };
     let powershell = WindowsPowerShell::new();
     let recorder = Recorder::new(&powershell, dir.join("powershell.log"));
     // A `latest` that could not be removed is written to harness.log, to stderr and to

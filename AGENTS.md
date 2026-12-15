@@ -66,19 +66,28 @@ cargo xtask check-deps
 cargo xtask vm-setup --check
 cargo xtask vm-test --suite smoke|full|soak
 cargo xtask vm-test --filter <test-id>
+cargo xtask vm-test --filter T-DRV-1 --variant <name>
 ```
 
 - `vm-setup --check` reports what is missing and changes nothing; `vm-test` runs it first and
   restores nothing unless it passes. The VM name, addresses and credential name come from
   `xtask.toml`, or from the file `--config` names. The suite needs Hyper-V Administrators on the
   host.
+- A run that selects a test that loads a driver needs the zipped WinDivert archive that
+  `xtask.toml` names under `[windivert]`. Its SHA-256 is pinned there, it is never unpacked on
+  the host, and without it the run is refused before the VM is touched. Such a run takes a
+  `badwire doctor` report before and after the tests, stops before any test when the first is
+  not clean, and ends with a second restore of the checkpoint (§12).
+- `--variant` loads another official WinDivert release that `xtask.toml` names under
+  `[windivert.variants]`. It takes no doctor report, and a `summary.json` whose `variant` is
+  set does not show that T-DRV-1 passed (§12).
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last run that finished. There
   is no `latest` during a run or after an interrupted one, and a `latest is STALE` warning means
   it shows another run (§12). Failures exit non-zero.
 - `latest/summary.json` (§12) holds `schema_version`, `suite`, `filter`, `started_at`, `ended_at`,
-  `duration_s`, `result`, `reason`, `windows_build`, `vm`, `warnings`, `steps[]`, `artefacts` and
-  `tests[]` (`id`, `result`, `duration_s`, `message`, `artefacts`: paths relative to the run
-  folder; open them to diagnose a failure). Retries follow §12's flake policy.
+  `duration_s`, `result`, `reason`, `windows_build`, `vm`, `variant`, `warnings`, `steps[]`,
+  `artefacts` and `tests[]` (`id`, `result`, `duration_s`, `message`, `artefacts`: paths relative
+  to the run folder; open them to diagnose a failure). Retries follow §12's flake policy.
 
 ## Safety rules
 
@@ -91,8 +100,9 @@ cargo xtask vm-test --filter <test-id>
   VM included. Reading it is allowed.
 - Never weaken the fail-open behaviour or the blast-radius limits of §10 without a spec change in
   the same commit, and flag that change for human review.
-- Never commit secrets (passwords, tokens, keys), WinDivert binaries or probe results. The VM
-  password stays in Windows Credential Manager, and `xtask.toml` holds no secrets.
+- Never commit secrets (passwords, tokens, keys), WinDivert binaries or raw probe result files;
+  a summary of a run goes in `docs/findings/`. The VM password stays in Windows Credential
+  Manager, and `xtask.toml` holds no secrets.
 - Never add code that hides the tool from security products (§10, Coexistence).
 
 ## Task shape and definition of done (§13, Working with agents)

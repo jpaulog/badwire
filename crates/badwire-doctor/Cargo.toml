@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "badwire-doctor"
+description = "The environment checks of `badwire doctor`, and the read-only queries of the Windows host that they and the VM tests share."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The pins, the hashing and the error types on every OS; on Windows the verification of the
+# WinDivert files and, only when a driver already runs, the handle that reads its version.
+badwire-divert = { path = "../badwire-divert" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# Reads the registry without starting a program found through the environment. Its unsafe
+# code stays inside it.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"

@@ -13,6 +13,8 @@
 //! and 12 of the specification.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+// `unsafe` is allowed module by module: so far only in `windivert::sys`.
+#![deny(unsafe_code)]
 
 // The design choices behind this crate's traits are decided in
 // `docs/findings/interface-questions.md`. A `TODO(interface-questions Qn)`
@@ -21,6 +23,7 @@
 mod backend;
 mod process;
 pub mod sim;
+pub mod windivert;
 
 pub use backend::{
     BackendControl, BackendError, PacketBackend, PacketReceiver, PacketSender, Recv, SendOutcome,

@@ -2,6 +2,7 @@
 //! The VM test catalog of section 12, and how a suite and a filter select tests from it.
 
 use std::fmt;
+use std::time::Duration;
 
 /// A test suite of `cargo xtask vm-test --suite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +67,14 @@ pub struct Entry {
     /// after it has shown that it runs inside the test VM whose ID the harness passed
     /// ([`crate::guest`]), and its function takes that proof ([`crate::dispatch`]).
     pub loads_driver: bool,
+    /// How long the test's part in the guest may take. The harness stops `badwire-vmtests`
+    /// once the limits of the selected, built tests have added up, so a test that hangs (a
+    /// driver test inside `WinDivertOpen`, say) does not wait for the hours of its suite.
+    pub time_limit: Duration,
 }
+
+/// The time limit of a test that is not built yet: a placeholder, set when the test is built.
+pub const PLANNED_TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 const FULL: &[Suite] = &[Suite::Full];
 const SMOKE: &[Suite] = &[Suite::Smoke, Suite::Full];
@@ -76,7 +84,15 @@ const SOAK: &[Suite] = &[Suite::Soak];
 /// planned test diverts traffic through WinDivert, calls into it, or installs software that
 /// brings its own driver, and a test that does not can say so when it is built.
 const fn planned(id: &'static str, title: &'static str, suites: &'static [Suite]) -> Entry {
-    Entry { id, title, suites, implemented: false, parts: Parts::Guest, loads_driver: true }
+    Entry {
+        id,
+        title,
+        suites,
+        implemented: false,
+        parts: Parts::Guest,
+        loads_driver: true,
+        time_limit: PLANNED_TIME_LIMIT,
+    }
 }
 
 /// The VM test catalog of section 12, in its order.
@@ -89,8 +105,22 @@ pub const CATALOG: &[Entry] = &[
         implemented: true,
         parts: Parts::GuestAndHost,
         loads_driver: false,
+        // What the smoke suite always had for its one test.
+        time_limit: Duration::from_secs(15 * 60),
     },
-    planned("T-DRV-1", "Driver loads, reports its version, unloads on uninstall", FULL),
+    Entry {
+        id: "T-DRV-1",
+        title: "Driver loads, reports its version, unloads on uninstall",
+        suites: FULL,
+        implemented: true,
+        parts: Parts::Guest,
+        loads_driver: true,
+        // Its own worst case outside the driver is seven minutes
+        // (`drv::WORST_CASE_OUTSIDE_THE_DRIVER`), just under half of it the limit of the doctor
+        // run; the rest is for the load, the two opens and the close, which have no limit of
+        // their own.
+        time_limit: Duration::from_secs(10 * 60),
+    },
     planned("T-DRV-2", "Driver load with the Windows Driver Policy enforcing", FULL),
     planned("T-FILT-1", "Filter evaluator against WinDivertHelperEvalFilter", FULL),
     planned("T-PASS-1", "Diverted traffic with an empty chain", FULL),
@@ -247,12 +277,50 @@ mod tests {
         assert_eq!(ids(&smoke.run), ["T-SMOKE-1"]);
         assert!(smoke.not_implemented.is_empty());
         let full = select(Some(Suite::Full), None).unwrap();
-        assert_eq!(ids(&full.run), ["T-SMOKE-1"]);
-        assert!(full.not_implemented.iter().any(|entry| entry.id == "T-DRV-1"));
+        assert_eq!(ids(&full.run), ["T-SMOKE-1", "T-DRV-1"]);
+        assert!(full.not_implemented.iter().any(|entry| entry.id == "T-DRV-2"));
         assert!(full.not_implemented.iter().all(|entry| entry.id != "T-SOAK-1"));
         let soak = select(Some(Suite::Soak), None).unwrap();
         assert!(soak.run.is_empty());
         assert_eq!(ids(&soak.not_implemented), ["T-SOAK-1"]);
+    }
+
+    #[test]
+    fn the_built_tests_are_the_smoke_test_and_the_first_driver_test() {
+        let built: Vec<&str> =
+            CATALOG.iter().filter(|entry| entry.implemented).map(|entry| entry.id).collect();
+        assert_eq!(built, ["T-SMOKE-1", "T-DRV-1"]);
+        // T-DRV-1 loads the driver, so it is guarded, runs entirely in the VM, and is not in
+        // the smoke suite, which loads none.
+        let drv = find("T-DRV-1").unwrap();
+        assert!(drv.loads_driver);
+        assert_eq!(drv.parts, Parts::Guest);
+        assert_eq!(drv.suites, [Suite::Full]);
+        let smoke = select(Some(Suite::Smoke), None).unwrap();
+        assert!(smoke.run.iter().chain(&smoke.not_implemented).all(|entry| !entry.loads_driver));
+        // A filter selects it alone, and its prefix selects it with T-DRV-2, which is not built.
+        let one = select(None, Some("T-DRV-1")).unwrap();
+        assert_eq!((ids(&one.run), one.not_implemented.len()), (vec!["T-DRV-1"], 0));
+        let both = select(None, Some("T-DRV")).unwrap();
+        assert_eq!(ids(&both.run), ["T-DRV-1"]);
+        assert_eq!(ids(&both.not_implemented), ["T-DRV-2"]);
+    }
+
+    #[test]
+    fn every_test_has_a_time_limit_and_the_built_ones_have_their_own() {
+        assert!(CATALOG.iter().all(|entry| entry.time_limit > Duration::ZERO));
+        // T-SMOKE-1 keeps the 15 minutes the smoke suite always had.
+        assert_eq!(find("T-SMOKE-1").unwrap().time_limit, Duration::from_secs(15 * 60));
+        // T-DRV-1 can hang inside WinDivertOpen: its limit is minutes, not the hours of a
+        // suite. (That it covers the test's own worst case is checked in `drv`.)
+        assert_eq!(find("T-DRV-1").unwrap().time_limit, Duration::from_secs(10 * 60));
+        // A test that is not built has the placeholder, to be set when it is built.
+        assert!(
+            CATALOG
+                .iter()
+                .filter(|entry| !entry.implemented)
+                .all(|entry| entry.time_limit == PLANNED_TIME_LIMIT)
+        );
     }
 
     #[test]

@@ -20,3 +20,36 @@ switch = "badwire-test"
 host_address = "192.168.77.1/24"
 # Static IPv4 address, with prefix length, of the VM's adapter on that switch.
 vm_address = "192.168.77.2/24"
+
+[windivert]
+# The official WinDivert release archive that a run with a test that loads a driver copies
+# into the VM. It stays zipped on the host: the harness unpacks it only inside the VM. The
+# folder is git-ignored; download the file from
+#   https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+# A relative path is relative to the repository root.
+archive = "spikes/driver-probe/variants/WinDivert-2.2.2-A.zip"
+# SHA-256 of that archive. The run stops before it touches the VM unless the file has it.
+sha256 = "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+
+# The other official WinDivert 2.2.x releases, for `cargo xtask vm-test --filter T-DRV-1
+# --variant <name>`: a variant run loads that release in the VM in place of the one above, to
+# record what Windows does with it (specification, section 12, Variant runs). badwire ships
+# none of them, and a variant run is not a result of T-DRV-1. A table is named after its
+# archive, the file name without `.zip`; download each from
+#   https://github.com/basil00/WinDivert/releases/download/v<version>/<name>.zip
+# The 2.2.0 release has three archives, A, B and C, all under v2.2.0.
+[windivert.variants."WinDivert-2.2.1-A"]
+archive = "spikes/driver-probe/variants/WinDivert-2.2.1-A.zip"
+sha256 = "cf78031e9de3948e65a7d1ef197dbc3c9d4d67c5ac6a220f3b8a1c540b5e5dfd"
+
+[windivert.variants."WinDivert-2.2.0-A"]
+archive = "spikes/driver-probe/variants/WinDivert-2.2.0-A.zip"
+sha256 = "2a7630aac0914746fbc565ac862fa096e3e54233883ac52d17c83107496b7a7f"
+
+[windivert.variants."WinDivert-2.2.0-B"]
+archive = "spikes/driver-probe/variants/WinDivert-2.2.0-B.zip"
+sha256 = "9314cc87a362476e71f0818399fea57d05fd75ab33019962ed909cc5919a234c"
+
+[windivert.variants."WinDivert-2.2.0-C"]
+archive = "spikes/driver-probe/variants/WinDivert-2.2.0-C.zip"
+sha256 = "bb66d1a8fa068c91fd9ec0710288da882464552e211fa8f903c8f0185880f915"

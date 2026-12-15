@@ -20,7 +20,7 @@
 //! missing, and every driver test is refused (fail closed).
 //!
 //! The registry is read through the `winreg` crate, in the 64-bit view, without starting a
-//! program and without reading the environment ([`crate::registry`]). The check fails closed: a
+//! program and without reading the environment ([`badwire_doctor::host::registry`]). The check fails closed: a
 //! missing key, a missing or malformed ID, an ID that differs, no `--vm-id`, a read that fails,
 //! all mean "not shown to be the test VM", and the driver tests are then errors that never run.
 //! No switch skips the check. It guards against starting the binary on the wrong machine by
@@ -31,8 +31,8 @@
 //! driver.
 
 use crate::catalog::Entry;
-use crate::registry::{self, Read};
 use crate::report::{TestReport, TestResult};
+use badwire_doctor::host::registry::{self, Read};
 
 /// The Data Exchange value that holds the VM's ID, a GUID.
 pub const VM_ID_VALUE: &str = "VirtualMachineId";
@@ -104,7 +104,7 @@ fn judge(read: impl Fn(&str) -> Read, expected: Option<VmId>) -> Result<InTestVm
             // that cannot be made, which counts as not the test VM: the next spelling is read
             // only when this one does not exist or holds no ID.
             Read::Failed(why) => {
-                tried.push(why);
+                tried.push(why.to_string());
                 return Err(not_shown(tried.join("; ")));
             }
             Read::Text(text) => {
@@ -191,6 +191,8 @@ pub(crate) fn test_proof() -> InTestVm {
 
 #[cfg(test)]
 mod tests {
+    use badwire_doctor::error::RegistryError;
+
     use super::*;
     use crate::catalog::{self, Parts, Suite};
 
@@ -263,14 +265,31 @@ mod tests {
         assert!(why.starts_with("it was not shown to run inside the test VM: "), "{why}");
         assert!(why.contains("Parameters holds no VirtualMachineId"), "{why}");
         assert!(why.ends_with("Parameter does not exist"), "{why}");
-        let why = refused(Read::NoKey, Read::Failed(String::from("access is denied")), id);
-        assert!(why.ends_with("does not exist; access is denied"), "{why}");
+        let denied = || {
+            Read::Failed(RegistryError::Open {
+                key: String::from("K"),
+                error: String::from("access is denied"),
+            })
+        };
+        let why = refused(Read::NoKey, denied(), id);
+        assert!(
+            why.ends_with("does not exist; HKLM\\K could not be opened: access is denied"),
+            "{why}"
+        );
         // A key that exists but cannot be read ends the check: a matching ID under the other
         // spelling does not count, since the check could not be made.
-        let why = refused(Read::Failed(String::from("access is denied")), text(ID), id);
-        assert!(why.ends_with("the test VM: access is denied"), "{why}");
-        let why = refused(Read::NoValue, Read::Failed(String::from("access is denied")), id);
-        assert!(why.ends_with("holds no VirtualMachineId; access is denied"), "{why}");
+        let why = refused(denied(), text(ID), id);
+        assert!(
+            why.ends_with("the test VM: HKLM\\K could not be opened: access is denied"),
+            "{why}"
+        );
+        let why = refused(Read::NoValue, denied(), id);
+        assert!(
+            why.ends_with(
+                "holds no VirtualMachineId; HKLM\\K could not be opened: access is denied"
+            ),
+            "{why}"
+        );
         // The reason never names an ID.
         for why in [refused(text(OTHER), Read::NoKey, id), refused(text(ID), Read::NoKey, None)] {
             assert!(!why.contains(ID) && !why.contains(OTHER), "{why}");
@@ -285,6 +304,7 @@ mod tests {
         implemented: true,
         parts: Parts::Guest,
         loads_driver: true,
+        time_limit: catalog::PLANNED_TIME_LIMIT,
     };
 
     #[test]

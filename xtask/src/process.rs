@@ -12,7 +12,7 @@
 //! and what it does not. The gaps are also recorded in `docs/findings/vm-harness.md`.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -163,8 +163,7 @@ pub(crate) fn kill_tree(child: &mut Child, started: SystemTime) -> String {
 /// Runs the kill script `script` with [`KILL_TIMEOUT`], keeping at most 64 KiB of its error
 /// output, and returns [`kill_report`].
 fn run_kill_script(script: &str) -> String {
-    let mut command = Command::new(windows_powershell());
-    command.args(powershell_args()).arg(crate::powershell::encode_command(script));
+    let mut command = powershell_command(&windows_powershell(), script);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -340,6 +339,26 @@ pub(crate) fn powershell_args() -> [&'static str; 6] {
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"]
 }
 
+/// The variable that tells a PowerShell where its modules are.
+pub(crate) const PS_MODULE_PATH: &str = "PSModulePath";
+
+/// The command that runs `script` in the PowerShell at `program`, which is
+/// [`windows_powershell`] everywhere but in a test: [`powershell_args`] and the script, encoded.
+/// Every place of the harness that starts PowerShell builds its command here.
+///
+/// The command's environment is this process's without [`PS_MODULE_PATH`]. `cargo xtask`
+/// started from PowerShell 7 inherits a module path that lists PowerShell 7's modules first;
+/// Windows PowerShell 5.1 started with it cannot load some of its own modules
+/// (`Microsoft.PowerShell.Security`, for one). Without the variable it builds its default.
+pub(crate) fn powershell_command(program: &Path, script: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(powershell_args())
+        .arg(crate::powershell::encode_command(script))
+        .env_remove(PS_MODULE_PATH);
+    command
+}
+
 /// Reads `pipe` to its end on a thread, keeping at most `limit` bytes, and sends the result.
 pub(crate) fn drain<R: Read + Send + 'static>(
     pipe: Option<R>,
@@ -428,6 +447,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn powershell_is_started_without_the_module_path_of_whoever_started_the_harness() {
+        let command = powershell_command(Path::new("powershell.exe"), "'x'");
+        assert_eq!(command.get_program(), "powershell.exe");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[..6], powershell_args());
+        assert_eq!(args[6], crate::powershell::encode_command("'x'").as_str());
+        assert_eq!(args.len(), 7);
+        // Removed, which is `None` here; nothing else of the environment is changed.
+        let changed: Vec<_> = command.get_envs().collect();
+        assert_eq!(changed, [(std::ffi::OsStr::new(PS_MODULE_PATH), None)]);
+    }
+
     /// These start real processes on the host. They need no Hyper-V and change nothing.
     #[cfg(windows)]
     mod windows {
@@ -435,8 +467,7 @@ mod tests {
 
         /// Runs `script` in the real Windows PowerShell and returns its trimmed output.
         fn powershell(script: &str) -> String {
-            let mut command = Command::new(windows_powershell());
-            command.args(powershell_args()).arg(crate::powershell::encode_command(script));
+            let mut command = powershell_command(&windows_powershell(), script);
             let ran = run_bounded(&mut command, Duration::from_secs(60), 64 * 1024).unwrap();
             assert_eq!(ran.ended, Ended::Exited { code: Some(0) }, "{}", ran.stderr.text());
             ran.stdout.text().trim().to_owned()
@@ -545,8 +576,7 @@ try {
                  Start-Sleep -Seconds 120",
                 crate::powershell::quote(&pid_file.display().to_string())
             );
-            let mut command = Command::new(windows_powershell());
-            command.args(powershell_args()).arg(crate::powershell::encode_command(&script));
+            let mut command = powershell_command(&windows_powershell(), &script);
             let started = Instant::now();
             let ran = run_bounded(&mut command, Duration::from_secs(15), 1024).unwrap();
             assert_eq!(ran.ended, Ended::TimedOut);
@@ -560,8 +590,7 @@ try {
             let query = format!(
                 "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'alive' }} else {{ 'gone' }}"
             );
-            let mut check = Command::new(windows_powershell());
-            check.args(powershell_args()).arg(crate::powershell::encode_command(&query));
+            let mut check = powershell_command(&windows_powershell(), &query);
             let answer = run_bounded(&mut check, Duration::from_secs(60), 1024).unwrap();
             if answer.stdout.text().trim() != "gone" {
                 let _ =

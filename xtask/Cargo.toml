@@ -15,3 +15,7 @@ badwire-vmtests = { path = "../crates/badwire-vmtests" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+
+[dev-dependencies]
+badwire-divert = { path = "../crates/badwire-divert" }
+badwire-doctor = { path = "../crates/badwire-doctor" }

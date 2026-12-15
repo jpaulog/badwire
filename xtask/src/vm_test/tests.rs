@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::config;
 
+mod driver;
+
 const VM_ID: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 const BASE_MS: i64 = 1_797_260_645_678;
 
@@ -28,12 +30,19 @@ enum Answer {
     Ping { offset_ms: i64, elevated: bool },
 }
 
+/// A file the fake runner writes when a script runs: its path and its bytes.
+type PlacedFile = (PathBuf, Vec<u8>);
+
 /// Answers each script by name from a queue; the last answer of a queue repeats. Each call
 /// advances the shared virtual clock by 1 s, or by the script's time limit when it times out.
+/// A route sends the scripts of one name whose text holds a marker to a queue of their own.
 struct FakeRunner {
     clock: Rc<Cell<Duration>>,
     answers: RefCell<HashMap<&'static str, VecDeque<Answer>>>,
-    files: RefCell<HashMap<&'static str, Vec<(PathBuf, String)>>>,
+    /// `(name, marker, queue)`: a script named `name` whose body contains `marker` is answered
+    /// from `queue`.
+    routes: RefCell<Vec<(&'static str, &'static str, &'static str)>>,
+    files: RefCell<HashMap<&'static str, Vec<PlacedFile>>>,
     calls: RefCell<Vec<Script>>,
 }
 
@@ -46,9 +55,33 @@ impl FakeRunner {
         self.set(name, vec![Answer::Json(value)]);
     }
 
+    /// Answers the scripts named `name` whose body contains `marker` from the queue `queue`.
+    fn route(&self, name: &'static str, marker: &'static str, queue: &'static str) {
+        self.routes.borrow_mut().push((name, marker, queue));
+    }
+
+    /// The queue that answers `script`.
+    fn queue_of(&self, script: &Script) -> &'static str {
+        self.routes
+            .borrow()
+            .iter()
+            .find(|(name, marker, _)| *name == script.name && script.body.contains(marker))
+            .map_or(script.name, |(_, _, queue)| queue)
+    }
+
+    /// How many scripts were answered from the queue `queue`.
+    fn count_from(&self, queue: &str) -> usize {
+        self.calls.borrow().iter().filter(|script| self.queue_of(script) == queue).count()
+    }
+
     /// Writes `text` to `path` when the script `name` runs, as the copy of `collect` would.
     fn writes(&self, name: &'static str, path: PathBuf, text: String) {
-        self.files.borrow_mut().entry(name).or_default().push((path, text));
+        self.writes_bytes(name, path, text.into_bytes());
+    }
+
+    /// Writes `bytes` to `path` when the script `name` runs: a file that need not be text.
+    fn writes_bytes(&self, name: &'static str, path: PathBuf, bytes: Vec<u8>) {
+        self.files.borrow_mut().entry(name).or_default().push((path, bytes));
     }
 
     fn count(&self, name: &str) -> usize {
@@ -73,7 +106,7 @@ impl Runner for FakeRunner {
         }
         let answer = {
             let mut answers = self.answers.borrow_mut();
-            let queue = answers.get_mut(script.name);
+            let queue = answers.get_mut(self.queue_of(script));
             match queue {
                 Some(queue) if queue.len() > 1 => queue.pop_front(),
                 Some(queue) => queue.front().cloned(),
@@ -288,8 +321,10 @@ fn ping(utc_ms: i64, elevated: bool) -> Value {
 
 fn hashes() -> Value {
     json!({
-        "host": [{ "name": "badwire-probe.exe", "sha256": "AA" }, { "name": "badwire-vmtests.exe", "sha256": "BB" }],
-        "guest": [{ "name": "badwire-probe.exe", "sha256": "aa" }, { "name": "badwire-vmtests.exe", "sha256": "BB" }],
+        "host": [{ "name": "badwire-probe.exe", "sha256": "AA" }, { "name": "badwire-vmtests.exe", "sha256": "BB" },
+            { "name": "badwire.exe", "sha256": "CC" }],
+        "guest": [{ "name": "badwire-probe.exe", "sha256": "aa" }, { "name": "badwire-vmtests.exe", "sha256": "BB" },
+            { "name": "badwire.exe", "sha256": "cc" }],
     })
 }
 
@@ -310,6 +345,7 @@ impl Bench {
         let runner = FakeRunner {
             clock: Rc::clone(&clock),
             answers: RefCell::new(HashMap::new()),
+            routes: RefCell::new(Vec::new()),
             files: RefCell::new(HashMap::new()),
             calls: RefCell::new(Vec::new()),
         };
@@ -384,7 +420,10 @@ impl Bench {
                 Answer::Json(json!({ "exists": true, "text": echo })),
             ],
         );
-        runner.json("stop", json!({ "stopped": [100] }));
+        runner.json(
+            "stop",
+            json!({ "stopped": ["badwire-vmtests.exe (100)"], "alive": [], "skipped": [] }),
+        );
         runner.json("collect", json!({ "events": 12, "files": ["results.json"] }));
         runner.writes("collect", dir.join("vm").join("results.json"), guest_results("passed"));
         let host = FakeHost {
@@ -393,6 +432,7 @@ impl Bench {
                 files: vec![
                     PathBuf::from("C:\\b\\badwire-probe.exe"),
                     PathBuf::from("C:\\b\\badwire-vmtests.exe"),
+                    PathBuf::from("C:\\b\\badwire.exe"),
                 ],
                 imports: Vec::new(),
             })),
@@ -412,7 +452,7 @@ impl Bench {
     /// A run that opened with `stale`, what `open_run` says of a `latest` it could not remove.
     fn run_with(&self, suite: Option<Suite>, filter: Option<&str>, stale: Option<&str>) -> Summary {
         let selection = catalog::select(suite, filter).unwrap();
-        let plan = Plan { suite, filter: filter.map(str::to_owned), selection };
+        let plan = Plan { suite, filter: filter.map(str::to_owned), variant: None, selection };
         run(&self.runner, &self.host, &config(), &plan, &self.dir, false, stale)
     }
 
@@ -514,6 +554,7 @@ fn the_summary_has_the_documented_keys_and_latest_points_at_the_run() {
         "schema_version",
         "suite",
         "filter",
+        "variant",
         "started_at",
         "ended_at",
         "duration_s",
@@ -538,7 +579,15 @@ fn the_summary_has_the_documented_keys_and_latest_points_at_the_run() {
     expected.sort_unstable();
     assert_eq!(sorted(&value["vm"]), expected);
     // The file itself lists the keys in the documented order.
-    assert!(text.starts_with("{\n  \"schema_version\": 1,\n  \"suite\": \"smoke\""), "{text}");
+    assert!(
+        text.starts_with(
+            "{\n  \"schema_version\": 1,\n  \"suite\": \"smoke\",\n  \"filter\": null,\n  \
+             \"variant\": null,\n  \"started_at\""
+        ),
+        "{text}"
+    );
+    // A run without --variant has the key, and it is null.
+    assert_eq!(value["variant"], Value::Null);
     assert_eq!(value["result"], "passed");
     assert_eq!(value["suite"], "smoke");
     let copied = fs::read_to_string(bench.root.join("latest").join("summary.json")).unwrap();
@@ -893,11 +942,113 @@ fn a_test_binary_that_hangs_is_stopped_at_the_suite_limit() {
     let reason = summary.reason.as_deref().unwrap();
     assert_eq!(
         reason,
-        "the process did not finish within 900 s; 1 of its processes in the VM were stopped"
+        "the process did not finish within 900 s; 1 of its processes in the VM was stopped: \
+         badwire-vmtests.exe (100)"
     );
     assert_eq!(bench.runner.count("stop"), 1);
     assert_eq!(bench.runner.count("collect"), 1);
     assert_eq!(bench.runner.count("restore"), 1, "a VM that answers is not restored");
+    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+}
+
+#[test]
+fn a_process_that_survives_the_stop_is_named_and_the_evidence_called_partial() {
+    // The test binary hangs, and one of the two processes is still there after the stop.
+    let bench = Bench::healthy();
+    bench.runner.set("poll", vec![Answer::Json(json!({ "alive": true, "exit_code": null }))]);
+    bench.runner.json(
+        "stop",
+        json!({
+            "stopped": ["badwire-vmtests.exe (100)"],
+            "alive": ["badwire-probe.exe (104)"],
+            "skipped": [],
+        }),
+    );
+    let summary = bench.smoke();
+    assert_eq!(
+        summary.reason.as_deref().unwrap(),
+        "the process did not finish within 900 s; 1 of its processes in the VM still runs \
+         after it was told to stop: badwire-probe.exe (104); 1 is gone: badwire-vmtests.exe \
+         (100); what is collected from the VM may be partial"
+    );
+    // The evidence is collected all the same, and the summary warns of it.
+    assert_eq!(bench.runner.count("collect"), 1);
+    assert_eq!(
+        summary.warnings,
+        ["badwire-probe.exe (104) still runs in the VM after it was told to stop: what is \
+          collected from the VM may be partial"]
+    );
+}
+
+#[test]
+fn the_stop_says_what_it_found() {
+    let process = |id: u32, name: &str| format!("{name} ({id})");
+    let nothing = Stopped { stopped: vec![], alive: vec![], skipped: vec![] };
+    assert_eq!(nothing.message(), "none of its processes ran in the VM any more");
+    assert_eq!(nothing.survivors(), None);
+    let both = Stopped {
+        stopped: vec![process(1, "a.exe"), process(2, "b.exe")],
+        alive: vec![],
+        skipped: vec![],
+    };
+    assert_eq!(both.message(), "2 of its processes in the VM were stopped: a.exe (1), b.exe (2)");
+    assert_eq!(both.survivors(), None);
+    let neither = Stopped {
+        stopped: vec![],
+        alive: vec![process(1, "a.exe"), String::from("process 2")],
+        skipped: vec![],
+    };
+    assert_eq!(
+        neither.message(),
+        "2 of its processes in the VM still run after they were told to stop: a.exe (1), \
+         process 2; none is gone; what is collected from the VM may be partial"
+    );
+    assert_eq!(neither.survivors().as_deref(), Some("a.exe (1), process 2"));
+}
+
+/// A process that was not told to stop, because its ID named another process by then, is not
+/// said to be stopped, and is no survivor: nothing says the listed process still runs.
+#[test]
+fn the_stop_says_which_processes_it_left_alone() {
+    let process = |id: u32, name: &str| format!("{name} ({id})");
+    let why = "just before the stop the process with that ID did not have the creation time \
+               and program path listed";
+    let only = Stopped { stopped: vec![], alive: vec![], skipped: vec![process(7, "c.exe")] };
+    assert_eq!(
+        only.message(),
+        format!(
+            "none of its processes in the VM was stopped; 1 was not told to stop, because \
+             {why}: c.exe (7)"
+        )
+    );
+    assert_eq!(only.survivors(), None);
+    let gone = Stopped {
+        stopped: vec![process(1, "a.exe")],
+        alive: vec![],
+        skipped: vec![process(7, "c.exe"), process(8, "d.exe")],
+    };
+    assert_eq!(
+        gone.message(),
+        format!(
+            "1 of its processes in the VM was stopped: a.exe (1); 2 were not told to stop, \
+             because {why}: c.exe (7), d.exe (8)"
+        )
+    );
+    assert_eq!(gone.survivors(), None);
+    let all = Stopped {
+        stopped: vec![process(1, "a.exe")],
+        alive: vec![process(2, "b.exe")],
+        skipped: vec![process(7, "c.exe")],
+    };
+    assert_eq!(
+        all.message(),
+        format!(
+            "1 of its processes in the VM still runs after it was told to stop: b.exe (2); 1 \
+             is gone: a.exe (1); 1 was not told to stop, because {why}: c.exe (7); what is \
+             collected from the VM may be partial"
+        )
+    );
+    assert_eq!(all.survivors().as_deref(), Some("b.exe (2)"));
 }
 
 #[test]
@@ -974,6 +1125,95 @@ fn a_failing_switch_part_fails_the_test() {
     );
     assert_eq!(bench.runner.count("stop"), 1, "the echo server is stopped");
     assert_eq!(step(&summary, "switch").result, StepResult::Failed);
+    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    // What the stop found is part of the step's detail, after what the part found.
+    let detail = &step(&summary, "switch").detail;
+    assert!(detail.starts_with("switch: connect: 0 of 10 attempts succeeded"), "{detail}");
+    assert!(
+        detail.ends_with("; 1 of its processes in the VM was stopped: badwire-vmtests.exe (100)"),
+        "{detail}"
+    );
+
+    // An echo server that survives the stop holds its files open: the summary warns.
+    let bench = Bench::healthy();
+    let refused = json!({
+        "attempts": 10, "succeeded": 0,
+        "failed_by_kind": { "refused": 0, "reset": 0, "timed_out": 10, "other": 0 },
+        "success_duration_ms": null,
+    });
+    *bench.host.probes.borrow_mut() =
+        vec![ProbeRun { code: Some(0), stdout: probe_document("connect", refused), error: None }]
+            .into();
+    bench.runner.json(
+        "stop",
+        json!({ "stopped": [], "alive": ["badwire-probe.exe (104)"], "skipped": [] }),
+    );
+    let summary = bench.smoke();
+    assert_eq!(step(&summary, "switch").result, StepResult::Failed);
+    assert_eq!(
+        summary.warnings,
+        ["badwire-probe.exe (104) still runs in the VM after it was told to stop: what is \
+          collected from the VM may be partial"]
+    );
+    let detail = &step(&summary, "switch").detail;
+    assert!(detail.contains("; 1 of its processes in the VM still runs after it was"), "{detail}");
+}
+
+/// The stop after a switch part that did not pass says what it found in the step's detail: a
+/// process it left alone, and a stop whose answer was an error, are named nowhere else.
+#[test]
+fn the_stop_after_a_failing_switch_part_says_what_it_found() {
+    let failing = || {
+        let bench = Bench::healthy();
+        let refused = json!({
+            "counts": { "success": 0, "refused": 0, "timed_out": 10, "reset": 0, "error": 0 },
+            "success_duration_ms": null,
+        });
+        *bench.host.probes.borrow_mut() = vec![ProbeRun {
+            code: Some(0),
+            stdout: probe_document("connect", refused),
+            error: None,
+        }]
+        .into();
+        bench
+    };
+
+    // A process the stop left alone, because its ID named another process by then.
+    let bench = failing();
+    bench.runner.json(
+        "stop",
+        json!({ "stopped": [], "alive": [], "skipped": ["badwire-probe.exe (104)"] }),
+    );
+    let summary = bench.smoke();
+    let switch = step(&summary, "switch");
+    assert_eq!(switch.result, StepResult::Failed);
+    assert!(switch.detail.starts_with("switch: connect: 0 of 10 attempts"), "{}", switch.detail);
+    assert!(
+        switch.detail.ends_with(
+            "; none of its processes in the VM was stopped; 1 was not told to stop, because \
+             just before the stop the process with that ID did not have the creation time and \
+             program path listed: badwire-probe.exe (104)"
+        ),
+        "{}",
+        switch.detail
+    );
+    // The test's own message is the part's, without the stop.
+    let message = smoke_test(&summary).message.as_deref().unwrap();
+    assert!(!message.contains("told to stop"), "{message}");
+
+    // A stop whose answer is an error: the run goes on, and the step says so.
+    let bench = failing();
+    bench.runner.set("stop", vec![Answer::Throw("Access is denied.")]);
+    let summary = bench.smoke();
+    let switch = step(&summary, "switch");
+    assert_eq!(switch.result, StepResult::Failed);
+    assert!(
+        switch.detail.contains("; stopping the processes in the VM failed: "),
+        "{}",
+        switch.detail
+    );
+    assert!(switch.detail.contains("Access is denied."), "{}", switch.detail);
+    assert!(step(&summary, "collect").result == StepResult::Ok, "the run went on");
 }
 
 #[test]
@@ -989,18 +1229,19 @@ fn an_echo_server_that_never_announces_is_an_error() {
 }
 
 #[test]
-fn a_filter_runs_only_the_selected_tests_and_reports_the_rest_skipped() {
+fn a_suite_or_a_filter_goes_to_the_guest_as_it_was_given() {
+    // The full suite, which holds a driver test, is in `driver.rs`.
     let bench = Bench::healthy();
-    let summary = bench.run(Some(Suite::Full), None);
+    let summary = bench.smoke();
     assert!(summary.passed(), "{:?}", summary.reason);
-    assert_eq!(summary.tests.len(), catalog::CATALOG.len() - 1);
-    assert_eq!(summary.tests[0].id, "T-SMOKE-1");
-    assert!(summary.tests[1..].iter().all(|test| test.result == TestResult::Skipped));
+    assert_eq!(summary.tests.len(), 1);
     let launch =
         bench.runner.calls.borrow().iter().find(|s| s.name == "launch").unwrap().body.clone();
-    assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
+    assert!(launch.contains("--suite smoke --out C:\\badwire-test\\results"), "{launch}");
     // The guest's driver guard compares the VM's ID, from the setup check, with its own.
     assert!(launch.contains(&format!("badwire-probe.exe --vm-id {VM_ID}")), "{launch}");
+    // No driver test: no WinDivert folder.
+    assert!(!launch.contains("--windivert"), "{launch}");
 
     let bench = Bench::healthy();
     let summary = bench.run(None, Some("T-SMOKE-1"));
@@ -1627,10 +1868,11 @@ fn results_that_do_not_show_an_elevated_run_fail_it() {
 
 #[test]
 fn failures_in_results_that_no_verdict_used_fail_the_run() {
-    // A second entry for a test, an ID that was not selected, a selected ID that is not
-    // implemented: none of them is a verdict, and each failure must still fail the run.
+    // A second entry for a test, an ID that was not selected: neither is a verdict, and each
+    // failure must still fail the run. A selected ID that is not implemented is in `driver.rs`,
+    // since only the full suite, which holds a driver test, selects one beside a built test.
     type Case<'a> = (Option<Suite>, &'a [(&'a str, &'a str)], &'a str);
-    let cases: [Case<'_>; 3] = [
+    let cases: [Case<'_>; 2] = [
         (
             Some(Suite::Smoke),
             &[("T-SMOKE-1", "passed"), ("T-SMOKE-1", "failed")],
@@ -1640,11 +1882,6 @@ fn failures_in_results_that_no_verdict_used_fail_the_run() {
             Some(Suite::Smoke),
             &[("T-SMOKE-1", "passed"), ("T-DRV-1", "error")],
             "T-DRV-1 error (not selected)",
-        ),
-        (
-            Some(Suite::Full),
-            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "failed")],
-            "T-DRV-1 failed (not implemented yet, so reported skipped)",
         ),
     ];
     for (suite, entries, expected) in cases {
