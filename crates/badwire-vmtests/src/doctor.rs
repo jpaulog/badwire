@@ -7,19 +7,22 @@
 //! never from the exit code of the process. A report is **clean** when all of this holds:
 //!
 //! - it is the document of `schema_version` 1 of `badwire doctor`, with each of the six checks
-//!   exactly once, and its verdict is the one its checks give;
+//!   exactly once and no other check, and its verdict is the one its checks give;
 //! - no check is `fail`, `error` or `skipped`: a check that could not run, or did not, has not
 //!   shown that the machine is clean;
 //! - only `code_integrity_events` is a `warning`, which it is for an audited load (event 3076)
-//!   that names WinDivert: the driver loaded, so the test does not fail for it, and the
-//!   warning is passed on. A blocked load (event 3077) is `fail`, and so not clean;
+//!   that names WinDivert, and for a read that stopped at its limit of events without finding
+//!   one that names WinDivert: the driver loaded, or nothing was found in what was read, so
+//!   the test does not fail for it, and the warning is passed on. A blocked load (event 3077)
+//!   is `fail`, and so not clean;
 //! - the loaded driver is what the moment asks. Before and after: no service named
 //!   `WinDivert` exists (`state` is `not_installed`) and nothing was opened. During: the
 //!   service runs, a handle was opened and closed, and the driver reports version 2.2.
 //!
 //! The mode of the Windows Driver Policy never decides: `enforcement`, `evaluation` and `none`
 //! are all `ok` in doctor. A mode that could not be read is `error` or `skipped`, and so not
-//! clean.
+//! clean; and a `driver_policy` check that names any other mode, or none, is not clean either,
+//! whatever its status.
 
 use std::fmt;
 
@@ -60,6 +63,13 @@ impl Moment {
         }
     }
 }
+
+/// The modes of the Windows Driver Policy that a clean report may name (`details.mode` of
+/// `driver_policy`).
+pub const POLICY_MODES: [&str; 3] = ["enforcement", "evaluation", "none"];
+
+/// [`POLICY_MODES`] as a message lists them.
+const POLICY_MODES_SHOWN: &str = "enforcement, evaluation and none";
 
 /// What a clean report said.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +130,13 @@ pub fn judge(text: &str, moment: Moment) -> Result<Clean, NotClean> {
             1 => {}
             0 => problems.push(format!("the check {id} is missing")),
             count => problems.push(format!("the check {id} is listed {count} times")),
+        }
+    }
+    // A check this rule does not know has not been judged by it, whatever its status.
+    for check in &report.checks {
+        if !CHECK_IDS.contains(&check.id.as_str()) {
+            problems
+                .push(format!("the check {} is none of the checks this harness knows", check.id));
         }
     }
     if Verdict::of(&report.checks) != report.verdict {
@@ -185,13 +202,22 @@ pub fn judge(text: &str, moment: Moment) -> Result<Clean, NotClean> {
             }
         }
     }
+    // The mode never decides, but it must be one the rule knows: `unknown`, a mode of a later
+    // doctor, or no mode at all is not a report this rule can call clean.
+    let mut mode = "not reported";
+    if let Some(policy) = report.check(DRIVER_POLICY) {
+        let reported = &policy.details["mode"];
+        match reported.as_str().filter(|mode| POLICY_MODES.contains(mode)) {
+            Some(known) => mode = known,
+            None => problems.push(format!(
+                "{DRIVER_POLICY} reports the mode {reported}, which is none of {}",
+                POLICY_MODES_SHOWN
+            )),
+        }
+    }
     if !problems.is_empty() {
         return Err(NotClean { problems });
     }
-    let mode = report
-        .check(DRIVER_POLICY)
-        .and_then(|check| check.details["mode"].as_str())
-        .unwrap_or("not reported");
     Ok(Clean {
         summary: format!(
             "doctor is clean {} (Windows Driver Policy mode: {mode}; {driver}{})",
@@ -373,6 +399,69 @@ mod tests {
         let mut other = report(not_installed());
         other.command = String::from("status");
         assert!(judge(&text(&other), Moment::Before).is_err());
+    }
+
+    #[test]
+    fn a_check_that_is_none_of_the_six_is_not_clean() {
+        // A seventh check, `ok`: this rule does not know what it checked, so it does not take
+        // the report as clean.
+        let mut more = report(not_installed());
+        more.checks.push(Check::new("service", Status::Ok, "fine", json!({})));
+        assert_eq!(more.verdict, Verdict::Ok);
+        let problems = judge(&text(&more), Moment::Before).unwrap_err().problems;
+        assert_eq!(problems, ["the check service is none of the checks this harness knows"]);
+        // In the place of a known one: that one is missing, and the other is unknown.
+        let mut renamed = report(not_installed());
+        renamed.checks[1].id = String::from("Architecture");
+        let problems = judge(&text(&renamed), Moment::After).unwrap_err().problems;
+        assert_eq!(
+            problems,
+            [
+                "the check architecture is missing",
+                "the check Architecture is none of the checks this harness knows",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_policy_mode_that_is_none_of_the_three_is_not_clean() {
+        for mode in [json!("enforcement"), json!("evaluation"), json!("none")] {
+            let mut known = report(not_installed());
+            known.checks[4].details = json!({ "mode": mode });
+            let clean = judge(&text(&known), Moment::Before).unwrap();
+            assert!(
+                clean.summary.contains(&format!("mode: {}", mode.as_str().unwrap())),
+                "{}",
+                clean.summary
+            );
+        }
+        // `ok` with another mode, or with none: the report does not say what the rule reads.
+        for (details, shown) in [
+            (json!({ "mode": "unknown" }), "\"unknown\""),
+            (json!({ "mode": "audit" }), "\"audit\""),
+            (json!({ "mode": "Evaluation" }), "\"Evaluation\""),
+            (json!({ "mode": null }), "null"),
+            (json!({ "mode": 1 }), "1"),
+            (json!({}), "null"),
+        ] {
+            let mut odd = report(not_installed());
+            odd.checks[4].details = details.clone();
+            for moment in [Moment::Before, Moment::After] {
+                let problems = judge(&text(&odd), moment).unwrap_err().problems;
+                assert_eq!(
+                    problems,
+                    [format!(
+                        "driver_policy reports the mode {shown}, which is none of enforcement, \
+                         evaluation and none"
+                    )],
+                    "{details}"
+                );
+            }
+        }
+        // The same while the handle is open.
+        let mut odd = report(running(2, 2));
+        odd.checks[4].details = json!({ "mode": "unknown" });
+        assert!(judge(&text(&odd), Moment::During).is_err());
     }
 
     #[test]

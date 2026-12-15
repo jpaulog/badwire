@@ -1500,7 +1500,8 @@ Each is written into the spec (sections 2, 3, 7 and 12) and listed here for the 
    VM with its files.
 10. **Events are matched on the data fields, any of them, without regard to case**, among the
     newest 512 events with ID 3076 or 3077. The details say when 512 were read (`truncated`),
-    since older events may then exist. An event from an earlier load of another WinDivert
+    since older events may then exist; such a read that found nothing is a `warning`, not
+    `ok` (seventh part). An event from an earlier load of another WinDivert
     copy on the same machine counts too: doctor cannot tell whose load it was.
 
 ### The guest-only guard and the new copy
@@ -1884,3 +1885,44 @@ too is open; the task named the doctor crate.
 `badwire-vmtests` (`drv::sc_exe`, crate-private), with its test, and calls the doctor
 crate's bounded program runner. That runner, `command::run`, still starts whatever absolute
 path it is given; it is how every helper works, and it is not specific to services.
+
+### A read of the event log that stopped at its limit is not silently clean
+
+`code_integrity_events` reads the newest 512 events with ID 3076 or 3077. When the log held
+512 or more of them and none of those read named WinDivert, the check was `ok` with
+`truncated: true` in its details, and the "clean" rule did not look at that field: an older
+3077 that names WinDivert could be missed without a word.
+
+Now such a read is a `warning`, and its message says that older events were not read and
+that one of them may name WinDivert. The rule of T-DRV-1 already lets this one check be a
+warning and passes its message on to `warnings` in `summary.json` (or to the evidence, for
+the report taken during the test), so a run on such a VM still passes and says so. When an
+audited or a blocked event was found among the 512, the status is as before (`warning`,
+`fail`) and the message also says that the read stopped at its limit.
+
+The query already selected only the two IDs before the limit applied: the script hands the
+XPath `*[System[(EventID=3076 or EventID=3077)]]` to the event log reader and counts what
+that reader returns, so the 512 are events of these IDs only, and other Code Integrity
+events do not use up the limit. A test asserts that text of the script. Section 7's table
+row and section 12's clean rules say both.
+
+Open: 512 is a number picked for this task. A machine in evaluation mode with a noisy audit
+policy could hold more than 512 such events, and every doctor run there then warns. Paging
+through the whole log, or reading only since the last boot, would end that; neither is
+built.
+
+### The "clean" rule refuses a check or a policy mode it does not know
+
+`judge` took a report as clean when it held the six checks, each `ok`, whatever else it
+held. Two gaps are closed:
+
+- A check whose ID is none of the six is not clean ("the check ... is none of the checks
+  this harness knows"), whatever its status. A later doctor with a seventh check then needs
+  a rule that knows it, instead of passing unread.
+- `driver_policy` must name one of the modes `enforcement`, `evaluation` and `none` in
+  `details.mode`. Any other value, `unknown` included, and no value, is not clean, whatever
+  the check's status. Doctor itself reports `unknown` only with the status `error`, so this
+  changes nothing for its own reports; it keeps a report from another writer, or from a
+  later doctor, from being read as clean.
+
+Both have tests, and section 12's clean rules list them.

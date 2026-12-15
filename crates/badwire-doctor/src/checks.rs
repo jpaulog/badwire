@@ -936,8 +936,13 @@ fn code_integrity_events<H: Host>(host: &mut H, elevated: Option<bool>) -> Check
         "blocked": blocked,
         "events": listed,
     });
+    // The query selects the two IDs before the limit applies, so the limit counts only such
+    // events. A read that reached it did not see the older ones.
     let older = if truncated {
-        format!("; only the newest {EVENT_LIMIT} events were read, and older ones may exist")
+        format!(
+            "; the read stopped at its limit of {EVENT_LIMIT} events, and older events were not \
+             read"
+        )
     } else {
         String::new()
     };
@@ -961,12 +966,24 @@ fn code_integrity_events<H: Host>(host: &mut H, elevated: Option<bool>) -> Check
                 naming.first().map_or("?", |event| event.time.as_str())
             ),
         )
+    } else if truncated {
+        // Nothing found is not shown for the part of the log that was not read: an older
+        // event, a blocked load included, may name WinDivert.
+        (
+            Status::Warning,
+            format!(
+                "no Code Integrity event {EVENT_AUDITED} or {EVENT_BLOCKED} among the newest \
+                 {EVENT_LIMIT} in {CODE_INTEGRITY_LOG} names WinDivert, but the read stopped at \
+                 its limit of {EVENT_LIMIT} events: older events were not read, and one of them \
+                 may name WinDivert"
+            ),
+        )
     } else {
         (
             Status::Ok,
             format!(
                 "no Code Integrity event {EVENT_AUDITED} or {EVENT_BLOCKED} names WinDivert \
-                 ({read_count} such event(s) read from {CODE_INTEGRITY_LOG}){older}"
+                 ({read_count} such event(s) read from {CODE_INTEGRITY_LOG})"
             ),
         )
     };

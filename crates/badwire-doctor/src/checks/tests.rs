@@ -757,6 +757,67 @@ fn events_that_name_windivert_are_listed_with_time_and_id() {
     assert_eq!(report.verdict.exit_code(), 0);
 }
 
+/// `count` events 3076 of a file that is not WinDivert's.
+fn other_events(count: u32) -> Vec<Value> {
+    (0..count).map(|_| event(3076, "C:\\x\\other.sys")).collect()
+}
+
+#[test]
+fn a_read_that_hit_its_limit_and_found_nothing_is_a_warning() {
+    // As many events as the limit, none of WinDivert: older events were not read, and one of
+    // them may be a blocked WinDivert load. That is not "nothing found".
+    let events = events_json(&other_events(EVENT_LIMIT));
+    let report = run(&mut Fake { events, ..Fake::healthy() });
+    let check = report.check(CODE_INTEGRITY_EVENTS).unwrap();
+    assert_eq!(check.status, Status::Warning, "{}", check.message);
+    assert_eq!(
+        check.message,
+        format!(
+            "no Code Integrity event 3076 or 3077 among the newest {EVENT_LIMIT} in \
+             {CODE_INTEGRITY_LOG} names WinDivert, but the read stopped at its limit of \
+             {EVENT_LIMIT} events: older events were not read, and one of them may name \
+             WinDivert"
+        )
+    );
+    assert_eq!(check.details["truncated"], true);
+    assert_eq!(check.details["events_read"], EVENT_LIMIT);
+    assert_eq!(check.details["limit"], EVENT_LIMIT);
+    assert_eq!(check.details["events"], json!([]));
+    assert_eq!(report.verdict, Verdict::Warning);
+    assert_eq!(report.verdict.exit_code(), 0);
+
+    // One event fewer: the log was read to its end, and nothing names WinDivert.
+    let events = events_json(&other_events(EVENT_LIMIT - 1));
+    let report = run(&mut Fake { events, ..Fake::healthy() });
+    let check = report.check(CODE_INTEGRITY_EVENTS).unwrap();
+    assert_eq!(check.status, Status::Ok, "{}", check.message);
+    assert_eq!(check.details["truncated"], false);
+    assert!(!check.message.contains("older"), "{}", check.message);
+    assert_eq!(report.verdict, Verdict::Ok);
+}
+
+#[test]
+fn a_read_that_hit_its_limit_says_so_whatever_it_found() {
+    // An audited load among them stays a warning, a blocked one a failure; both say that
+    // older events were not read.
+    for (id, status) in [(EVENT_AUDITED, Status::Warning), (EVENT_BLOCKED, Status::Fail)] {
+        let mut entries = other_events(EVENT_LIMIT - 1);
+        entries.push(event(id, "C:\\x\\WinDivert64.sys"));
+        let report = run(&mut Fake { events: events_json(&entries), ..Fake::healthy() });
+        let check = report.check(CODE_INTEGRITY_EVENTS).unwrap();
+        assert_eq!(check.status, status, "{}", check.message);
+        assert_eq!(check.details["truncated"], true);
+        assert!(
+            check.message.ends_with(&format!(
+                "; the read stopped at its limit of {EVENT_LIMIT} events, and older events \
+                 were not read"
+            )),
+            "{}",
+            check.message
+        );
+    }
+}
+
 #[test]
 fn a_blocked_windivert_file_fails() {
     let entries = [event(3077, "C:\\x\\WinDivert64.sys"), event(3076, "C:\\x\\windivert.dll")];
@@ -817,17 +878,6 @@ fn a_log_that_could_not_be_read_never_looks_like_no_events() {
     let check = report.check(CODE_INTEGRITY_EVENTS).unwrap();
     assert_eq!(check.status, Status::Skipped);
     assert!(check.message.contains("Administrator rights"), "{}", check.message);
-}
-
-#[test]
-fn reaching_the_limit_of_events_read_is_said() {
-    let entries: Vec<Value> = (0..EVENT_LIMIT).map(|_| event(3076, "C:\\x\\other.sys")).collect();
-    let report = run(&mut Fake { events: events_json(&entries), ..Fake::healthy() });
-    let check = report.check(CODE_INTEGRITY_EVENTS).unwrap();
-    assert_eq!(check.status, Status::Ok);
-    assert_eq!(check.details["truncated"], true);
-    assert_eq!(check.details["limit"], EVENT_LIMIT);
-    assert!(check.message.contains("older ones may exist"), "{}", check.message);
 }
 
 #[test]
