@@ -726,19 +726,24 @@ Run twice while the user was still setting the VM up; both runs only read.
   Server` ok (`sshd` running, start type Automatic), `Default Switch` ok (adapter `Network
   Adapter`), PowerShell Direct answered with Windows build 26300.
 
-### Real runs (14 December 2026)
+### Real runs (14 and 15 December 2026)
 
-**Not yet run on the VM:** the changes made after 972425b (the driver guard refusing at once
-when a key cannot be read, the output grace and the kill and reader-thread handling of
-`command.rs`, and the guard test's new rules, a host-side test that changes no action script)
-have passed the tier 1 tests only. The owner's agent runs the smoke suite after these commits.
+The smoke suite (`cargo xtask vm-test --suite smoke`) has passed eleven times against the real
+VM (two at 74b39d5, one at da4485d, two at 25d7a14, two at 8a52d2d, two at 972425b, two at
+229c563), and refused once, as intended, with the VM off. No file in a run folder records the
+commit; each commit is as the owner's agent reported it.
 
-The smoke suite (`cargo xtask vm-test --suite smoke`) has passed nine times against the real
-VM (two at 74b39d5, one at da4485d, two at 25d7a14, two at 8a52d2d, two at 972425b), and refused once, as
-intended, with the VM off. The VM: Windows build 26300, 16 virtual processors and dynamic
+- **Eleventh and twelfth runs**, at commit 229c563, the branch's final code (the driver guard
+  refusing at once when a key cannot be read, and `command.rs`'s output grace and bounded
+  waits), back to back with nothing in between: `2026-12-15T00-20-23Z` passed in 104 s and
+  `2026-12-15T00-22-08Z` in 99 s; T-SMOKE-1 in 52.8 s and 55.8 s; guest clock 2 ms and -2 ms
+  (at most 14 ms and 15 ms with the round trip); `"elevated": true` both times, so `whoami.exe`
+  still answers through the changed runner; and both `vm/vmtests.stderr.txt` read "inside the
+  test VM: HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters answered and its
+  VirtualMachineId matched --vm-id". This meets "passes twice in a row" at the final code. The VM: Windows build 26300, 16 virtual processors and dynamic
 memory on, hence two setup warnings.
 
-- **Ninth and tenth runs**, at commit 972425b, the last code that ran on the VM: the driver
+- **Ninth and tenth runs**, at commit 972425b: the driver
   guard pinned to the VM's ID, the registry read through `winreg`, `--vm-id`, the new
   guard-test rules, the `junit.xml` removal. The commit is as the owner's agent reported it; no
   file in a run folder records the commit. Back to back with nothing in between:
@@ -832,9 +837,9 @@ reading and `latest` are as stated in their bullets:
   results folder at `vm/` and not at `vm/results/`.
 - **`latest`** was created as a junction on the first three runs, as they reported; after the
   last run at 25d7a14 it was a junction to `2026-12-14T22-35-15Z` (read afterwards with
-  `Get-Item`). After the tenth run, the last so far, it is a junction to
-  `2026-12-14T23-53-40Z`, that run's folder (read with `dir /AL` when these findings were last
-  revised). Whether the runs in between made a junction or a copy is not recorded on disk.
+  `Get-Item`). After the tenth run it was a junction to `2026-12-14T23-53-40Z`, and
+  after the twelfth, the last so far, to `2026-12-15T00-22-08Z`, that run's folder (read with
+  `dir /AL` each time). Whether the runs in between made a junction or a copy is not recorded on disk.
 
 ### Still unverified after the real runs
 
