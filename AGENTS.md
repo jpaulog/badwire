@@ -72,6 +72,10 @@ cargo xtask vm-test --filter <test-id>
   restores nothing unless it passes. The VM name, addresses and credential name come from
   `xtask.toml`, or from the file `--config` names. The suite needs Hyper-V Administrators on the
   host.
+- A run that selects a test that loads a driver needs the zipped WinDivert archive that
+  `xtask.toml` names under `[windivert]`. Its SHA-256 is pinned there, it is never unpacked on
+  the host, and without it the run is refused before the VM is touched. Such a run ends with a
+  second restore of the checkpoint (§12).
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last run that finished. There
   is no `latest` during a run or after an interrupted one, and a `latest is STALE` warning means
   it shows another run (§12). Failures exit non-zero.
