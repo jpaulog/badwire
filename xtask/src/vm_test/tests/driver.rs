@@ -2103,6 +2103,43 @@ fn a_variant_run_passes_only_when_the_test_verified_the_release_that_was_asked_f
     let summary = run_variant(&bench);
     let message = t_drv_1(&summary).message.clone().unwrap();
     assert!(message.contains("verified the files as x [2J, not as"), "{message}");
+
+    // Nor at any length: the evidence may be large, and the message goes into summary.json.
+    let bench = variant_bench();
+    variant_collects(
+        &bench,
+        variant_results("passed", VARIANT_PASSED),
+        Some(variant_evidence_file(json!("y".repeat(5000)))),
+    );
+    let summary = run_variant(&bench);
+    let message = t_drv_1(&summary).message.clone().unwrap();
+    let shown = format!("verified the files as {}..., not as", "y".repeat(77));
+    assert!(message.contains(&shown), "{message}");
+}
+
+#[test]
+fn evidence_of_a_variant_run_that_is_too_large_or_no_text_is_an_error() {
+    let limit = 16 * 1024 * 1024;
+    let cases: [(Vec<u8>, String); 2] = [
+        (vec![b' '; limit + 1], format!("(it is {} bytes, more than {limit})", limit + 1)),
+        (vec![b'{', 0xff, b'}'], String::from("UTF-8")),
+    ];
+    for (evidence, expected) in cases {
+        let bench = variant_bench();
+        variant_collects(&bench, variant_results("passed", VARIANT_PASSED), None);
+        let path = bench.dir.join("vm").join("T-DRV-1").join("evidence.json");
+        bench.runner.writes_bytes("collect", path, evidence);
+        let summary = run_variant(&bench);
+        assert!(!summary.passed(), "{expected}");
+        let test = t_drv_1(&summary);
+        assert_eq!(test.result, TestResult::Error, "{expected}");
+        let message = test.message.as_deref().unwrap();
+        assert!(
+            message.contains("vm/T-DRV-1/evidence.json could not be read ("),
+            "{expected}: {message}"
+        );
+        assert!(message.contains(&expected), "{expected}: {message}");
+    }
 }
 
 #[test]

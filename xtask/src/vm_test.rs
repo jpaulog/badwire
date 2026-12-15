@@ -387,7 +387,7 @@ pub(crate) fn variant_verdict(
         Ok(VariantEvidence { release: Some(release), .. }) => format!(
             "the test verified the files as {}, not as {expected}, the release of the variant \
              {name} that was asked for ({file})",
-            scrub(&release)
+            scrub_short(&release, RELEASE_SHOWN)
         ),
         Ok(VariantEvidence { release: None, .. }) if report.result != TestResult::Passed => {
             return report;
@@ -427,6 +427,22 @@ pub(crate) fn mark_variant(name: &str, report: &mut TestReport) {
     } else {
         format!("{}{name}: {message}", drv::VARIANT_PREFIX)
     });
+}
+
+/// How much of the release name from the guest's evidence a message shows. The longest name
+/// `badwire-divert` knows has 21 characters; the evidence file may hold up to
+/// [`RESULTS_LIMIT`] bytes, and the message goes whole into `summary.json` and `junit.xml`.
+const RELEASE_SHOWN: usize = 80;
+
+/// [`scrub`] of `text`, cut to `limit` characters when it has more: the last three are then
+/// `...`.
+fn scrub_short(text: &str, limit: usize) -> String {
+    let clean = scrub(text);
+    if clean.chars().count() > limit {
+        format!("{}...", clean.chars().take(limit.saturating_sub(3)).collect::<String>())
+    } else {
+        clean
+    }
 }
 
 /// The warning every variant run carries in `summary.json` and on the screen.
@@ -2168,7 +2184,12 @@ impl Run<'_> {
     /// as far as a variant run's verdict needs it, or says why it cannot be read.
     fn read_variant_evidence(&self) -> Result<VariantEvidence, String> {
         let path = self.dir.join("vm").join(drv::ID).join(drv::EVIDENCE_FILE);
-        let size = fs::metadata(&path).map_err(|_| String::from("there is no such file"))?.len();
+        let size = fs::metadata(&path)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => String::from("there is no such file"),
+                _ => error.to_string(),
+            })?
+            .len();
         if size > RESULTS_LIMIT {
             return Err(format!("it is {size} bytes, more than {RESULTS_LIMIT}"));
         }
@@ -2618,14 +2639,7 @@ pub(crate) fn render(summary: &Summary, dir: &Path, latest: &str) -> String {
         // The build number is the guest's own answer.
         scrub(summary.windows_build.as_deref().unwrap_or("unknown")),
     );
-    let short = |text: &str| -> String {
-        let clean = scrub(text);
-        if clean.chars().count() > 160 {
-            format!("{}...", clean.chars().take(157).collect::<String>())
-        } else {
-            clean
-        }
-    };
+    let short = |text: &str| scrub_short(text, 160);
     for step in &summary.steps {
         let label = match step.result {
             StepResult::Ok => "ok",
