@@ -11,6 +11,15 @@ downloaded, and it alone ("Provenance of the downloaded archive" below). The oth
 not. No archive has been unpacked to disk anywhere, still no driver has been loaded, and still
 neither script has run. Everything else in this file is as it was on 14 December.
 
+Second update of 15 December 2026 (task M0-09): the paragraph above was true when written.
+Since then `cargo xtask vm-test --filter T-DRV-1` has run in the test VM three times, with
+that one archive, which the harness unpacks in the guest only; `policy-report.ps1` ran as
+two steps of each run. `run-matrix.ps1` has not run, the other four archives have not been
+downloaded, and nothing has run on the host. What the runs showed is not written in this
+file, and the table below is unchanged: what of a driver run may be committed is conflict 8
+below, the owner's call, which has not been made. See the tenth part of
+`docs/findings/vm-harness.md`.
+
 ## What was built
 
 `spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task

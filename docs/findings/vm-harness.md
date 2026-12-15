@@ -1357,7 +1357,8 @@ runs doctor's checks on the real machine; all of the above applies to it too.
 ## Fourth part: `badwire doctor`, and doctor in a run with a driver test (task M0-09, second slice)
 
 Nothing in this part has run in the VM, against WinDivert or with Administrator rights. It
-says what was built, how, and what is unverified; it holds no result of a run.
+says what was built, how, and what is unverified; it holds no result of a run. (True when
+written. T-DRV-1 has run since: tenth part.)
 
 ### What was built
 
@@ -1557,7 +1558,8 @@ local copy is inside the guest.
 
 ## Fifth part: what the Rust review of the first slice changed (commits `e9ae4c2..a40afef`)
 
-Six points, each its own commit. Nothing here has run in the VM.
+Six points, each its own commit. Nothing here has run in the VM. (True when written. T-DRV-1
+has run since: tenth part.)
 
 ### The verified files stay open until the library and the driver are loaded
 
@@ -1691,7 +1693,8 @@ with its error silenced it says nothing when it could not end one.
 
 Now the guest's part of the script lists the processes (ID, name, creation time), tells each
 to stop, and then looks for each again by its ID and its creation time, every 200 ms for at
-most 5 s. Its answer has two lists, `stopped` and `alive`, each of strings such as
+most 5 s. Its answer has two lists (three since the eighth part, which added `skipped`),
+`stopped` and `alive`, each of strings such as
 `badwire-probe.exe (104)`: lists of strings are what the answers of `collect` and `payload`
 already bring across PowerShell Direct, and a list of objects inside an answer has not
 crossed it in any run. All of it is still inside the one guest script block, so the guard test covers it; `Start-Sleep`
@@ -1712,7 +1715,9 @@ reported under `stopped` and is gone; a third call finds nothing. The answer is 
 a pass through PowerShell's serializer and back at depth 1. The script matches
 processes by the folder of their program, so nothing else on the host is in its reach.
 
-Not changed: a process is told to stop by its ID, a moment after the listing. In the guest a
+Not changed (in this part; the seventh part changed it, "The stop script checks each process
+again right before it stops it"): a process is told to stop by its ID, a moment after the
+listing. In the guest a
 reused ID in that moment would stop another process of a VM that is restored before the next
 run anyway; the look afterwards compares the creation time, so such a process is not then
 reported as one of the harness's.
@@ -1769,7 +1774,8 @@ Not changed, and for the owner:
   typed errors. The `Host` trait of `badwire-doctor`, `Report::json` and the host helpers
   returned `String` problems. They now return typed errors.
 - **The fourth "Done when" item** (`vm-test --filter T-DRV-1` passes) is open: nothing of the
-  second slice or of the review fixes has run in the VM.
+  second slice or of the review fixes has run in the VM. (True when written. The test has
+  run since: tenth part.)
 
 ### Needs human review (`AGENTS.md`), second slice and review fixes
 
@@ -1794,7 +1800,8 @@ Not changed, and for the owner:
   needed; the sentence in section 2 that allows it is new in this task and is the owner's
   to accept or reword. Since the seventh part it says what exists now (one SNIFF handle to
   read the version) and points at section 3 for doctor's Reflect handle, which is not built.
-- **Section 10.** Not touched; the install-directory control still points at section 3.
+- **Section 10.** Not touched in this part; the install-directory control still points at
+  section 3. (The branch edited that bullet in the third part: tenth part.)
 
 ## Seventh part: corrections asked by the owner's coordinator
 
@@ -1972,7 +1979,8 @@ another guarded function added to that function is a lint error.
 Section 12, step 1 of T-DRV-1, checks `--badwire` first and the service second. The code
 looked at the service first, and so ran `sc.exe query` and read the registry in a run that
 could not go on, and then looked for the service again at the end. It now follows the spec:
-without `--badwire`, or with a relative path, the test is an error at once, the service is
+without `--badwire`, or with a relative path (since the ninth part: with anything but a drive
+path), the test is an error at once, the service is
 not looked at, and step 5 does not run, since nothing was loaded. The evidence then holds
 neither `before` nor `cleanup`. A missing `--windivert` is still found after step 1, as
 before; step 5 then still looks for a service and finds none.
@@ -2199,11 +2207,13 @@ Needs human review (`AGENTS.md`), added in this round:
   `doctor-before` that fails ending the run; the guest's `stop` script, which reads each
   process again before it stops it and refuses a folder argument that is no folder (its
   answer had the same fields as before then; the eighth part adds one).
-- **Section 10** was not touched.
+- **Section 10** was not touched in this part. (The branch edited it in the third part:
+  tenth part.)
 
 ## Eighth part: what the Rust review of `9c53fc8..2a85293` changed
 
-Five points. Nothing in this part has run in the VM.
+Five points. Nothing in this part has run in the VM. (True when written. T-DRV-1 has run
+since: tenth part.)
 
 ### `verify` looks at every folder on the path
 
@@ -2539,3 +2549,78 @@ Open points:
   reason and goes on to the collection. Processes may still run then, and no warning says
   that what is collected may be partial: that warning is made only from an answer that
   could be read.
+
+## Tenth part: where the record stands after the runs
+
+This part corrects the record; it changes no behaviour and holds no result of a run.
+
+### T-DRV-1 has run in the VM
+
+- Since the fourth to eighth parts were written, `cargo xtask vm-test --filter T-DRV-1` has
+  run in the test VM three times on 15 December 2026, at the commits `a40afef`, `2a85293` and
+  `f96af45`, each time with the one downloaded archive and each time ending with the second
+  restore of `clean`. `cargo xtask vm-test --suite smoke` ran once at `a227017`. The read-only
+  policy report ran as the `policy-before` and `policy-after` steps of the three driver runs.
+- So the sentences of those parts that say nothing has run in the VM, that no driver has been
+  loaded, and that the fourth "Done when" item is open describe the time they were written.
+  Each now points here.
+- **What the runs showed is not written in this file.** `AGENTS.md` says never to commit probe
+  results, and whether a summary of a driver run may be recorded in `docs/findings/` is
+  conflict 8 of `driver-policy.md`, the owner's call, which has not been made. Until it is,
+  the lists of "unverified until the VM run" items in the fourth to ninth parts are left as
+  they were written, although the runs exercised several of them. The run folders are under
+  `target/vm-results/` on the machine that ran them, and the pull request says how the runs
+  ended.
+- The two commits after `f96af45` (`ede04b8`, `a227017`) change test modules, the detail text
+  of the `switch` step and this file. The smoke run at `a227017` goes through that step.
+- Still never reached by any run: every failure path. Among them the stop script's answer
+  across PowerShell Direct, a `doctor-before` that is not clean, the removal's late look and
+  an open with `NO_INSTALL` that is not refused.
+
+### Statements of earlier parts that later parts changed
+
+Each is now marked where it stands:
+
+- Fifth part, "Its answer has two lists": a third list, `skipped`, came in the eighth part.
+- Fifth part, "Not changed: a process is told to stop by its ID": the seventh part made the
+  script read each process again right before it stops it.
+- Seventh part, "or with a relative path": the ninth part replaced the rule with the drive
+  path (a letter, a colon and a backslash).
+- Sixth and seventh parts, "Section 10 was not touched": true of those parts only. The branch
+  edited section 10's Install-directory bullet in the third part.
+
+### Corrections to the spec made with this part
+
+- **Section 2, `badwire-doctor` row.** It said the one `sc.exe` call the crate "makes or
+  offers" is the query. The crate's runner of `System32` programs is public and takes any
+  arguments, and `badwire-vmtests` runs `sc.exe stop` and `delete` through it, so
+  `badwire.exe` links a function that could run them, though nothing in doctor calls it so.
+  The row now says what the crate itself calls and what the runner is. Making the runner
+  refuse `sc.exe` arguments other than `query`, or moving it out of the crate `badwire.exe`
+  links, is an open point for the owner.
+- **Section 3.** It cited section 10 for "the folders on the path must be writable by
+  Administrators only". Section 10 says that of `%ProgramFiles%\badwire` only. Section 3 now
+  says so, and that the folders above rest on Windows defaults and on no check of badwire.
+  Whether section 10 should state a rule for the whole path is the owner's call.
+
+### `AGENTS.md`
+
+The bullet this branch added to the VM-suite section now also says that a run with a driver
+test takes a doctor report before and after the tests and stops before any test when the
+first is not clean. Every edit of `AGENTS.md` is for the owner's review.
+
+### Needs human review, ninth part and this one
+
+The ninth part had no list of its own:
+
+- `badwire_doctor::host::command::run` removes `PSModulePath` from the environment of every
+  program it starts, not only of Windows PowerShell; `xtask`'s `powershell_command` does the
+  same for the harness. Section 7 and section 12 each gained a sentence for it.
+- The `--badwire` flag of `badwire-vmtests` is narrower: a drive path only; UNC, `\\?\` and
+  slash-written paths, which it took before, are refused (section 12, T-DRV-1 step 1).
+- **Section 10, Install directory** (edited in the third part, listed there): the library
+  passes on its SHA-256 pin where the bullet used to say "hash and signature checks". It is
+  section 10 text, so it is listed again here, with the two spec corrections above.
+- The `AGENTS.md` bullet above.
+- Still open for the owner from earlier parts: whether `badwire doctor` may run on a
+  development host, and what of a driver run may be committed (conflict 8).

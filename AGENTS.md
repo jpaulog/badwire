@@ -74,8 +74,9 @@ cargo xtask vm-test --filter <test-id>
   host.
 - A run that selects a test that loads a driver needs the zipped WinDivert archive that
   `xtask.toml` names under `[windivert]`. Its SHA-256 is pinned there, it is never unpacked on
-  the host, and without it the run is refused before the VM is touched. Such a run ends with a
-  second restore of the checkpoint (§12).
+  the host, and without it the run is refused before the VM is touched. Such a run takes a
+  `badwire doctor` report before and after the tests, stops before any test when the first is
+  not clean, and ends with a second restore of the checkpoint (§12).
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last run that finished. There
   is no `latest` during a run or after an interrupted one, and a `latest is STALE` warning means
   it shows another run (§12). Failures exit non-zero.
