@@ -1,8 +1,10 @@
 # Hosted CI: does the driver load on a GitHub-hosted Windows runner? (task M0-10)
 
-**Status: the workflow has NOT been run.** Step 1 of task M0-10 (the workflow) is built. Step 2
-(running it and recording the outcome) and step 3 (a job on every push) are not done. The result
-table below is empty. Nothing in this file is a result.
+**Status on 15 December 2026: run once; the driver loaded.** Step 1 of task M0-10 (the
+workflow) is built and step 2 (one run, recorded under "Result") is done. Step 3 (a job on
+every push) is not done: it conflicts with what exists and is the owner's decision ("Conflicts
+and open questions", 1 and 2). The owner approved the one run; the session that coordinates the
+M0 tasks started it and read its artefact. The artefact's JSON files are not committed.
 
 ## What was built
 
@@ -83,7 +85,40 @@ not committed: this file records the outcome in words and numbers only.
 
 | Date | Runner image | Windows build | Policy mode | Driver loaded | Error code | Run |
 |---|---|---|---|---|---|---|
-| | | | | | | |
+| 2026-12-15 | `win25-vs2026` 20261207.335.1 (`windows-latest`) | 26100.33828, Windows Server 2025 Datacenter 24H2 | evaluation, before and after | yes: verdict `driver_loaded`, probe exit 0, `outcome` `opened`, driver version 2.2 | none | run 49672650911, attempt 1, at commit `828f8cc` |
+
+### What the run showed
+
+- **The official 2.2.2-A driver loads on the hosted runner.** The archive's SHA-256 matched
+  the pin before it was unpacked. The probe found the two x64 files with the sizes and
+  SHA-256 values of `pin.rs` (47,616 and 94,144 bytes), found no WinDivert service registered,
+  loaded the library, opened a handle (layer NETWORK, filter `false`, flag SNIFF), read
+  driver version 2.2 and closed the handle without error.
+- **The policy was auditing, not enforcing.** `CiTool` listed the audit policy
+  `{784C4414-79F4-4C32-A6A5-F0FB42A51D0D}` (version 10.29480.0.0, "Enabled:Audit Mode") as
+  enforced and authorized, and no enforce policy `{8F9CB695-5D48-48D6-A329-7202B44607E3}`.
+  The mode read `evaluation` before and after the probe. This is the same state as on the
+  test VM (`driver-policy.md`, "Results").
+- **No Code Integrity event named WinDivert:** 0 events 3076 or 3077 since the runner's boot,
+  in the report taken after the probe.
+- **Both policy reports were complete** (`incomplete_sections` empty, both scripts exit 0):
+  the job was elevated and the image has `CiTool.exe`.
+- **Every step of the job succeeded**, in about one minute.
+
+### What it does not show
+
+- **Nothing about enforcement.** The image is fresh and the policy audits, so this run cannot
+  stand in for T-DRV-2. The task and section 12 say as much.
+- **The runner is not Windows 11.** It is Windows Server 2025 (build 26100, 24H2). The test VM
+  is Windows 11 build 26300. A Windows 11 client build may differ.
+- **Secure Boot was off on the runner** (`Confirm-SecureBootUEFI` answered false), and
+  virtualization-based security was running without memory integrity. The test VM has Secure
+  Boot on. A driver that loads without Secure Boot says less about a customer's machine.
+- **One run, one image version, one variant.** The image changes weekly. Whether the hosted
+  runner keeps loading the driver is unknown; a job on every push would show it over time.
+- **The verdict's list of blocking error codes** is still unconfirmed: this run took the
+  `driver_loaded` branch, so `driver_blocked`, `driver_not_loaded_other` and
+  `experiment_broke` have never run.
 
 ## Conflicts and open questions
 
@@ -104,7 +139,10 @@ not committed: this file records the outcome in words and numbers only.
    driver on a fresh image proves nothing about enforcement, whatever the mode reads.
 5. **Which variant.** Only 2.2.2-A is tried, as badwire ships it. The other four archives
    (`driver-policy.md`) are not tried on the hosted runner.
-6. **Not verifiable without running it.** That `windows-latest` has `rustup`, PowerShell 7 and
+6. **Not verifiable without running it** (written before the run; the run confirmed each of
+   these on image 20261207.335.1: the tools exist, the job is elevated and has `CiTool.exe`,
+   the archive unpacks to `WinDivert-2.2.2-A\x64`, the static build works and no service was
+   registered). That `windows-latest` has `rustup`, PowerShell 7 and
    Windows PowerShell 5.1 (the parse of every `pwsh` step was checked; nothing was executed);
    that `CiTool.exe` exists and the job is elevated, so the policy report is complete; that
    `Expand-Archive` yields `WinDivert-2.2.2-A\x64`, which `run-matrix.ps1` assumes only through
