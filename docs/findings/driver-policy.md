@@ -1,10 +1,15 @@
 # Driver go or no-go: WinDivert under the Windows Driver Policy (task M0-01)
 
 Status on 14 December 2026: **build part done, nothing run yet.** The probe, the policy report
-and the matrix runner exist in `spikes/driver-probe/`. No driver has been loaded anywhere, no
-WinDivert archive has been downloaded or unpacked, and neither script has run on any machine.
-This file therefore holds no go or no-go. It records the method, the sources, the research and
-the empty results table that the run part fills in (T-DRV-1, T-DRV-2; spec sections 3, 12, 14).
+and the matrix runner exist in `spikes/driver-probe/`. No driver has been loaded anywhere, and
+neither script has run on any machine. This file therefore holds no go or no-go. It records
+the method, the sources, the research and the empty results table that the run part fills in
+(T-DRV-1, T-DRV-2; spec sections 3, 12, 14).
+
+Update of 15 December 2026 (task M0-09): one archive, `WinDivert-2.2.2-A.zip`, has been
+downloaded, and it alone ("Provenance of the downloaded archive" below). The other four have
+not. No archive has been unpacked to disk anywhere, still no driver has been loaded, and still
+neither script has run. Everything else in this file is as it was on 14 December.
 
 ## What was built
 
@@ -257,8 +262,10 @@ GitHub REST API (`gh api repos/basil00/WinDivert/releases`), which serves the sa
   v2.2.1 and v2.2.2 notes contain only the version title, so what those two releases changed
   was not read. B and C exist only for 2.2.0, the oldest of the three, so "each official variant"
   (T-DRV-2) is taken to mean these five archives (conflict 4).
-- Nothing was downloaded. Whether the reqrypt.org copy of 2.2.2-A is byte-identical to the
-  GitHub one is unknown until both are hashed.
+- Of the five archives, only `WinDivert-2.2.2-A.zip` from GitHub has been downloaded
+  ("Provenance of the downloaded archive"). The other four have not, and neither has the
+  reqrypt.org copy: whether that copy of 2.2.2-A is byte-identical to the GitHub one is unknown
+  until both are hashed.
 - The spec cites [WinDivert issue 414](https://github.com/basil00/WinDivert/issues/414)
   (2 December 2026): WinDivert 2.2.2 variant A fails with error 1275 on Windows 11 build 26300
   with the Windows Driver Policy enabled. On 14 December 2026 it is open with no comments and no
@@ -365,6 +372,39 @@ while the suite runs on it. Route 2 needs a second VM that is left alone, or at 
 in which nothing restores this one. The spec's plan for T-DRV-2 does not account for this
 (conflict 9).
 
+### Provenance of the downloaded archive
+
+One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2.2.2-A.zip`
+(git-ignored, never committed).
+
+- **Who, when, how.** The session that orchestrates task M0-09 downloaded it on 15 December
+  2026 with `curl` from
+  `https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip`.
+- **On what approval.** The owner approved in that session "downloading the WinDivert archive
+  and loading the driver inside the Win11 VM through `cargo xtask vm-test` for M0-09". Only
+  this archive is approved and downloaded; the other four (2.2.1-A, 2.2.0-A, 2.2.0-B, 2.2.0-C)
+  are not.
+- **What it is.** 405137 bytes, the size the GitHub API lists for the asset (table above).
+  SHA-256 `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`. As said above,
+  that hash shows only that a file is the one that was downloaded; no value from the author
+  exists to compare it with.
+- **The files inside.** The same session computed the SHA-256 of the inner files on the host
+  with a script that read each zip entry into memory and hashed it; no entry was written to
+  disk. `x64/WinDivert.dll`: `c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2`,
+  47616 bytes. `x64/WinDivert64.sys`:
+  `8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2`, 94144 bytes. The `x86`
+  folder's `WinDivert64.sys` has the same hash as the `x64` one. The archive's layout is known
+  from that zip listing: it holds an `x64` folder with those two files. (The harness does not
+  rely on the path above `x64`: it takes the one folder named `x64` that holds both files, as
+  the guest reports it after unpacking.)
+- **Open question for the owner: is that "unpacked on the host"?** Method step 1 and spec
+  section 12 say the archives are never unpacked on the host. The listing, the two inner
+  hashes and the PE headers ("How the signer chain is read, and its limits") were read from
+  the zip stream in memory. Nothing was written to disk, loaded or run, and the task that
+  built T-DRV-1 did not open the archive at all: it only hashed the zip file. Whether reading
+  entries in memory is inside that rule is for the owner to say; if it is not, the pins in
+  `badwire-divert` have to be computed again inside the VM.
+
 ## Results
 
 **Not run yet.** One row per variant and policy mode, filled from `results/<variant>.json`.
@@ -382,9 +422,14 @@ in which nothing restores this one. The spec's plan for T-DRV-2 does not account
 | WinDivert-2.2.0-B | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.0-C | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 
-Archive hashes (SHA-256, recorded at download): not downloaded yet.
+Archive hashes (SHA-256, recorded at download):
 
-Whether this table and the hashes may be committed at all is conflict 8 below.
+- `WinDivert-2.2.2-A.zip`: `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`
+  (405137 bytes; "Provenance of the downloaded archive").
+- The other four archives: not downloaded yet.
+
+Whether this table and the hashes may be committed at all is conflict 8 below. The table holds
+no result, and stays empty until a run fills it.
 
 ## Conflicts and open questions
 
@@ -402,6 +447,13 @@ These are reported, not resolved:
    the VM by hand, or must go through `vm-test`. Once `vm-test` works, check first whether the
    restore, the copy into the VM and the copy out can go through the harness: the exception may
    then not be needed.
+
+   *15 December 2026, for one run only.* `vm-test` exists now (M0-08 is merged), and task
+   M0-09 built T-DRV-1 into it. The owner's approval quoted under "Provenance of the downloaded
+   archive" covers loading the driver "inside the Win11 VM through `cargo xtask vm-test` for
+   M0-09". So the first T-DRV-1 run goes through `vm-test`, which is what AGENTS.md asks, and
+   this conflict does not arise for it. It is not settled for `run-matrix.ps1`, which has
+   still not run and still needs the ruling.
 3. **The spec's evaluation wording.** Spec section 14 says "250 hours of uptime and three restarts
    with no violation". Microsoft says "250 hours of active use" and two restarts on Windows
    Server; the 26H2 "What's new" page says 100 hours. The spec was not edited (outside this
@@ -457,6 +509,14 @@ These are reported, not resolved:
    signer chains)" and the SHA-256 of each archive. The raw `results/*.json` files are
    git-ignored and stay out either way. Whether the summary table, the evidence and the hashes
    count as probe results is for the owner; it blocks the commit of the run part, not this one.
+
+   *15 December 2026.* Three hashes are committed on the branch of task M0-09, and this file
+   now repeats them: the archive's SHA-256, in `xtask.toml` (`[windivert]`), and the SHA-256
+   of the two x64 files, as the pins in `badwire-divert` (`windivert/pin.rs`). They are there
+   because spec section 3 requires the shipped files to be pinned, and because the harness
+   refuses a run unless the zipped archive has the pinned hash. They identify inputs; they are
+   not what a probe found. Whether they nevertheless fall under "probe results" is still the
+   owner's ruling, and nothing was decided here. No result table is filled in.
 9. **Spec questions this work raises.** The spec was not edited (outside this task's files).
    - *Section 3, "The driver installs itself on the first `WinDivertOpen` call".* The 2.2.2
      source says more (see "One variant per clean machine"): `WinDivertOpen` uses a WinDivert
@@ -475,6 +535,17 @@ These are reported, not resolved:
    - *T-DRV-2's plan and the 250 hours.* Reaching enforcement takes at least about 10.5 days
      without a restore, and `vm-test` restores `clean` on every run ("What an enforcing test
      needs").
+10. **M0-09's entry condition, and what its first run can show.** The prompt of task M0-09 says
+   to stop if this file concludes no-go. This file concludes nothing: the run part of M0-01
+   never ran, so there is no go and no no-go. Task M0-09's first slice went ahead on the
+   owner's approval quoted under "Provenance of the downloaded archive". Three things follow,
+   recorded so that the first result is not read for more than it is:
+   - The first T-DRV-1 run will be the first time WinDivert is loaded anywhere in this
+     project. Nothing in this file has been confirmed by a run before it.
+   - It runs through `cargo xtask vm-test`, in the test VM, with 2.2.2-A only.
+   - A pass with the Windows Driver Policy in evaluation mode is **not** a "go". It shows that
+     the driver loads on that build while the policy audits. T-DRV-2, the load with the policy
+     enforcing, stays undecided, and so does the go or no-go of this file.
 
 ## Run part: steps
 

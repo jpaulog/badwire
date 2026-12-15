@@ -947,6 +947,38 @@ Smaller points:
 Nothing in this part has run against the VM or against WinDivert. This section says what was
 built and what is unverified; it holds no result.
 
+### Where the archive comes from, and on what ground the first run happens
+
+The details are in `docs/findings/driver-policy.md` ("Provenance of the downloaded archive",
+and conflicts 2, 8 and 10 there). In short:
+
+- **Provenance.** `WinDivert-2.2.2-A.zip` was downloaded on 15 December 2026 by the session
+  that orchestrates this task, with `curl`, from
+  `https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip`, after
+  the owner approved in that session "downloading the WinDivert archive and loading the driver
+  inside the Win11 VM through `cargo xtask vm-test` for M0-09". It is 405137 bytes, the size
+  the GitHub API lists, with SHA-256
+  `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`. Only this archive is
+  approved and downloaded; the other four are not.
+- **The inner hashes.** The pins of `x64/WinDivert.dll` and `x64/WinDivert64.sys` were
+  computed on the host by a script of that session that read each zip entry into memory and
+  hashed it; no entry was written to disk. (The `x86` folder's `WinDivert64.sys` has the same
+  hash as the `x64` one.) The task that built the binding and the test never opened the
+  archive: it hashed the zip file and took the pins as given. Whether reading the zip in
+  memory counts as "unpacked on the host" (spec section 12, and the method of M0-01) is an
+  open question for the owner.
+- **Entry condition.** The prompt of M0-09 says to stop if `driver-policy.md` concludes
+  no-go. It concludes nothing, because M0-01's run part never ran. The first T-DRV-1 run is
+  therefore the first WinDivert load anywhere in this project. It goes through `vm-test`, on
+  the approval quoted above, which settles conflict 2 of `driver-policy.md` for this run
+  only. A pass with the Windows Driver Policy in evaluation mode is **not** a "go": T-DRV-2
+  stays undecided.
+- **Hashes in the repository.** The archive's hash (`xtask.toml`) and the two pins
+  (`badwire-divert`) are committed on this branch, because spec section 3 requires pinning
+  and the harness needs the archive's pin. AGENTS.md forbids committing probe results;
+  whether these hashes are such results is conflict 8 of `driver-policy.md`, left to the
+  owner. No result table is filled in anywhere.
+
 ### The WinDivert binding in `badwire-divert`
 
 `badwire_divert::windivert` is the minimal binding the first driver test needs: verify the two
@@ -966,13 +998,16 @@ whose FFI was reviewed and never executed.
   `CryptQueryObject`) and of the service's registry key was **not** moved: the gate needs only
   `WinVerifyTrust`'s verdict, and less `unsafe` code is better. The first driver test records
   the signer through `Get-AuthenticodeSignature` instead.
-- The tier 1 tests exercise `WinVerifyTrust` for real, on the host and in CI: unsigned
+- The tier 1 tests exercise `WinVerifyTrust` for real. They have run on this host. The
+  repository's CI runs the gate on Linux and Windows runners, and these new tests have not
+  run there yet: whether the Windows runner's image has a file that verifies is not known
+  until the branch is pushed. Unsigned
   temporary files are refused, and a copy of a Windows file with an embedded signature
   (`winload.exe`, or the next of a short list that verifies) passes, under the names
   `WinDivert.dll` and `WinDivert64.sys` in a temporary folder. Those files are read and never
   loaded or run. No test calls `WinDivert::load`, and none can open a handle, since a handle
   comes only from a loaded library. If a CI image ever ships none of the listed files with an
-  embedded signature that its trust store accepts, these two tests fail and say which files
+  embedded signature that its trust store accepts, those tests fail and say which files
   they tried.
 
 Unverified until the first run in the VM: that the declared signatures of the three WinDivert
@@ -1083,9 +1118,11 @@ Unverified until the first real run, all of it:
   works in the guest's PowerShell Direct session; if the guest's execution policy stops it,
   the run fails at `payload` and nothing was loaded.
 - `Copy-Item -ToSession` for a 400 KB file into a folder the script has just made.
-- That the archive unpacks to exactly one `x64` folder with both files, and what its path is
-  (the tests assume `WinDivert-2.2.2-A\x64`; the harness takes whatever single folder the
-  guest reports).
+- That `Expand-Archive` gives exactly one folder named `x64` with both files. The zip listing
+  shows an `x64` folder with them (`docs/findings/driver-policy.md`, "Provenance of the
+  downloaded archive"); the tier 1 tests assume `WinDivert-2.2.2-A\x64` as its path, and the
+  harness takes whatever single folder named `x64` the guest reports, if it is a plain path
+  of at most 200 characters under the unpack folder.
 - The 15 s settle wait before the second policy report is a guess; nobody has measured how
   late Code Integrity logs.
 - The final restore on a VM that just unloaded, or failed to unload, a driver.
@@ -1218,3 +1255,42 @@ Open questions for the owner:
 7. **Section 12, Selection** said "`smoke` is T-SMOKE-1 until the tests that need the driver
    exist". T-DRV-1 now exists and is not in `smoke`, as the task asked. The sentence was
    extended to say so; whether `smoke` should ever load the driver is the owner's call.
+
+### A guard against calling the loader from a host test or tool
+
+`WinDivert::load` and `WinDivert::load_unpinned` are in clippy's `disallowed-methods`
+(`clippy.toml`), so the gate's clippy run fails on any call to them. The two call sites that
+exist carry `#[expect(clippy::disallowed_methods, reason = ...)]`: the real machine of
+T-DRV-1 (`crates/badwire-vmtests/src/drv/real.rs`) and the safe `load`, which calls
+`load_unpinned` after its check. What was checked, with clippy only and nothing run:
+
+- A throwaway call in a test of `badwire-vmtests` (also through a `use ... as` alias) and one
+  in a test of `badwire-divert` were each reported as errors, then removed.
+- Each function is listed under two paths. Clippy finds it through the public re-export from
+  other crates, but inside `badwire-divert` only through its defining module (`sys`).
+- The entries need `allow-invalid`, because inside `badwire-divert` the re-export path does
+  not resolve, and outside Windows nothing does. That would let a renamed function slip out
+  of the guard without a word, so the `#[expect]`s double as its self-check: with the
+  configured names changed on purpose, clippy failed with "this lint expectation is
+  unfulfilled". That check exists on Windows only, where the call sites are compiled.
+
+What the guard does not see: a call through a function pointer taken some other way, and
+code that is not linted by the gate (the spike in `spikes/driver-probe/`, which has its own
+workspace and its own loader).
+
+### Open for the service, found in review
+
+- **The payload folder's access rights in the guest.** The harness unpacks the archive under
+  `C:\badwire-test\windivert`, a folder it creates, which inherits its access rights from
+  `C:\`: it is not writable by Administrators only. The binding's documentation
+  (`windivert/mod.rs`, "What is not covered") makes an Administrators-only folder the
+  precondition for the checks to mean anything, because the files are opened again by path
+  after they were checked. In the test VM, a fresh restore with one user, nothing else writes
+  there; for the service, the install directory of section 10 is that folder. The harness was
+  not changed.
+- **Where the library's dependencies come from.** `LoadLibraryExW` is called with
+  `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`, so `WinDivert.dll`'s
+  imports are looked for in the WinDivert folder first, then in `System32`. A DLL placed
+  beside it under the name of one of its imports is loaded with no check at all. Whether the
+  service should load with `LOAD_LIBRARY_SEARCH_SYSTEM32` only (if the library imports
+  nothing from its own folder, which is not known until its import table is read) is open.
