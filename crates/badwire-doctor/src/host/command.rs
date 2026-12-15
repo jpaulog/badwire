@@ -72,6 +72,24 @@ pub fn run_system32(
     run(&system32(program)?, args, timeout)
 }
 
+/// The variable that tells a PowerShell where its modules are.
+pub const PS_MODULE_PATH: &str = "PSModulePath";
+
+/// The command [`run`] starts: the program at `path` with `args`, in this process's
+/// environment without [`PS_MODULE_PATH`].
+///
+/// A process started from PowerShell 7 inherits a module path that lists PowerShell 7's
+/// modules first. Windows PowerShell 5.1 started with it finds those first, cannot load them
+/// (`Microsoft.PowerShell.Security`, for one), and its cmdlets fail. Without the variable it
+/// builds its own default. The variable is taken from every program started here, whether it
+/// is PowerShell or not: no other program this crate starts reads it, and one that starts a
+/// PowerShell of its own is then not caught by it either.
+fn command(path: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(path);
+    command.args(args).env_remove(PS_MODULE_PATH);
+    command
+}
+
 /// Runs the program at `path` with `args`, stdin closed and stderr discarded, and waits at
 /// most `timeout` for it to exit, and then up to [`OUTPUT_GRACE`] longer for its output to end.
 /// Returns its exit status and standard output; a program that does not exit in time is killed
@@ -80,6 +98,10 @@ pub fn run_system32(
 ///
 /// `path` is given to the system as it is: pass an absolute path, so that nothing is looked for
 /// in the current directory or on `PATH`.
+///
+/// The program gets this process's environment without [`PS_MODULE_PATH`], so that a Windows
+/// PowerShell started here, or by the program, loads its own modules whatever started this
+/// process.
 pub fn run(
     path: &Path,
     args: &[&str],
@@ -89,8 +111,7 @@ pub fn run(
         .file_name()
         .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
     let program = program.as_str();
-    let mut child = Command::new(path)
-        .args(args)
+    let mut child = command(path, args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -385,6 +406,111 @@ mod tests {
             error.to_string(),
             "x.exe gave no answer within 60 s; it could not be stopped: access is denied"
         );
+    }
+
+    #[test]
+    fn the_command_is_started_without_the_module_path_of_whoever_started_this_process() {
+        let command = command(Path::new("C:\\x\\tool.exe"), &["a", "b"]);
+        assert_eq!(command.get_program(), "C:\\x\\tool.exe");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["a", "b"]);
+        // Removed, which is `None` here; nothing else of the environment is changed.
+        let changed: Vec<_> = command.get_envs().collect();
+        assert_eq!(changed, [(std::ffi::OsStr::new(PS_MODULE_PATH), None)]);
+    }
+
+    /// Windows PowerShell, through the runner, runs a cmdlet of one of its own modules. It
+    /// only reads a setting of its own process. This is also the test that
+    /// [`a_module_path_that_breaks_windows_powershell_does_not_reach_it`] starts again in a
+    /// process whose environment holds a module path that breaks that.
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_started_by_the_runner_loads_its_own_modules() {
+        let (status, output) =
+            run_system32(POWERSHELL, &MODULE_CMDLET, Duration::from_secs(60)).unwrap();
+        let output = String::from_utf8_lossy(&output);
+        assert!(status.success() && output.contains(LOADED), "{status}: {output}");
+    }
+
+    /// Windows PowerShell 5.1, under `System32`.
+    #[cfg(windows)]
+    const POWERSHELL: &str = super::super::event_log::POWERSHELL;
+
+    /// What [`MODULE_CMDLET`] prints after the cmdlet ran.
+    #[cfg(windows)]
+    const LOADED: &str = "the module was loaded";
+
+    /// Arguments for PowerShell that run `Get-ExecutionPolicy`, a cmdlet of the module
+    /// `Microsoft.PowerShell.Security`, which PowerShell loads when the cmdlet is first used,
+    /// and then print [`LOADED`]. A cmdlet that cannot be loaded ends the script before that.
+    #[cfg(windows)]
+    const MODULE_CMDLET: [&str; 4] = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $null = Get-ExecutionPolicy -Scope Process; \
+         'the module was loaded'",
+    ];
+
+    /// A process started from PowerShell 7 inherits its `PSModulePath`, which lists the
+    /// modules of PowerShell 7 first. Windows PowerShell 5.1 started with it finds PowerShell
+    /// 7's `Microsoft.PowerShell.Security` first and cannot load it, so every cmdlet of that
+    /// module fails, and so did every use this crate and its callers make of it.
+    ///
+    /// The test does not need PowerShell 7: its module path names one folder, made here, that
+    /// holds a module of that name which cannot be loaded. It shows first that Windows
+    /// PowerShell started with that path fails, and then that the runner's child does not:
+    /// since a process cannot change its own environment in safe code, the runner is run in a
+    /// second process of this test program, started with the path in its environment.
+    #[cfg(windows)]
+    #[test]
+    fn a_module_path_that_breaks_windows_powershell_does_not_reach_it() {
+        let folder =
+            std::env::temp_dir().join(format!("badwire-doctor-modules-{}", std::process::id()));
+        let module = folder.join("Microsoft.PowerShell.Security");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(
+            module.join("Microsoft.PowerShell.Security.psd1"),
+            "@{\n    ModuleVersion = '99.0.0.0'\n    \
+             GUID = '5b0d5c8e-2f5e-4d0b-9d0e-6a8c3f1e7b42'\n    \
+             NestedModules = 'no-such-library.dll'\n    \
+             CmdletsToExport = @('Get-ExecutionPolicy')\n}\n",
+        )
+        .unwrap();
+
+        // The control: started with that module path, Windows PowerShell cannot run the cmdlet.
+        let direct = Command::new(system32(POWERSHELL).unwrap())
+            .args(MODULE_CMDLET)
+            .env(PS_MODULE_PATH, &folder)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&direct.stdout);
+        let complained = String::from_utf8_lossy(&direct.stderr);
+        assert!(
+            !printed.contains(LOADED) && !direct.status.success(),
+            "the module path made here does not break Windows PowerShell, so this test shows \
+             nothing: {printed} {complained}"
+        );
+        assert!(complained.contains("Microsoft.PowerShell.Security"), "{complained}");
+
+        // The runner, in a process that has that module path in its environment.
+        let again = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::command::tests::windows_powershell_started_by_the_runner_loads_its_own_modules",
+                "--nocapture",
+            ])
+            .env(PS_MODULE_PATH, &folder)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        let printed = String::from_utf8_lossy(&again.stdout);
+        let complained = String::from_utf8_lossy(&again.stderr);
+        assert!(again.status.success(), "{printed}\n{complained}");
+        // One test ran: a name that matches no test would also end with success.
+        assert!(printed.contains("test result: ok. 1 passed"), "{printed}\n{complained}");
     }
 
     /// The Windows folder of this machine, from the registry. It only reads.

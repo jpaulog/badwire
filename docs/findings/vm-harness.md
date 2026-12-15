@@ -2430,4 +2430,52 @@ a folder and a file name, and a path written with backslashes is one single comp
   the name on every system), or format text from text (`signers_script`), or use folders
   they make under the temporary folder.
 
-**Unverified until CI runs:** all of this on Linux.
+
+### Windows: Windows PowerShell started with PowerShell 7's module path
+
+`the_signers_of_two_files_are_collected_with_powershell` and
+`the_signer_of_a_signed_file_is_reported_with_its_certificate` in `badwire-vmtests` failed
+with "powershell.exe exited with exit code: 1". The CI step runs in PowerShell 7, so the test
+process inherits PowerShell 7's `PSModulePath`, which lists PowerShell 7's module folders
+before those of Windows PowerShell. Windows PowerShell 5.1 started with that variable finds
+PowerShell 7's `Microsoft.PowerShell.Security` first and cannot load it ("The
+'Get-AuthenticodeSignature' command was found in the module ..., but the module could not be
+loaded"). PowerShell 7 resets the variable only for a `powershell.exe` it starts itself, not
+for one that a program it started starts.
+
+This was a product bug too: `badwire doctor` started from a PowerShell 7 prompt, and
+`cargo xtask` started from one, hand the same variable to every Windows PowerShell they start.
+
+Reproduced on this host, with the value a PowerShell 7 process has for the variable put into
+the environment of the whole test run: exactly those two tests failed, as in CI. After the
+change the same run passes.
+
+The change: every place that starts Windows PowerShell takes `PSModulePath` out of the
+child's environment (`Command::env_remove`), and Windows PowerShell then builds its default.
+
+- `badwire_doctor::host::command::run`, the bounded runner, builds its command in one
+  function, which removes the variable for every program it starts, not only for
+  `powershell.exe`: `run` does not know what it starts by more than a path, the other
+  programs do not read the variable, and a program that starts a PowerShell of its own is
+  covered too. This is the runner behind doctor's event query and behind the signers call of
+  `badwire-vmtests`, which needed no change of its own.
+- `xtask` has one constructor, `process::powershell_command`, for the program, the fixed
+  arguments, the encoded script and the removal. The runner of the harness's scripts, the
+  kill script and the tests' own calls all use it; nothing else in `xtask` starts PowerShell.
+- Not changed: `spikes/driver-probe/tests/scripts.rs`, which starts Windows PowerShell to
+  parse the spike's scripts. The spike is no member of the workspace and its tests are not
+  part of the gate; started from PowerShell 7 they may fail for the same reason.
+
+Tests. On every system: the command each of the two builds has the variable removed and
+nothing else of the environment changed. On Windows, in `badwire-doctor`: a module path that
+names one folder, made by the test, with a module called `Microsoft.PowerShell.Security`
+that cannot be loaded. The test shows first that Windows PowerShell started with that path
+fails to run a cmdlet of the module, and then that the runner's child runs it. A process
+cannot change its own environment in safe code (edition 2024), so for the second half the
+test starts its own test program again, for the one test that runs the cmdlet through the
+runner, with the module path in that process's environment. It needs no PowerShell 7.
+
+**Unverified until CI runs:** all of this on Linux, and the Windows half on the runner: that
+the folder made by the test breaks Windows PowerShell there as it does here (the test fails
+and says so if it does not), and that no folder above the runner's temporary folder is a
+reparse point, which the tests of `verify` added in the eighth part assume.

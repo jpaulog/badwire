@@ -18,7 +18,6 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -385,8 +384,7 @@ impl Runner for WindowsPowerShell {
         if !cfg!(windows) {
             return fail(RunError::NotWindows);
         }
-        let mut command = Command::new(&self.program);
-        command.args(process::powershell_args()).arg(encode_command(&script.full_text()));
+        let mut command = process::powershell_command(&self.program, &script.full_text());
         // On a timeout this ends PowerShell and every process it started (process::kill_tree).
         let bounded = match process::run_bounded(&mut command, script.timeout, OUTPUT_LIMIT) {
             Ok(bounded) => bounded,
@@ -737,7 +735,9 @@ mod tests {
             );
             let result = WindowsPowerShell::new().run(&script(&body));
             if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-                let _ = Command::new("taskkill.exe").args(["/F", "/PID", pid.trim()]).output();
+                let _ = std::process::Command::new("taskkill.exe")
+                    .args(["/F", "/PID", pid.trim()])
+                    .output();
                 let _ = std::fs::remove_file(&pid_file);
             }
             let error = result.unwrap_err();
