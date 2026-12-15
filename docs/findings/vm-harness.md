@@ -1078,14 +1078,24 @@ What was added:
 - **Proof.** `drv::t_drv_1` takes `&InTestVm`, which only `guest::test_vm` makes. Its arm in
   `dispatch::run` takes the proof from `Admitted::in_test_vm` and reports an error without
   it. The code that touches Windows (`drv/real.rs`) is compiled only into the Windows library
-  outside `cfg(test)`: in a test binary `t_drv_1` returns an error, and `dispatch::run` still
-  panics if a test hands a proof to a catalog driver test.
+  outside `cfg(test)`. The library's own tests are the only code that can make a proof
+  without the test VM (`guest::test_proof`, `cfg(test)`): there `t_drv_1` returns an error,
+  and `dispatch::run` still panics if a test hands a proof to a catalog driver test. Every
+  other binary that links the library holds the real code: `badwire-vmtests.exe`, the tests
+  of its `main.rs`, `xtask` and its tests. None of them can make a proof, and only `main` of
+  `badwire-vmtests` calls `dispatch::report_for`; the tests of `main.rs` and all of `xtask`
+  never do. (In the debug `xtask.exe` built here the linker left the code out: the file holds
+  neither `WinDivertOpen` nor `wintrust.dll`.)
 - **`--windivert <dir>`**, a new flag of `badwire-vmtests`: the folder with the unpacked x64
   files. Without it T-DRV-1 is an error; no default folder is tried.
 - **Steps and evidence.** As spec section 12 lists them. `T-DRV-1/evidence.json`
   (`schema_version` 1) is written before the first step and after each one with
-  `FlushFileBuffers`, so a guest that bug-checks in `WinDivertOpen` should leave the file with
-  `complete: false`. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
+  `FlushFileBuffers`, so a test that dies in `WinDivertOpen` should leave the file in the
+  guest with `complete: false`. That file reaches the host only if the guest still answers:
+  when the guest hangs, or bug-checks and takes longer than the watchdog's 60 s to come
+  back, the watchdog restores the checkpoint and nothing is collected, as for every test.
+  What the host then has is `policy-before.json`, `harness.log` and the step that stopped
+  answering. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
   query, the registry key, `absent`, and `sc.exe qc` if a service exists), `files` (length,
   SHA-256, pin, `WinVerifyTrust` result of each), `verification` (the decision of
   `badwire-divert`), `signers`, `load`, `open` (layer, filter, priority, flags, `ok`, the
@@ -1107,6 +1117,11 @@ What was added:
 
 Unverified until the first real run:
 
+- What a hang or a bug check in `WinDivertOpen` leaves behind. By the harness's design the
+  watchdog restores the VM and collects nothing, so the evidence file is lost with the
+  guest's disk state; only `policy-before.json` and the host's logs remain. If the first run
+  ends that way, the next step is to look at the VM by hand before anything restores it, or
+  to change the harness so that it tries a collection after a reboot.
 - Everything `badwire-divert` does with the real files: whether `WinVerifyTrust` accepts
   them in the VM (open question 1 of the binding), whether the library loads, whether the
   three function signatures are right. None of that FFI has ever executed against WinDivert.

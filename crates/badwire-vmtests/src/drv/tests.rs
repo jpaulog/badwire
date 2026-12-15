@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests of T-DRV-1's steps on a fake machine, and of its helpers.
 //!
-//! Nothing here loads a driver: the real machine (`real.rs`) is not compiled into a test binary,
-//! so these tests have no path to `WinDivert.dll`, to `WinDivertOpen` or to `sc.exe` with the
-//! name `WinDivert`. The two tests that run `sc.exe` name other services, and only query them.
+//! Nothing here loads a driver: the real machine (`real.rs`) is not compiled into the
+//! library's tests, so they have no path to `WinDivert.dll`, to `WinDivertOpen` or to `sc.exe`
+//! with the name `WinDivert`. The test that runs `sc.exe` names other services, and only
+//! queries them.
 
 use std::cell::RefCell;
 use std::io;
@@ -1145,7 +1146,7 @@ fn in_a_test_binary_the_test_reports_an_error_and_loads_nothing() {
     let out = std::env::temp_dir().join(format!("badwire-vmtests-drv-none-{}", std::process::id()));
     let report = t_drv_1(&vm, Some(Path::new(FOLDER)), &out);
     assert_eq!((report.id.as_str(), report.result), ("T-DRV-1", TestResult::Error));
-    assert!(report.message.unwrap().contains("never into a test binary"));
+    assert!(report.message.unwrap().contains("never into the library's own tests"));
     // It wrote nothing, not even its folder.
     assert!(!out.exists());
 }

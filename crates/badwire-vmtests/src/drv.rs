@@ -27,9 +27,13 @@
 //! afterwards. The catalog's criterion also asks that `badwire doctor` is clean before and
 //! after; `doctor` is not built yet, and the test says so in its evidence and its message.
 //!
-//! The steps are a function over the [`Machine`] trait, which the tests of this crate drive
+//! The steps are a function over the [`Machine`] trait, which the tests of this module drive
 //! with a fake. The implementation that touches Windows is compiled only into the Windows
-//! library outside `cfg(test)`, so no test binary of this crate holds a path to the driver.
+//! library outside `cfg(test)`, so the library's own tests, the only code that can make an
+//! [`InTestVm`] without being in the test VM, hold no path to the driver. Whatever else links
+//! the library (the `badwire-vmtests` binary and its tests, `xtask` and its tests) can reach
+//! that code only through [`t_drv_1`], with an [`InTestVm`] that only
+//! [`crate::guest::test_vm`] gives it.
 
 // Outside Windows the steps are compiled and tested, and nothing calls them.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -942,6 +946,9 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
 /// `vm` is the proof that this process runs inside the test VM, which only
 /// [`crate::guest::test_vm`] makes: the test loads a kernel driver, and without the proof
 /// there is no way to call it. A missing `windivert` is an error; no default folder is tried.
+///
+/// Outside Windows, and in the tests of this library, where a proof can be made without the
+/// test VM, the part that loads the driver does not exist and the report is an error.
 pub fn t_drv_1(vm: &InTestVm, windivert: Option<&Path>, out: &Path) -> TestReport {
     // The proof is the point of the parameter; the key it names goes into nothing.
     let _: &InTestVm = vm;
@@ -957,8 +964,8 @@ pub fn t_drv_1(vm: &InTestVm, windivert: Option<&Path>, out: &Path) -> TestRepor
             result: TestResult::Error,
             duration_s: 0.0,
             message: Some(String::from(
-                "T-DRV-1 loads the WinDivert driver: it is built only into badwire-vmtests for \
-                 Windows, and never into a test binary",
+                "T-DRV-1 loads the WinDivert driver: that part is built only into the library \
+                 for Windows, and never into the library's own tests",
             )),
             artefacts: Vec::new(),
         }
