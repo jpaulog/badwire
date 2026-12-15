@@ -283,7 +283,7 @@ mod tests {
         // A blocked load is `fail` in doctor.
         let blocked = with(report(not_installed()), CODE_INTEGRITY_EVENTS, Status::Fail, "3077");
         assert!(judge(&text(&blocked), Moment::After).is_err());
-        // Any other warning: not elevated, a driver of another version, a stopped service.
+        // Any other warning, such as a driver of another version or a stopped service.
         for id in [ELEVATION, ARCHITECTURE, DRIVER_FILES, LOADED_DRIVER, DRIVER_POLICY] {
             let report = with(report(not_installed()), id, Status::Warning, "w");
             let problems = judge(&text(&report), Moment::Before).unwrap_err();

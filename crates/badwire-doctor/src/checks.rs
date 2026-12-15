@@ -188,10 +188,12 @@ fn elevation<H: Host>(host: &mut H) -> (Check, Option<bool>) {
             ),
             Some(true),
         ),
+        // Section 7: "not elevated" is an environment error, exit code 3. Doctor goes on and
+        // reports what it can read without elevation.
         Ok(false) => (
             Check::new(
                 ELEVATION,
-                Status::Warning,
+                Status::Fail,
                 "the process does not run elevated: the checks that need Administrator rights \
                  are skipped, and badwire needs them to install its service or to run with \
                  --standalone",

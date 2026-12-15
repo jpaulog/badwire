@@ -1466,11 +1466,10 @@ Each is written into the spec (sections 2, 3, 7 and 12) and listed here for the 
 2. **"Only the service opens WinDivert handles"** (section 2) and "doctor prints the loaded
    driver version" (section 3) could not both hold. Section 2 now says that only the service
    opens handles that capture or inject, and names doctor's handle (SNIFF, filter `false`).
-3. **Exit code without elevation.** Section 7 lists "not elevated" under exit code 3. Doctor
-   without elevation exits with 0 and a warning, with the checks that need Administrator
-   rights skipped, unless something else is wrong. The reasoning: doctor is the command one
-   runs to find out, and it reports what it can read. If the owner wants 3 here, it is one
-   line in `Verdict::exit_code` and the elevation check's status.
+3. **Exit code without elevation (corrected, see the seventh part).** Section 7 lists "not
+   elevated" under exit code 3. The first implementation exited with 0 and a warning, and
+   wrote that into section 7. That was a deviation from text that had already decided it:
+   the `elevation` check now fails without elevation and doctor exits with 3.
 4. **`skipped` adds nothing to the verdict**, but it does make a report not clean for
    T-DRV-1. So doctor on Windows 10, which has no `CiTool.exe`, has the verdict `ok` with the
    policy check skipped, and the same report fails T-DRV-1 there. Windows 10 is a secondary
@@ -1802,3 +1801,18 @@ functions, the first by one that does nothing and the second by one that throws 
 its own, so that neither can run for such an argument on the host whatever the script does,
 and so that a script which lists before it checks fails the test. The test's own process
 still runs afterwards.
+
+### Doctor without elevation exits with 3: the spec decided, the first implementation deviated
+
+Section 7's table of exit codes says "3: Environment error: service unreachable, driver
+missing, not elevated". The first implementation of `badwire doctor` made "not elevated" a
+warning with exit code 0, and added a sentence to section 7 that said so. Existing spec text
+had decided the behaviour, so the code was wrong and the added sentence was not the
+implementer's to write.
+
+Corrected: the `elevation` check is `fail` when the process is not elevated, so the verdict
+is `fail` and the exit code 3. Doctor does not stop there. It still runs every check that
+needs no elevation and reports all six, and the checks that need elevation stay `skipped`
+with their reason. The added sentence is gone; section 7 says what the code does. The
+"clean" rule of T-DRV-1 needed no change: any `fail` is not clean, and the harness runs
+doctor elevated.

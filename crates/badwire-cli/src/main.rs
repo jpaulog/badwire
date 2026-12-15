@@ -24,7 +24,8 @@ usage: badwire doctor [--json]
   --json    Print the result as one JSON document.
 
 Exit codes: 0 no check failed or ended in an error (a warning and a skipped check are
-neither); 2 invalid arguments; 3 a check failed or ended in an error.
+neither); 2 invalid arguments; 3 a check failed or ended in an error. Without Administrator
+rights the elevation check fails: doctor reports what it can read and exits with 3.
 The other commands of the specification are not implemented yet.";
 
 /// What the command line asks for.

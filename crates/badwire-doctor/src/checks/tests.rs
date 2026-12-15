@@ -322,11 +322,18 @@ fn another_architecture_fails_too_and_one_that_cannot_be_read_does_not_stop_doct
 }
 
 #[test]
-fn without_elevation_the_checks_that_need_it_are_skipped_with_the_reason() {
+fn without_elevation_doctor_fails_and_still_reports_what_it_can_read() {
     let mut host = Fake { elevated: Ok(false), service: sc_state(4, "RUNNING"), ..Fake::healthy() };
     let report = run(&mut host);
-    assert_eq!(status_of(&report, ELEVATION), Status::Warning);
+    // "Not elevated" is an environment error of section 7's exit code 3.
+    assert_eq!(status_of(&report, ELEVATION), Status::Fail);
     assert_eq!(details(&report, ELEVATION)["elevated"], false);
+    // Doctor does not stop there: what needs no elevation is read and reported.
+    assert_eq!(report.checks.len(), 6);
+    assert_eq!(status_of(&report, ARCHITECTURE), Status::Ok);
+    assert_eq!(status_of(&report, DRIVER_FILES), Status::Ok);
+    assert_eq!(status_of(&report, CODE_INTEGRITY_EVENTS), Status::Ok);
+    assert!(host.called("architecture") && host.called("verify"), "{:?}", host.log);
     // CiTool is not even started, and no handle is opened.
     assert!(!host.called("citool") && !host.called("open"), "{:?}", host.log);
     let policy = report.check(DRIVER_POLICY).unwrap();
@@ -338,8 +345,14 @@ fn without_elevation_the_checks_that_need_it_are_skipped_with_the_reason() {
     assert!(loaded.message.contains("Administrator rights"), "{}", loaded.message);
     assert_eq!(loaded.details["state"], "running");
     assert_eq!(loaded.details["opened"], false);
-    assert_eq!(report.verdict, Verdict::Warning);
-    assert_eq!(report.verdict.exit_code(), 0);
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_eq!(report.verdict.exit_code(), 3);
+
+    // The same on a machine with nothing else to report.
+    let report = run(&mut Fake { elevated: Ok(false), ..Fake::healthy() });
+    assert_eq!(status_of(&report, ELEVATION), Status::Fail);
+    assert_eq!(status_of(&report, LOADED_DRIVER), Status::Ok);
+    assert_eq!(report.verdict.exit_code(), 3);
 }
 
 #[test]
