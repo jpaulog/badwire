@@ -124,6 +124,7 @@ version = "0.0.0"
 name = "badwire-vmtests"
 version = "0.0.0"
 dependencies = [
+ "badwire-divert",
  "serde",
  "serde_json",
  "winreg",

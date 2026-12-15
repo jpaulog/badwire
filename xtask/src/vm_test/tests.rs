@@ -991,18 +991,19 @@ fn an_echo_server_that_never_announces_is_an_error() {
 }
 
 #[test]
-fn a_filter_runs_only_the_selected_tests_and_reports_the_rest_skipped() {
+fn a_suite_or_a_filter_goes_to_the_guest_as_it_was_given() {
+    // The full suite, which holds a driver test, is in `driver.rs`.
     let bench = Bench::healthy();
-    let summary = bench.run(Some(Suite::Full), None);
+    let summary = bench.smoke();
     assert!(summary.passed(), "{:?}", summary.reason);
-    assert_eq!(summary.tests.len(), catalog::CATALOG.len() - 1);
-    assert_eq!(summary.tests[0].id, "T-SMOKE-1");
-    assert!(summary.tests[1..].iter().all(|test| test.result == TestResult::Skipped));
+    assert_eq!(summary.tests.len(), 1);
     let launch =
         bench.runner.calls.borrow().iter().find(|s| s.name == "launch").unwrap().body.clone();
-    assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
+    assert!(launch.contains("--suite smoke --out C:\\badwire-test\\results"), "{launch}");
     // The guest's driver guard compares the VM's ID, from the setup check, with its own.
     assert!(launch.contains(&format!("badwire-probe.exe --vm-id {VM_ID}")), "{launch}");
+    // No driver test: no WinDivert folder.
+    assert!(!launch.contains("--windivert"), "{launch}");
 
     let bench = Bench::healthy();
     let summary = bench.run(None, Some("T-SMOKE-1"));
@@ -1629,10 +1630,11 @@ fn results_that_do_not_show_an_elevated_run_fail_it() {
 
 #[test]
 fn failures_in_results_that_no_verdict_used_fail_the_run() {
-    // A second entry for a test, an ID that was not selected, a selected ID that is not
-    // implemented: none of them is a verdict, and each failure must still fail the run.
+    // A second entry for a test, an ID that was not selected: neither is a verdict, and each
+    // failure must still fail the run. A selected ID that is not implemented is in `driver.rs`,
+    // since only the full suite, which holds a driver test, selects one beside a built test.
     type Case<'a> = (Option<Suite>, &'a [(&'a str, &'a str)], &'a str);
-    let cases: [Case<'_>; 3] = [
+    let cases: [Case<'_>; 2] = [
         (
             Some(Suite::Smoke),
             &[("T-SMOKE-1", "passed"), ("T-SMOKE-1", "failed")],
@@ -1642,11 +1644,6 @@ fn failures_in_results_that_no_verdict_used_fail_the_run() {
             Some(Suite::Smoke),
             &[("T-SMOKE-1", "passed"), ("T-DRV-1", "error")],
             "T-DRV-1 error (not selected)",
-        ),
-        (
-            Some(Suite::Full),
-            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "failed")],
-            "T-DRV-1 failed (not implemented yet, so reported skipped)",
         ),
     ];
     for (suite, entries, expected) in cases {

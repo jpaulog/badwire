@@ -180,6 +180,99 @@ fn a_driver_run_checks_the_archive_reports_the_policy_and_restores_at_the_end() 
     assert_eq!(last["result"], "ok");
 }
 
+/// The full suite as the catalog holds it: T-SMOKE-1, T-DRV-1 and the tests not built yet.
+fn full_plan() -> Plan {
+    Plan {
+        suite: Some(Suite::Full),
+        filter: None,
+        selection: catalog::select(Some(Suite::Full), None).unwrap(),
+    }
+}
+
+#[test]
+fn the_full_suite_is_a_driver_run_and_reports_the_tests_not_built_as_skipped() {
+    // The catalog's own first driver test, as far as the harness goes: the fake guest answers
+    // for it, and nothing is loaded anywhere.
+    let plan = full_plan();
+    assert!(plan.loads_driver());
+    assert_eq!(
+        plan.selection.run.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        ["T-SMOKE-1", "T-DRV-1"]
+    );
+    let bench = driver_bench();
+    collects(
+        &bench,
+        guest_document(json!(true), &[("T-SMOKE-1", "passed"), ("T-DRV-1", "passed")]),
+    );
+    let summary = run(&bench.runner, &bench.host, &driver_config(), &plan, &bench.dir, false, None);
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert_eq!(summary.tests.len(), catalog::CATALOG.len() - 1);
+    assert_eq!(
+        (summary.tests[0].id.as_str(), summary.tests[0].result),
+        ("T-SMOKE-1", TestResult::Passed)
+    );
+    assert_eq!(
+        (summary.tests[1].id.as_str(), summary.tests[1].result),
+        ("T-DRV-1", TestResult::Passed)
+    );
+    assert!(summary.tests[2..].iter().all(|test| test.result == TestResult::Skipped));
+    let launch = body_of(&bench, "launch");
+    assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
+    assert!(launch.contains(&format!("--vm-id {VM_ID} --windivert {X64} 1>")), "{launch}");
+    for name in
+        ["archive", "payload", "policy-before", "policy-after", "final-restore", "final-start"]
+    {
+        assert_eq!(step(&summary, name).result, StepResult::Ok, "{name}");
+    }
+
+    // The same test alone, by its ID.
+    let plan = Plan {
+        suite: None,
+        filter: Some(String::from("T-DRV-1")),
+        selection: catalog::select(None, Some("T-DRV-1")).unwrap(),
+    };
+    assert!(plan.loads_driver());
+    let bench = driver_bench();
+    collects(&bench, guest_document(json!(true), &[("T-DRV-1", "passed")]));
+    let summary = run(&bench.runner, &bench.host, &driver_config(), &plan, &bench.dir, false, None);
+    assert!(summary.passed(), "{:?}", summary.reason);
+    assert_eq!(summary.tests.len(), 1);
+    let launch = body_of(&bench, "launch");
+    assert!(launch.contains("--filter T-DRV-1 --out"), "{launch}");
+    assert!(launch.contains(&format!("--windivert {X64} 1>")), "{launch}");
+    assert_eq!(bench.runner.count("restore"), 2);
+}
+
+#[test]
+fn a_failure_reported_for_a_test_that_is_not_built_fails_the_run() {
+    // The guest reports a failure for T-DRV-2, which the host reports as skipped: it is no
+    // verdict, and it must still fail the run.
+    let bench = driver_bench();
+    collects(
+        &bench,
+        guest_document(
+            json!(true),
+            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "passed"), ("T-DRV-2", "failed")],
+        ),
+    );
+    let summary =
+        run(&bench.runner, &bench.host, &driver_config(), &full_plan(), &bench.dir, false, None);
+    assert!(!summary.passed());
+    assert_eq!(summary.tests[0].result, TestResult::Passed, "the verdict is the first");
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason
+            .starts_with("vm/results.json holds failed or errored entries that no verdict used: "),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("T-DRV-2 failed (not implemented yet, so reported skipped)"),
+        "{reason}"
+    );
+    // The VM is restored at the end all the same.
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+}
+
 #[test]
 fn a_run_without_a_driver_test_is_as_before() {
     // Even with a [windivert] table, a run that loads no driver asks for nothing more.

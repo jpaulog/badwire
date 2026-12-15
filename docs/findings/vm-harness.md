@@ -1064,3 +1064,91 @@ Unverified until the first real run, all of it:
 - The 15 s settle wait before the second policy report is a guess; nobody has measured how
   late Code Integrity logs.
 - The final restore on a VM that just unloaded, or failed to unload, a driver.
+
+### The test itself: T-DRV-1 in `badwire-vmtests`
+
+Nothing below has run against a driver. The steps were tested with a fake machine; the tools
+they use (`sc.exe`, `powershell.exe`, the registry) were tested on names that are not
+WinDivert's.
+
+What was added:
+
+- **Catalog.** T-DRV-1 is implemented, in `full` only, runs in the guest only, and stays
+  marked as loading a driver. `smoke` still loads none.
+- **Proof.** `drv::t_drv_1` takes `&InTestVm`, which only `guest::test_vm` makes. Its arm in
+  `dispatch::run` takes the proof from `Admitted::in_test_vm` and reports an error without
+  it. The code that touches Windows (`drv/real.rs`) is compiled only into the Windows library
+  outside `cfg(test)`: in a test binary `t_drv_1` returns an error, and `dispatch::run` still
+  panics if a test hands a proof to a catalog driver test.
+- **`--windivert <dir>`**, a new flag of `badwire-vmtests`: the folder with the unpacked x64
+  files. Without it T-DRV-1 is an error; no default folder is tried.
+- **Steps and evidence.** As spec section 12 lists them. `T-DRV-1/evidence.json`
+  (`schema_version` 1) is written before the first step and after each one with
+  `FlushFileBuffers`, so a guest that bug-checks in `WinDivertOpen` should leave the file with
+  `complete: false`. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
+  query, the registry key, `absent`, and `sc.exe qc` if a service exists), `files` (length,
+  SHA-256, pin, `WinVerifyTrust` result of each), `verification` (the decision of
+  `badwire-divert`), `signers`, `load`, `open` (layer, filter, priority, flags, `ok`, the
+  error with code, hex, name and text), `version`, `close`, `cleanup` (every `sc.exe` call
+  with exit code, state and output; `stop_sent`, `delete_sent`, the registry key afterwards,
+  `outcome`, `waited_ms`), `warnings`, `complete`, `result`, `reasons`.
+- **Result classes.** An error (the harness or the machine needs attention): a `WinDivert`
+  service already there or not readable, no `--windivert`, a folder or file that cannot be
+  read, an `sc.exe` answer after the load that names no state, evidence that cannot be
+  written. A failure (a finding): a pin mismatch, an Authenticode failure, a library that
+  does not load, a failed open, an unreadable version, a failed close, a service not gone.
+- **Service state.** Read from the exit code of `sc.exe` (a Win32 error: 1060 is "no such
+  service") and from the output line whose value is a state code followed by that state's
+  name (`4  RUNNING`), so translated labels do not matter. The registry key
+  `HKLM\SYSTEM\CurrentControlSet\Services\WinDivert` and its `DeleteFlag` value are read
+  as a second witness.
+- **Signers.** One `powershell.exe -NoProfile -NonInteractive -Command` call from `System32`
+  with a 90 s limit, `Get-AuthenticodeSignature -LiteralPath` on both files. No new `unsafe`.
+
+Unverified until the first real run:
+
+- Everything `badwire-divert` does with the real files: whether `WinVerifyTrust` accepts
+  them in the VM (open question 1 of the binding), whether the library loads, whether the
+  three function signatures are right. None of that FFI has ever executed against WinDivert.
+- What `WinDivertOpen` returns on build 26300: success, 1275, or something else.
+- What the service looks like after the close. The cleanup handles each case it could be
+  (already gone; running, so `stop`; stopped and registered, so `delete`; marked for
+  deletion and going), and which one happens is not known.
+- Whether `sc.exe stop WinDivert` works right after the handle closed, and how long the
+  service takes to go. The 30 s bound is a guess.
+- `Get-AuthenticodeSignature` in the guest: it ran on this host against copies of a signed
+  Windows file and against unsigned files, not against WinDivert's files, and not in the VM.
+  It may try to reach the network to build the chain, which the VM may not be able to;
+  the call has a 90 s limit, and its failure is a warning.
+- That the registry key of a service that is gone is absent at once.
+
+Open questions for the owner:
+
+1. **"Gone" is strict.** The brief allowed the wait to end when the service is "gone or
+   stopped-and-marked-for-deletion". The test waits for both the same way, and passes only
+   when `sc.exe query` exits with 1060 and the registry key is absent. A service that is
+   stopped and marked for deletion but still listed after 30 s fails the test
+   (`outcome: stopped_and_marked_for_deletion`), since the pass rule says "stopped and gone"
+   and something still holds it. If the first run shows that state is normal, the rule or
+   the bound has to change, with the spec.
+2. **`&InTestVm`, not `&Admitted`.** The brief asked for the test function to take the
+   `Admitted` proof. The rule already written in `dispatch.rs` by M0-08 is that a driver
+   test's function takes `&InTestVm`, which is the stronger of the two: `Admitted` also
+   exists for tests that load no driver. The function takes `&InTestVm`, and it is reached
+   only through an `Admitted`.
+3. **The signers are collected after the verification, also when it failed.** They are
+   evidence for exactly the case in which the gate refuses the files. The cost is one
+   PowerShell start (seconds) before the load.
+4. **A service that exists before the test is never removed**, not even one that is stopped
+   and plainly left over. After a restore of `clean` none should exist; if one does, the
+   checkpoint is not clean, and the run says so instead of repairing it.
+5. **The title in the catalog says "unloads on uninstall".** There is no installer and no
+   uninstall yet. The test removes the service with `sc.exe`, which is what it can check
+   today. Whether the driver image is unloaded from the kernel is not checked beyond the
+   service being gone.
+6. **`doctor`.** The spec's criterion ("`doctor` is clean before and after") is not checked;
+   the evidence and the message say so. T-DRV-1 is therefore not done in the spec's sense
+   until `doctor` exists and the test calls it.
+7. **Section 12, Selection** said "`smoke` is T-SMOKE-1 until the tests that need the driver
+   exist". T-DRV-1 now exists and is not in `smoke`, as the task asked. The sentence was
+   extended to say so; whether `smoke` should ever load the driver is the owner's call.

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! T-DRV-1 on the real machine: `badwire-divert` for the files and the driver, and the helpers
+//! of the parent module for `sc.exe`, the signers, the registry and the evidence file.
+//!
+//! This module is compiled only into the Windows library outside `cfg(test)`. Its entry,
+//! [`run`], is reached only from [`super::t_drv_1`], which takes the proof of the test VM.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use badwire_divert::windivert::{
+    self, FileDigest, Handle, Layer, LoadError, OpenFlags, Param, PinPolicy, Verified, VerifyError,
+    Win32Error, WinDivert,
+};
+
+use super::{
+    EVIDENCE_FILE, Evidence, ID, KeyState, Library, Machine, Opened, SERVICE_KEY, Tool,
+    collect_signers, key_state, report, run_steps, sc_exe, write_evidence,
+};
+use crate::registry;
+use crate::report::{TestReport, TestResult};
+
+/// The real machine.
+struct Windows {
+    started: Instant,
+    /// Where the evidence goes.
+    evidence: PathBuf,
+}
+
+impl Machine for Windows {
+    type Verified = Verified;
+    type Library = WinDivert;
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn sc(&mut self, args: &[&str]) -> Result<Tool, String> {
+        sc_exe(args)
+    }
+
+    fn service_key(&mut self) -> KeyState {
+        key_state(registry::hklm_presence(SERVICE_KEY, "DeleteFlag"))
+    }
+
+    fn digest(&mut self, path: &Path) -> Result<FileDigest, String> {
+        windivert::sha256_file(path).map_err(|error| error.to_string())
+    }
+
+    fn authenticode(&mut self, path: &Path) -> Result<(), Win32Error> {
+        windivert::authenticode(path)
+    }
+
+    fn signers(&mut self, folder: &Path) -> Result<serde_json::Value, String> {
+        collect_signers(folder)
+    }
+
+    fn verify(&mut self, folder: &Path) -> Result<Verified, VerifyError> {
+        windivert::verify(folder, &PinPolicy::default())
+    }
+
+    fn release(&self, verified: &Verified) -> Option<&'static str> {
+        verified.release()
+    }
+
+    fn load(&mut self, verified: &Verified) -> Result<WinDivert, LoadError> {
+        WinDivert::load(verified)
+    }
+
+    fn save(&mut self, evidence: &Evidence) -> Result<(), String> {
+        write_evidence(&self.evidence, evidence)
+    }
+}
+
+impl Library for WinDivert {
+    type Handle<'a> = Handle<'a>;
+
+    fn open(&self) -> Result<Handle<'_>, Win32Error> {
+        // SNIFF with a filter that matches nothing: the handle gets no packet and diverts none.
+        WinDivert::open(self, c"false", Layer::Network, 0, OpenFlags::SNIFF)
+    }
+}
+
+impl Opened for Handle<'_> {
+    fn version_major(&self) -> Result<u64, Win32Error> {
+        self.param(Param::VersionMajor)
+    }
+
+    fn version_minor(&self) -> Result<u64, Win32Error> {
+        self.param(Param::VersionMinor)
+    }
+
+    fn close(self) -> Result<(), Win32Error> {
+        Handle::close(self)
+    }
+}
+
+/// Runs the test and writes its evidence to `out/T-DRV-1/evidence.json`.
+pub(super) fn run(windivert: Option<&Path>, out: &Path) -> TestReport {
+    let started = Instant::now();
+    let dir = out.join(ID);
+    if let Err(error) = fs::create_dir_all(&dir) {
+        // Without a place for the evidence, nothing is loaded.
+        return TestReport {
+            id: ID.to_owned(),
+            result: TestResult::Error,
+            duration_s: started.elapsed().as_secs_f64(),
+            message: Some(format!(
+                "could not create {}: {error}; the driver was not loaded",
+                dir.display()
+            )),
+            artefacts: Vec::new(),
+        };
+    }
+    let mut machine = Windows { started, evidence: dir.join(EVIDENCE_FILE) };
+    let evidence = run_steps(&mut machine, windivert);
+    let artefacts =
+        if machine.evidence.is_file() { vec![format!("{ID}/{EVIDENCE_FILE}")] } else { Vec::new() };
+    report(&evidence, started.elapsed().as_secs_f64(), artefacts)
+}

@@ -1,0 +1,969 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! T-DRV-1: the WinDivert driver loads, reports its version, and is removed again.
+//!
+//! The test loads a kernel driver, so its function takes the proof that it runs inside the test
+//! VM ([`InTestVm`]); see [`crate::dispatch`]. Its steps, each written to
+//! `T-DRV-1/evidence.json` as soon as it is done:
+//!
+//! 1. **Before.** The state of a service named `WinDivert`, from `sc.exe query` and from its
+//!    registry key. It must not exist. If it does, or if that cannot be told, nothing is
+//!    loaded and nothing is removed: the service is not the test's.
+//! 2. **Verification.** The length, SHA-256 and `WinVerifyTrust` result of `WinDivert.dll` and
+//!    `WinDivert64.sys`, then the verification of `badwire-divert` (folder, pins,
+//!    Authenticode). Unless it passes, nothing is loaded. The signer of both files is recorded
+//!    from `Get-AuthenticodeSignature`, as evidence only.
+//! 3. **Open.** The library is loaded and a handle opened on the NETWORK layer with the filter
+//!    `false`, priority 0 and the SNIFF flag, which diverts nothing. A failure is recorded with
+//!    its Win32 code and text; 1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
+//! 4. **Version and close.** `WINDIVERT_PARAM_VERSION_MAJOR` and `MINOR`, then the handle is
+//!    closed.
+//! 5. **Afterwards.** The driver service is stopped and removed with `sc.exe` (`query`, `stop`,
+//!    `delete`), never by opening WinDivert again, which would install it again. A start that
+//!    failed leaves the service registered, so it is removed then too. Every state seen is
+//!    recorded, and the wait for the service to go has a bound.
+//!
+//! The test passes only if the files are the pinned ones with valid signatures, the handle
+//! opened, both version numbers were read, the handle closed, and the service is gone
+//! afterwards. The catalog's criterion also asks that `badwire doctor` is clean before and
+//! after; `doctor` is not built yet, and the test says so in its evidence and its message.
+//!
+//! The steps are a function over the [`Machine`] trait, which the tests of this crate drive
+//! with a fake. The implementation that touches Windows is compiled only into the Windows
+//! library outside `cfg(test)`, so no test binary of this crate holds a path to the driver.
+
+// Outside Windows the steps are compiled and tested, and nothing calls them.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::Path;
+use std::time::Duration;
+
+use badwire_divert::windivert::{
+    Check, DriverFile, FileDigest, LoadError, VerifyError, WINDIVERT_2_2_2_A, Win32Error,
+};
+use serde::Serialize;
+
+use crate::command::run_system32;
+use crate::guest::InTestVm;
+use crate::registry::Presence;
+use crate::report::{TestReport, TestResult};
+
+#[cfg(all(windows, not(test)))]
+mod real;
+
+/// The catalog ID of the test.
+pub const ID: &str = "T-DRV-1";
+
+/// The evidence file of the test, in its folder `T-DRV-1` under the output folder.
+pub const EVIDENCE_FILE: &str = "evidence.json";
+
+/// Version of the evidence document.
+const EVIDENCE_SCHEMA_VERSION: u32 = 1;
+
+/// The name WinDivert gives its driver service.
+pub(crate) const SERVICE: &str = "WinDivert";
+
+/// The registry key of that service, under `HKEY_LOCAL_MACHINE`.
+pub(crate) const SERVICE_KEY: &str = "SYSTEM\\CurrentControlSet\\Services\\WinDivert";
+
+/// `ERROR_SERVICE_DOES_NOT_EXIST`: what `sc.exe` exits with for a service that is not there.
+const SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+/// `ERROR_SERVICE_MARKED_FOR_DELETE`: what `sc.exe delete` exits with when it already is.
+const SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+
+/// The pause between two looks at the service while it goes.
+const POLL: Duration = Duration::from_millis(500);
+
+/// How many times the service is looked at before the test gives up: 30 s in all.
+const POLLS: u32 = 60;
+
+/// How long one `sc.exe` call may take.
+const SC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `Get-AuthenticodeSignature` may take for the two files. It may build a certificate
+/// chain over the network.
+const SIGNERS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Windows PowerShell, under `System32`.
+const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
+
+/// The most characters of a tool's output kept in the evidence.
+const OUTPUT_LIMIT: usize = 4000;
+
+/// What is said wherever the test reports, since the catalog asks for it and it was not done.
+const DOCTOR_NOTE: &str = "the catalog's criterion also asks that `badwire doctor` is clean \
+     before and after; doctor is not built yet, so that part was not checked";
+
+/// What ran, and what it printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tool {
+    /// The exit code; `None` if the program was ended by something else.
+    pub(crate) exit_code: Option<i32>,
+    /// Its standard output.
+    pub(crate) output: String,
+}
+
+/// What the registry says of the service's key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct KeyState {
+    /// Whether the key exists; `None` if that could not be read.
+    pub(crate) exists: Option<bool>,
+    /// Whether it holds a `DeleteFlag` value, which marks a service for deletion.
+    pub(crate) delete_flag: Option<bool>,
+    /// Why something could not be read.
+    pub(crate) problem: Option<String>,
+}
+
+/// Everything the test does to the machine it runs on. The real one is `real::Windows`; the
+/// tests use a fake that records the calls.
+pub(crate) trait Machine {
+    /// The proof that both files passed the verification; the library loads from nothing else.
+    type Verified;
+    /// The loaded library.
+    type Library: Library;
+
+    /// Milliseconds since the test started.
+    fn elapsed_ms(&self) -> u64;
+    /// Waits.
+    fn sleep(&mut self, duration: Duration);
+    /// Runs `sc.exe` from `System32` with `args`.
+    fn sc(&mut self, args: &[&str]) -> Result<Tool, String>;
+    /// Reads whether the service's registry key exists.
+    fn service_key(&mut self) -> KeyState;
+    /// The length and SHA-256 of the file at `path`.
+    fn digest(&mut self, path: &Path) -> Result<FileDigest, String>;
+    /// What `WinVerifyTrust` says of the file at `path`.
+    fn authenticode(&mut self, path: &Path) -> Result<(), Win32Error>;
+    /// The signers of the two files in `folder`, as `Get-AuthenticodeSignature` reports them.
+    fn signers(&mut self, folder: &Path) -> Result<serde_json::Value, String>;
+    /// The verification of `badwire-divert` with its default pins.
+    fn verify(&mut self, folder: &Path) -> Result<Self::Verified, VerifyError>;
+    /// The pinned release the verified files are.
+    fn release(&self, verified: &Self::Verified) -> Option<&'static str>;
+    /// Loads `WinDivert.dll`. This and [`Library::open`] are what loads the driver.
+    fn load(&mut self, verified: &Self::Verified) -> Result<Self::Library, LoadError>;
+    /// Writes the evidence gathered so far.
+    fn save(&mut self, evidence: &Evidence) -> Result<(), String>;
+}
+
+/// A loaded `WinDivert.dll`.
+pub(crate) trait Library {
+    /// An open handle of it.
+    type Handle<'a>: Opened
+    where
+        Self: 'a;
+
+    /// Opens a handle on the NETWORK layer with the filter `false`, priority 0 and the SNIFF
+    /// flag. This installs and starts the driver.
+    fn open(&self) -> Result<Self::Handle<'_>, Win32Error>;
+}
+
+/// An open WinDivert handle.
+pub(crate) trait Opened {
+    /// `WINDIVERT_PARAM_VERSION_MAJOR`.
+    fn version_major(&self) -> Result<u64, Win32Error>;
+    /// `WINDIVERT_PARAM_VERSION_MINOR`.
+    fn version_minor(&self) -> Result<u64, Win32Error>;
+    /// Closes the handle.
+    fn close(self) -> Result<(), Win32Error>;
+}
+
+/// A Win32 error as the evidence holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ErrorInfo {
+    code: u32,
+    hex: String,
+    name: Option<&'static str>,
+    /// The system's message, in the machine's language.
+    text: Option<String>,
+}
+
+impl From<Win32Error> for ErrorInfo {
+    fn from(error: Win32Error) -> Self {
+        Self {
+            code: error.code(),
+            hex: error.hex(),
+            name: error.name(),
+            text: error.system_message(),
+        }
+    }
+}
+
+/// One call that worked or gave a Win32 error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Call {
+    ok: bool,
+    error: Option<ErrorInfo>,
+    elapsed_ms: u64,
+}
+
+impl Call {
+    fn of(result: Result<(), Win32Error>, elapsed_ms: u64) -> Self {
+        Self { ok: result.is_ok(), error: result.err().map(ErrorInfo::from), elapsed_ms }
+    }
+}
+
+/// One run of `sc.exe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ScCall {
+    elapsed_ms: u64,
+    /// The command, such as `sc.exe query WinDivert`.
+    command: String,
+    /// The exit code, which is the Win32 error of the call `sc.exe` made; `null` if it left
+    /// none.
+    exit_code: Option<i32>,
+    /// The service's state code, from the output: 1 is STOPPED, 4 is RUNNING.
+    state_code: Option<u32>,
+    /// The state's name, which `sc.exe` does not translate.
+    state: Option<&'static str>,
+    /// What it printed, shortened.
+    output: String,
+    /// Why it could not be run.
+    problem: Option<String>,
+    /// How many later, identical answers to the same command were left out after this one.
+    repeated: u32,
+}
+
+/// The service as it was before the test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Before {
+    query: ScCall,
+    registry_key: KeyState,
+    /// The service does not exist: `sc.exe query` exited with 1060 and the key is absent.
+    absent: bool,
+    /// The service's configuration (`sc.exe qc`), when it exists.
+    configuration: Option<ScCall>,
+}
+
+/// One of the two files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct FileEvidence {
+    file: &'static str,
+    path: String,
+    length: Option<u64>,
+    sha256: Option<String>,
+    pinned_sha256: String,
+    pin_matches: Option<bool>,
+    read_problem: Option<String>,
+    /// `WinVerifyTrust` accepted the file's signature.
+    authenticode_valid: bool,
+    /// What it returned otherwise.
+    authenticode_error: Option<ErrorInfo>,
+}
+
+/// The verification of `badwire-divert`, which decides whether anything is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Verification {
+    passed: bool,
+    /// The pinned release the files are.
+    release: Option<&'static str>,
+    /// The check that refused them: `folder`, `read`, `SHA-256 pin` or `Authenticode`.
+    failed_check: Option<String>,
+    /// The file it refused.
+    failed_file: Option<&'static str>,
+    detail: Option<String>,
+    elapsed_ms: u64,
+}
+
+/// The signers of the files, collected with `Get-AuthenticodeSignature`. Evidence only.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Signers {
+    collected: bool,
+    files: Option<serde_json::Value>,
+    problem: Option<String>,
+}
+
+/// The `WinDivertOpen` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct OpenEvidence {
+    layer: &'static str,
+    filter: &'static str,
+    priority: i16,
+    flags: &'static str,
+    #[serde(flatten)]
+    call: Call,
+}
+
+/// The version the loaded driver reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VersionEvidence {
+    major: Option<u64>,
+    minor: Option<u64>,
+    major_error: Option<ErrorInfo>,
+    minor_error: Option<ErrorInfo>,
+}
+
+/// How the removal of the service ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    /// `sc.exe query` exits with 1060 and the registry key is absent.
+    Gone,
+    /// `sc.exe query` exits with 1060, but the registry key is still there or unreadable.
+    GoneButKeyRemains,
+    /// The service is stopped and marked for deletion, and was still listed when the wait
+    /// ended.
+    StoppedAndMarkedForDeletion,
+    /// The service is still there in another state.
+    StillPresent,
+    /// The state could not be read.
+    Unknown,
+}
+
+/// The removal of the service after the test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Cleanup {
+    /// Every command, in order; repeated identical answers to `query` are counted, not listed.
+    commands: Vec<ScCall>,
+    stop_sent: bool,
+    delete_sent: bool,
+    registry_key_after: Option<KeyState>,
+    outcome: Outcome,
+    /// How long the service was waited for, in milliseconds.
+    waited_ms: u64,
+}
+
+/// `T-DRV-1/evidence.json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Evidence {
+    schema_version: u32,
+    test: &'static str,
+    /// The folder given as `--windivert`.
+    windivert_folder: Option<String>,
+    /// What the catalog's criterion asks of `badwire doctor`, and that it was not checked.
+    doctor: &'static str,
+    before: Option<Before>,
+    files: Vec<FileEvidence>,
+    verification: Option<Verification>,
+    signers: Option<Signers>,
+    /// `LoadLibraryExW` of `WinDivert.dll`.
+    load: Option<Call>,
+    load_detail: Option<String>,
+    open: Option<OpenEvidence>,
+    version: Option<VersionEvidence>,
+    close: Option<Call>,
+    /// `null` when the service was there before the test, which then removes nothing.
+    cleanup: Option<Cleanup>,
+    warnings: Vec<String>,
+    /// False while the test runs: a file that says so was left by a test that did not finish.
+    complete: bool,
+    result: Option<TestResult>,
+    reasons: Vec<String>,
+}
+
+impl Evidence {
+    fn new(folder: Option<&Path>) -> Self {
+        Self {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            test: ID,
+            windivert_folder: folder.map(|folder| folder.display().to_string()),
+            doctor: DOCTOR_NOTE,
+            before: None,
+            files: Vec::new(),
+            verification: None,
+            signers: None,
+            load: None,
+            load_detail: None,
+            open: None,
+            version: None,
+            close: None,
+            cleanup: None,
+            warnings: Vec::new(),
+            complete: false,
+            result: None,
+            reasons: Vec::new(),
+        }
+    }
+}
+
+/// The names and codes of `SERVICE_STATUS.dwCurrentState`, which `sc.exe` prints untranslated.
+const STATES: [(u32, &str); 7] = [
+    (1, "STOPPED"),
+    (2, "START_PENDING"),
+    (3, "STOP_PENDING"),
+    (4, "RUNNING"),
+    (5, "CONTINUE_PENDING"),
+    (6, "PAUSE_PENDING"),
+    (7, "PAUSED"),
+];
+
+/// The service state in the output of `sc.exe query`, `stop` or `queryex`: the line whose value
+/// is a state's code followed by that state's name, such as `STATE : 4  RUNNING`. The label
+/// before the colon is translated on some systems and is not looked at.
+pub(crate) fn service_state(output: &str) -> Option<(u32, &'static str)> {
+    output.lines().find_map(|line| {
+        let (_, value) = line.split_once(':')?;
+        let mut words = value.split_whitespace();
+        let code: u32 = words.next()?.parse().ok()?;
+        let name = words.next()?;
+        STATES.iter().find(|(known, token)| *known == code && *token == name).copied()
+    })
+}
+
+/// `text` shortened to [`OUTPUT_LIMIT`] characters, with its line ends made plain.
+fn shortened(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let text = text.trim();
+    if text.chars().count() <= OUTPUT_LIMIT {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(OUTPUT_LIMIT).collect();
+    cut.push_str(" [...]");
+    cut
+}
+
+/// Runs `sc.exe <verb> WinDivert` and records it.
+fn sc<M: Machine>(machine: &mut M, verb: &str) -> ScCall {
+    let ran = machine.sc(&[verb, SERVICE]);
+    let elapsed_ms = machine.elapsed_ms();
+    let command = format!("sc.exe {verb} {SERVICE}");
+    match ran {
+        Ok(tool) => {
+            let state = service_state(&tool.output);
+            ScCall {
+                elapsed_ms,
+                command,
+                exit_code: tool.exit_code,
+                state_code: state.map(|(code, _)| code),
+                state: state.map(|(_, name)| name),
+                output: shortened(&tool.output),
+                problem: None,
+                repeated: 0,
+            }
+        }
+        Err(problem) => ScCall {
+            elapsed_ms,
+            command,
+            exit_code: None,
+            state_code: None,
+            state: None,
+            output: String::new(),
+            problem: Some(problem),
+            repeated: 0,
+        },
+    }
+}
+
+/// The worst result so far, with every reason for it.
+struct Verdict {
+    result: TestResult,
+    reasons: Vec<String>,
+}
+
+impl Verdict {
+    fn add(&mut self, result: TestResult, reason: String) {
+        self.result = self.result.worst(result);
+        self.reasons.push(reason);
+    }
+}
+
+/// Saves the evidence, and notes in it when that did not work. Returns the problem, if any.
+fn save<M: Machine>(machine: &mut M, evidence: &mut Evidence) -> Option<String> {
+    let problem = machine.save(evidence).err()?;
+    let warning = format!("the evidence could not be saved: {problem}");
+    if !evidence.warnings.contains(&warning) {
+        evidence.warnings.push(warning);
+    }
+    Some(problem)
+}
+
+/// Carries out the test on `machine` with the WinDivert files in `folder`, and returns the
+/// evidence, which holds the verdict.
+pub(crate) fn run_steps<M: Machine>(machine: &mut M, folder: Option<&Path>) -> Evidence {
+    let mut evidence = Evidence::new(folder);
+    let mut verdict = Verdict { result: TestResult::Passed, reasons: Vec::new() };
+    // Without a place for the evidence, nothing is loaded.
+    if let Some(problem) = save(machine, &mut evidence) {
+        verdict.add(
+            TestResult::Error,
+            format!("the evidence could not be saved ({problem}): the driver was not loaded"),
+        );
+        evidence.complete = true;
+        evidence.result = Some(verdict.result);
+        evidence.reasons = verdict.reasons;
+        return evidence;
+    }
+
+    // 1. Before: the service must not exist.
+    let ours = before(machine, &mut evidence, &mut verdict);
+    save(machine, &mut evidence);
+
+    if ours {
+        match folder {
+            None => verdict.add(
+                TestResult::Error,
+                String::from(
+                    "no WinDivert folder was given: badwire-vmtests needs --windivert with the \
+                     folder that holds the unpacked x64 WinDivert.dll and WinDivert64.sys",
+                ),
+            ),
+            Some(folder) => load_and_open(machine, folder, &mut evidence, &mut verdict),
+        }
+        // 5. Afterwards: whatever happened above, no service may stay.
+        save(machine, &mut evidence);
+        remove_service(machine, &mut evidence, &mut verdict);
+    }
+
+    evidence.complete = true;
+    evidence.result = Some(verdict.result);
+    evidence.reasons = verdict.reasons;
+    // The evidence is part of the result: a verdict that could not be written is an error.
+    if let Some(problem) = save(machine, &mut evidence) {
+        evidence.result = Some(verdict.result.worst(TestResult::Error));
+        evidence.reasons.push(format!("the evidence could not be saved: {problem}"));
+    }
+    evidence
+}
+
+/// Step 1. Returns whether the test may go on: the service does not exist, so whatever exists
+/// afterwards is the test's own.
+fn before<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict: &mut Verdict) -> bool {
+    let query = sc(machine, "query");
+    let registry_key = machine.service_key();
+    let absent =
+        query.exit_code == Some(SERVICE_DOES_NOT_EXIST) && registry_key.exists == Some(false);
+    let exists = query.exit_code == Some(0) || registry_key.exists == Some(true);
+    let configuration = if exists { Some(sc(machine, "qc")) } else { None };
+    if !absent {
+        let reason = if exists {
+            format!(
+                "a service named {SERVICE} already exists (sc.exe query exited with {}, state \
+                 {}; its registry key {}): the driver was not loaded, because WinDivertOpen \
+                 would start that service whatever file it points at, and nothing was removed",
+                exit_text(query.exit_code),
+                query.state.unwrap_or("unknown"),
+                match registry_key.exists {
+                    Some(true) => "exists",
+                    Some(false) => "is absent",
+                    None => "could not be read",
+                }
+            )
+        } else {
+            format!(
+                "whether a service named {SERVICE} exists could not be told ({}; registry key: \
+                 {}): the driver was not loaded",
+                query.problem.clone().unwrap_or_else(|| format!(
+                    "sc.exe query exited with {}",
+                    exit_text(query.exit_code)
+                )),
+                registry_key.problem.clone().unwrap_or_else(|| String::from("absent"))
+            )
+        };
+        verdict.add(TestResult::Error, reason);
+    }
+    evidence.before = Some(Before { query, registry_key, absent, configuration });
+    absent
+}
+
+fn exit_text(code: Option<i32>) -> String {
+    code.map_or_else(|| String::from("no exit code"), |code| code.to_string())
+}
+
+/// Steps 2 to 4: the files, the verification, and only after it the load, the open, the
+/// version and the close.
+fn load_and_open<M: Machine>(
+    machine: &mut M,
+    folder: &Path,
+    evidence: &mut Evidence,
+    verdict: &mut Verdict,
+) {
+    // 2. What the files are, recorded whatever the verification then says.
+    for file in DriverFile::ALL {
+        let path = folder.join(file.file_name());
+        let pinned = match file {
+            DriverFile::Dll => WINDIVERT_2_2_2_A.dll,
+            DriverFile::Sys => WINDIVERT_2_2_2_A.sys,
+        };
+        let digest = machine.digest(&path);
+        let trust = machine.authenticode(&path);
+        evidence.files.push(FileEvidence {
+            file: file.file_name(),
+            path: path.display().to_string(),
+            length: digest.as_ref().ok().map(|digest| digest.len),
+            sha256: digest.as_ref().ok().map(|digest| digest.sha256.to_string()),
+            pinned_sha256: pinned.to_string(),
+            pin_matches: digest.as_ref().ok().map(|digest| digest.sha256 == pinned),
+            read_problem: digest.err(),
+            authenticode_valid: trust.is_ok(),
+            authenticode_error: trust.err().map(ErrorInfo::from),
+        });
+    }
+    save(machine, evidence);
+
+    let verified = machine.verify(folder);
+    let elapsed_ms = machine.elapsed_ms();
+    evidence.verification = Some(match &verified {
+        Ok(verified) => Verification {
+            passed: true,
+            release: machine.release(verified),
+            failed_check: None,
+            failed_file: None,
+            detail: None,
+            elapsed_ms,
+        },
+        Err(error) => Verification {
+            passed: false,
+            release: None,
+            failed_check: Some(error.check().to_string()),
+            failed_file: error.file().map(DriverFile::file_name),
+            detail: Some(error.to_string()),
+            elapsed_ms,
+        },
+    });
+    save(machine, evidence);
+
+    // The signers, as evidence: nothing below depends on them.
+    evidence.signers = Some(match machine.signers(folder) {
+        Ok(files) => Signers { collected: true, files: Some(files), problem: None },
+        Err(problem) => {
+            evidence.warnings.push(format!("the signers were not collected: {problem}"));
+            Signers { collected: false, files: None, problem: Some(problem) }
+        }
+    });
+    save(machine, evidence);
+
+    let verified = match verified {
+        Ok(verified) => verified,
+        Err(error) => {
+            // A folder or a file that cannot be read is the harness's problem; files that are
+            // not the pinned ones, or not signed, are a finding.
+            let result = match error.check() {
+                Check::Folder | Check::Read => TestResult::Error,
+                Check::Pin | Check::Authenticode => TestResult::Failed,
+            };
+            verdict.add(result, format!("the driver was not loaded: {error}"));
+            return;
+        }
+    };
+
+    // 3. Load and open. From here on a driver service may exist.
+    let loaded = machine.load(&verified);
+    let elapsed_ms = machine.elapsed_ms();
+    let library = match loaded {
+        Ok(library) => {
+            evidence.load = Some(Call::of(Ok(()), elapsed_ms));
+            library
+        }
+        Err(error) => {
+            evidence.load = Some(Call::of(Err(error.error()), elapsed_ms));
+            evidence.load_detail = Some(error.to_string());
+            verdict.add(TestResult::Failed, format!("WinDivert.dll was not loaded: {error}"));
+            return;
+        }
+    };
+    save(machine, evidence);
+
+    let opened = library.open();
+    let elapsed_ms = machine.elapsed_ms();
+    let open = |call| OpenEvidence {
+        layer: "NETWORK",
+        filter: "false",
+        priority: 0,
+        flags: "SNIFF",
+        call,
+    };
+    let handle = match opened {
+        Ok(handle) => {
+            evidence.open = Some(open(Call::of(Ok(()), elapsed_ms)));
+            handle
+        }
+        Err(error) => {
+            evidence.open = Some(open(Call::of(Err(error), elapsed_ms)));
+            let blocked = if error == Win32Error::DRIVER_BLOCKED {
+                " (the driver was blocked from loading, as Code Integrity does)"
+            } else {
+                ""
+            };
+            verdict.add(
+                TestResult::Failed,
+                format!("WinDivertOpen failed: {}{blocked}", error.describe()),
+            );
+            return;
+        }
+    };
+    save(machine, evidence);
+
+    // 4. The version, and the close.
+    let major = handle.version_major();
+    let minor = handle.version_minor();
+    for (name, read) in [("major", &major), ("minor", &minor)] {
+        if let Err(error) = read {
+            verdict.add(
+                TestResult::Failed,
+                format!("the {name} version could not be read: {}", error.describe()),
+            );
+        }
+    }
+    if let (Ok(major), Ok(minor)) = (&major, &minor)
+        && (*major, *minor) != (2, 2)
+    {
+        evidence.warnings.push(format!(
+            "the driver reports version {major}.{minor}, and the pinned files are WinDivert 2.2"
+        ));
+    }
+    evidence.version = Some(VersionEvidence {
+        major: major.as_ref().ok().copied(),
+        minor: minor.as_ref().ok().copied(),
+        major_error: major.err().map(ErrorInfo::from),
+        minor_error: minor.err().map(ErrorInfo::from),
+    });
+    let closed = handle.close();
+    if let Err(error) = closed {
+        verdict.add(TestResult::Failed, format!("WinDivertClose failed: {}", error.describe()));
+    }
+    evidence.close = Some(Call::of(closed, machine.elapsed_ms()));
+}
+
+/// Step 5: stops and deletes the service with `sc.exe` and waits, with a bound, until it is
+/// gone. WinDivert is never opened here: that would install the service again.
+fn remove_service<M: Machine>(machine: &mut M, evidence: &mut Evidence, verdict: &mut Verdict) {
+    let started_ms = machine.elapsed_ms();
+    let mut cleanup = Cleanup {
+        commands: Vec::new(),
+        stop_sent: false,
+        delete_sent: false,
+        registry_key_after: None,
+        outcome: Outcome::Unknown,
+        waited_ms: 0,
+    };
+    let mut marked = false;
+    let mut last: Option<ScCall> = None;
+    let mut unreadable: Option<String> = None;
+    for attempt in 0..=POLLS {
+        let query = sc(machine, "query");
+        let same = last.as_ref().is_some_and(|earlier| {
+            (earlier.exit_code, earlier.state_code, &earlier.problem)
+                == (query.exit_code, query.state_code, &query.problem)
+        });
+        match cleanup.commands.last_mut() {
+            Some(previous) if same && previous.command == query.command => previous.repeated += 1,
+            _ => cleanup.commands.push(query.clone()),
+        }
+        last = Some(query.clone());
+        match (query.exit_code, query.state_code) {
+            (Some(SERVICE_DOES_NOT_EXIST), _) => break,
+            // Stopped: delete it, once. A start that failed leaves it like this.
+            (Some(0), Some(1)) if !cleanup.delete_sent => {
+                cleanup.delete_sent = true;
+                let delete = sc(machine, "delete");
+                marked = matches!(delete.exit_code, Some(0 | SERVICE_MARKED_FOR_DELETE));
+                cleanup.commands.push(delete);
+            }
+            // Stopped and deleted, or stopping: it goes when the last handle on it closes.
+            (Some(0), Some(1 | 3)) => {}
+            // Running, or in a state on the way there: stop it, once.
+            (Some(0), Some(_)) if !cleanup.stop_sent => {
+                cleanup.stop_sent = true;
+                let stop = sc(machine, "stop");
+                cleanup.commands.push(stop);
+            }
+            (Some(0), Some(_)) => {}
+            // No answer that names a state: nothing can be decided from it.
+            _ => {
+                unreadable = Some(query.problem.clone().unwrap_or_else(|| {
+                    format!(
+                        "sc.exe query exited with {} and named no state",
+                        exit_text(query.exit_code)
+                    )
+                }));
+                break;
+            }
+        }
+        if attempt < POLLS {
+            machine.sleep(POLL);
+        }
+    }
+    cleanup.waited_ms = machine.elapsed_ms().saturating_sub(started_ms);
+    let key = machine.service_key();
+    let last = last.unwrap_or_else(|| sc(machine, "query"));
+    let gone = last.exit_code == Some(SERVICE_DOES_NOT_EXIST);
+    cleanup.outcome = match (&unreadable, gone, key.exists) {
+        (Some(_), _, _) => Outcome::Unknown,
+        (None, true, Some(false)) => Outcome::Gone,
+        (None, true, _) => Outcome::GoneButKeyRemains,
+        (None, false, _)
+            if last.state_code == Some(1) && (marked || key.delete_flag == Some(true)) =>
+        {
+            Outcome::StoppedAndMarkedForDeletion
+        }
+        (None, false, _) => Outcome::StillPresent,
+    };
+    let waited = cleanup.waited_ms / 1000;
+    match cleanup.outcome {
+        Outcome::Gone => {}
+        Outcome::Unknown => verdict.add(
+            TestResult::Error,
+            format!(
+                "whether the service {SERVICE} is gone could not be told: {}",
+                unreadable.unwrap_or_default()
+            ),
+        ),
+        Outcome::GoneButKeyRemains => verdict.add(
+            TestResult::Failed,
+            format!(
+                "sc.exe no longer lists the service {SERVICE}, but its registry key {}",
+                match &key.problem {
+                    Some(problem) => format!("could not be read: {problem}"),
+                    None => String::from("is still there"),
+                }
+            ),
+        ),
+        Outcome::StoppedAndMarkedForDeletion => verdict.add(
+            TestResult::Failed,
+            format!(
+                "the service {SERVICE} is stopped and marked for deletion, but was still listed \
+                 after {waited} s: something holds a handle on it"
+            ),
+        ),
+        Outcome::StillPresent => verdict.add(
+            TestResult::Failed,
+            format!(
+                "the service {SERVICE} was not removed: after {waited} s it is still {} (stop \
+                 sent: {}, delete sent: {})",
+                last.state.unwrap_or("in an unknown state"),
+                cleanup.stop_sent,
+                cleanup.delete_sent
+            ),
+        ),
+    }
+    cleanup.registry_key_after = Some(key);
+    evidence.cleanup = Some(cleanup);
+}
+
+/// Runs `sc.exe` from `System32` with `args`, with a time limit.
+pub(crate) fn sc_exe(args: &[&str]) -> Result<Tool, String> {
+    let (status, bytes) = run_system32("sc.exe", args, SC_TIMEOUT)?;
+    // The output is in the console's code page; the state names and numbers are ASCII.
+    Ok(Tool { exit_code: status.code(), output: String::from_utf8_lossy(&bytes).into_owned() })
+}
+
+/// What the presence of the `DeleteFlag` value under the service's key says of the key.
+pub(crate) fn key_state(delete_flag: Presence) -> KeyState {
+    match delete_flag {
+        Presence::NoKey => KeyState { exists: Some(false), delete_flag: None, problem: None },
+        Presence::NoValue => {
+            KeyState { exists: Some(true), delete_flag: Some(false), problem: None }
+        }
+        Presence::Value => KeyState { exists: Some(true), delete_flag: Some(true), problem: None },
+        Presence::Failed(why) => KeyState { exists: None, delete_flag: None, problem: Some(why) },
+    }
+}
+
+/// The PowerShell command that prints, as JSON, what `Get-AuthenticodeSignature` says of the
+/// two files in `folder`. It holds no double quote, so it passes through the command line as
+/// one argument. The folder goes into single-quoted strings, so a path with a character that
+/// PowerShell could read as a quote is refused.
+pub(crate) fn signers_script(folder: &Path) -> Result<String, String> {
+    let folder = folder.to_str().ok_or("the folder's path is not Unicode")?;
+    let plain = !folder.is_empty()
+        && folder.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-' | '~' | ' ')
+        });
+    if !plain {
+        return Err(format!(
+            "the folder {folder:?} holds a character that is not passed to PowerShell"
+        ));
+    }
+    let paths: Vec<String> = DriverFile::ALL
+        .iter()
+        .map(|file| format!("'{}\\{}'", folder.trim_end_matches('\\'), file.file_name()))
+        .collect();
+    Ok(format!(
+        "$ErrorActionPreference = 'Stop'; \
+         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; \
+         $found = @(foreach ($path in @({paths})) {{ \
+         $s = Get-AuthenticodeSignature -LiteralPath $path; \
+         $c = $s.SignerCertificate; $t = $s.TimeStamperCertificate; \
+         [pscustomobject]@{{ \
+         path = [string]$path; status = [string]$s.Status; \
+         status_message = [string]$s.StatusMessage; \
+         signature_type = [string]$s.SignatureType; \
+         signer_subject = $(if ($c) {{ [string]$c.Subject }} else {{ $null }}); \
+         signer_issuer = $(if ($c) {{ [string]$c.Issuer }} else {{ $null }}); \
+         signer_thumbprint = $(if ($c) {{ [string]$c.Thumbprint }} else {{ $null }}); \
+         signer_not_after = $(if ($c) {{ $c.NotAfter.ToUniversalTime().ToString('o') }} else {{ $null }}); \
+         timestamp_signer_subject = $(if ($t) {{ [string]$t.Subject }} else {{ $null }}); \
+         timestamp_signer_issuer = $(if ($t) {{ [string]$t.Issuer }} else {{ $null }}); \
+         timestamp_signer_thumbprint = $(if ($t) {{ [string]$t.Thumbprint }} else {{ $null }}) }} }}); \
+         ConvertTo-Json -InputObject $found -Depth 3 -Compress",
+        paths = paths.join(", ")
+    ))
+}
+
+/// The signers of the two files in `folder`: `Get-AuthenticodeSignature` through
+/// `powershell.exe` from `System32`, with no profile and a time limit. It only reads the files.
+pub(crate) fn collect_signers(folder: &Path) -> Result<serde_json::Value, String> {
+    let script = signers_script(folder)?;
+    let arguments = ["-NoProfile", "-NonInteractive", "-Command", script.as_str()];
+    let (status, bytes) = run_system32(POWERSHELL, &arguments, SIGNERS_TIMEOUT)?;
+    if !status.success() {
+        return Err(format!("powershell.exe exited with {status}"));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    serde_json::from_str(text.trim_start_matches('\u{feff}').trim())
+        .map_err(|error| format!("Get-AuthenticodeSignature's answer is not JSON: {error}"))
+}
+
+/// Writes `evidence` to `path` and has the system put it on the disk, so that what was found
+/// so far survives whatever the next step does to the machine.
+pub(crate) fn write_evidence(path: &Path, evidence: &Evidence) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(evidence).map_err(|error| error.to_string())?;
+    let written = OpenOptions::new().write(true).create(true).truncate(true).open(path).and_then(
+        |mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        },
+    );
+    written.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The test's report, from its evidence.
+fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestReport {
+    let result = evidence.result.unwrap_or(TestResult::Error);
+    let message = if result == TestResult::Passed {
+        let version = evidence.version.as_ref();
+        format!(
+            "the pinned WinDivert files verified, the driver loaded and reports version {}.{}, \
+             the handle closed, and the service was stopped and is gone; {DOCTOR_NOTE}",
+            version.and_then(|v| v.major).map_or_else(|| String::from("?"), |v| v.to_string()),
+            version.and_then(|v| v.minor).map_or_else(|| String::from("?"), |v| v.to_string()),
+        )
+    } else {
+        format!("{}; {DOCTOR_NOTE}", evidence.reasons.join("; "))
+    };
+    TestReport { id: ID.to_owned(), result, duration_s, message: Some(message), artefacts }
+}
+
+/// Runs T-DRV-1 with the unpacked x64 WinDivert files in `windivert`, writing its evidence to
+/// `out/T-DRV-1/evidence.json`.
+///
+/// `vm` is the proof that this process runs inside the test VM, which only
+/// [`crate::guest::test_vm`] makes: the test loads a kernel driver, and without the proof
+/// there is no way to call it. A missing `windivert` is an error; no default folder is tried.
+pub fn t_drv_1(vm: &InTestVm, windivert: Option<&Path>, out: &Path) -> TestReport {
+    // The proof is the point of the parameter; the key it names goes into nothing.
+    let _: &InTestVm = vm;
+    #[cfg(all(windows, not(test)))]
+    {
+        real::run(windivert, out)
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        let _ = (windivert, out);
+        TestReport {
+            id: ID.to_owned(),
+            result: TestResult::Error,
+            duration_s: 0.0,
+            message: Some(String::from(
+                "T-DRV-1 loads the WinDivert driver: it is built only into badwire-vmtests for \
+                 Windows, and never into a test binary",
+            )),
+            artefacts: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

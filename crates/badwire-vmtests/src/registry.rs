@@ -48,6 +48,54 @@ pub(crate) fn hklm_sz(_key: &str, _value: &str) -> Read {
     Read::Failed(String::from("the registry exists on Windows only"))
 }
 
+/// Whether a key and one of its values exist. Outside Windows only [`Presence::Failed`] is
+/// made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum Presence {
+    /// The key does not exist.
+    NoKey,
+    /// The key exists, without the value.
+    NoValue,
+    /// The key holds the value, of whatever type.
+    Value,
+    /// The key or the value could not be read: why.
+    Failed(String),
+}
+
+/// Reads whether `HKLM\<key>` exists and holds a value named `value`, of any type, in the
+/// 64-bit view. The value's data is not used.
+#[cfg(windows)]
+pub(crate) fn hklm_presence(key: &str, value: &str) -> Presence {
+    use std::io::ErrorKind;
+
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY};
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let opened = match hklm.open_subkey_with_flags(key, KEY_QUERY_VALUE | KEY_WOW64_64KEY) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Presence::NoKey,
+        Err(error) => {
+            return Presence::Failed(format!("HKLM\\{key} could not be opened: {error}"));
+        }
+    };
+    match opened.get_raw_value(value) {
+        Ok(_) => Presence::Value,
+        Err(error) if error.kind() == ErrorKind::NotFound => Presence::NoValue,
+        Err(error) => {
+            Presence::Failed(format!("{value} in HKLM\\{key} could not be read: {error}"))
+        }
+    }
+}
+
+/// Outside Windows there is no registry, and only a test asks.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) fn hklm_presence(_key: &str, _value: &str) -> Presence {
+    Presence::Failed(String::from("the registry exists on Windows only"))
+}
+
 /// The text of `REG_SZ` data: UTF-16 little-endian, read without `unsafe`, with its trailing
 /// NULs removed. A stray odd byte is dropped; a lone surrogate becomes U+FFFD.
 #[cfg(any(windows, test))]
@@ -83,5 +131,26 @@ mod tests {
         assert_eq!(hklm_sz("SOFTWARE\\NoSuchKeyOfBadwire", "x"), Read::NoKey);
         // A REG_DWORD is not taken.
         assert!(matches!(hklm_sz(key, "CurrentMajorVersionNumber"), Read::Failed(_)));
+    }
+
+    /// Reads whether keys and values every Windows has, or does not have, exist. It only reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_registry_says_what_exists() {
+        let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+        assert_eq!(hklm_presence(key, "ProductName"), Presence::Value);
+        // A value of another type than REG_SZ is there all the same.
+        assert_eq!(hklm_presence(key, "CurrentMajorVersionNumber"), Presence::Value);
+        assert_eq!(hklm_presence(key, "NoSuchValueOfBadwire"), Presence::NoValue);
+        assert_eq!(hklm_presence("SOFTWARE\\NoSuchKeyOfBadwire", "x"), Presence::NoKey);
+        // A service every Windows has: its key holds no DeleteFlag.
+        let rpc = "SYSTEM\\CurrentControlSet\\Services\\RpcSs";
+        assert_eq!(hklm_presence(rpc, "DeleteFlag"), Presence::NoValue);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn there_is_no_registry_outside_windows() {
+        assert!(matches!(hklm_presence("SOFTWARE", "x"), Presence::Failed(_)));
     }
 }

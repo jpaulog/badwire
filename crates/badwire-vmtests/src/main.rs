@@ -3,9 +3,13 @@
 //!
 //! ```text
 //! badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
-//!                 [--vm-id <guid>]
+//!                 [--vm-id <guid>] [--windivert <dir>]
 //! badwire-vmtests --list [--suite smoke|full|soak] [--filter <id>]
 //! ```
+//!
+//! `--windivert` names the folder with the unpacked x64 `WinDivert.dll` and `WinDivert64.sys`,
+//! which the harness unpacks in the VM; T-DRV-1 loads the driver from it and reports an error
+//! without it.
 //!
 //! It writes `results.json` and `junit.xml` to `--out`, and each test's files to a folder named
 //! after its ID. `results.json` also says whether it ran elevated. Before any test it reads
@@ -30,7 +34,7 @@ use badwire_vmtests::{dispatch, elevation};
 
 const USAGE: &str = "\
 usage: badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
-                       [--vm-id <guid>]
+                       [--vm-id <guid>] [--windivert <dir>]
        badwire-vmtests --list [--suite smoke|full|soak] [--filter <id>]";
 
 /// The parsed command line.
@@ -41,6 +45,7 @@ struct Args {
     out: Option<PathBuf>,
     probe: Option<PathBuf>,
     vm_id: Option<VmId>,
+    windivert: Option<PathBuf>,
     list: bool,
 }
 
@@ -65,6 +70,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 parsed.vm_id =
                     Some(VmId::parse(&id).ok_or_else(|| format!("--vm-id {id:?} is not a GUID"))?);
             }
+            "--windivert" => parsed.windivert = Some(PathBuf::from(value("--windivert")?)),
             "--list" => parsed.list = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -139,9 +145,11 @@ fn main() -> ExitCode {
         ),
     }
 
+    let context =
+        dispatch::Context { probe: &probe, out: &out, windivert: args.windivert.as_deref() };
     let mut tests = Vec::new();
     for entry in selection.run.iter().chain(&selection.not_implemented) {
-        let report = dispatch::report_for(entry, &guest, &probe, &out);
+        let report = dispatch::report_for(entry, &guest, &context);
         println!(
             "{:<8} {:<10} {:>7.1} s  {}",
             report.result.name(),
@@ -207,6 +215,9 @@ mod tests {
         assert!(args(&["--list"]).unwrap().list);
         let parsed = args(&["--out", "r", "--vm-id", &format!("{{{}}}", ID.to_uppercase())]);
         assert_eq!(parsed.unwrap().vm_id, VmId::parse(ID));
+        let parsed = args(&["--out", "r", "--windivert", "C:\\wd\\x64"]).unwrap();
+        assert_eq!(parsed.windivert, Some(PathBuf::from("C:\\wd\\x64")));
+        assert_eq!(args(&["--out", "r"]).unwrap().windivert, None);
     }
 
     #[test]
@@ -216,6 +227,10 @@ mod tests {
         assert!(args(&["--suite", "nightly", "--out", "r"]).is_err());
         assert!(args(&["--bogus"]).is_err());
         assert_eq!(args(&["--out", "r", "--vm-id"]), Err(String::from("--vm-id needs a value")));
+        assert_eq!(
+            args(&["--out", "r", "--windivert"]),
+            Err(String::from("--windivert needs a value"))
+        );
         assert_eq!(
             args(&["--out", "r", "--vm-id", "win11"]),
             Err(String::from("--vm-id \"win11\" is not a GUID"))
