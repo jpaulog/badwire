@@ -623,6 +623,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "badwire-divert",
  "badwire-doctor",
  "badwire-vmtests",
  "serde",

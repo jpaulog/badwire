@@ -33,6 +33,9 @@ Commands:
   vm-test [--suite smoke|full|soak] [--filter <id>] [--config <path>]
                Restore the VM's checkpoint and run the VM tests in it (section 12). Results go
                to target/vm-results/<timestamp>/ and target/vm-results/latest/
+  vm-test --filter T-DRV-1 --variant <name> [--config <path>]
+               A variant run: T-DRV-1 with another official WinDivert release, the one that
+               [windivert.variants.\"<name>\"] of xtask.toml names. Not a result of T-DRV-1
   help         Show this message";
 
 /// Crates the GUI must never link: it talks to the service only through the
@@ -65,6 +68,8 @@ struct VmTestArgs {
     filter: Option<String>,
     /// `--config`: another `xtask.toml`.
     config: Option<PathBuf>,
+    /// `--variant`: the name of a `[windivert.variants]` table, for a variant run of T-DRV-1.
+    variant: Option<String>,
 }
 
 /// Reads the arguments after `vm-test`.
@@ -82,11 +87,35 @@ fn parse_vm_test(args: &[&str]) -> Result<VmTestArgs, String> {
             }
             "--filter" => parsed.filter = Some(value()?.to_owned()),
             "--config" => parsed.config = Some(PathBuf::from(value()?)),
+            "--variant" => {
+                let name = value()?;
+                // The name goes into messages and into summary.json, and names a table of
+                // xtask.toml, whose names hold these characters only.
+                let plain = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+                if !plain {
+                    return Err(String::from(
+                        "--variant needs the name of a [windivert.variants] table of xtask.toml, \
+                         such as WinDivert-2.2.1-A: ASCII letters, digits, `.`, `_` and `-`",
+                    ));
+                }
+                parsed.variant = Some(name.to_owned());
+            }
             other => return Err(format!("unknown argument `{other}` for vm-test")),
         }
     }
     if parsed.suite.is_none() && parsed.filter.is_none() {
         return Err(String::from("vm-test needs --suite smoke|full|soak, --filter <id>, or both"));
+    }
+    // With a suite there is a filter or none; without one, the check above asked for a filter.
+    // Whether the filter selects T-DRV-1 alone is the catalog's to say: `vm_test::main` asks it.
+    if parsed.variant.is_some() && parsed.suite.is_some() {
+        return Err(String::from(
+            "--variant is for a run of T-DRV-1 alone: use it with --filter T-DRV-1 and without \
+             --suite",
+        ));
     }
     Ok(parsed)
 }
@@ -124,6 +153,7 @@ fn main() -> ExitCode {
         Request::VmTest(args) => vm_test::main(
             args.suite,
             args.filter.as_deref(),
+            args.variant.as_deref(),
             &args.config.unwrap_or_else(config::default_path),
         ),
         Request::Usage(message) => {
@@ -256,12 +286,79 @@ mod tests {
                 suite: None,
                 filter: Some(String::from("T-SMOKE-1")),
                 config: Some(PathBuf::from("x.toml")),
+                variant: None,
             })
         );
         assert!(matches!(parse(&["vm-test"]), Request::Usage(_)));
         assert!(matches!(parse(&["vm-test", "--suite"]), Request::Usage(_)));
         assert!(matches!(parse(&["vm-test", "--suite", "nightly"]), Request::Usage(_)));
         assert!(matches!(parse(&["vm-test", "--suite", "smoke", "--bogus"]), Request::Usage(_)));
+    }
+
+    #[test]
+    fn a_variant_run_is_asked_for_by_name_with_the_filter_and_without_a_suite() {
+        assert_eq!(
+            parse(&["vm-test", "--filter", "T-DRV-1", "--variant", "WinDivert-2.2.1-A"]),
+            Request::VmTest(VmTestArgs {
+                suite: None,
+                filter: Some(String::from("T-DRV-1")),
+                config: None,
+                variant: Some(String::from("WinDivert-2.2.1-A")),
+            })
+        );
+        // In any order, and with another configuration file.
+        assert_eq!(
+            parse(&["vm-test", "--variant", "V_1.0", "--config", "x.toml", "--filter", "t-drv-1"]),
+            Request::VmTest(VmTestArgs {
+                suite: None,
+                filter: Some(String::from("t-drv-1")),
+                config: Some(PathBuf::from("x.toml")),
+                variant: Some(String::from("V_1.0")),
+            })
+        );
+        let usage = |args: &[&str]| match parse(args) {
+            Request::Usage(message) => message,
+            other => panic!("{args:?} parsed as {other:?}"),
+        };
+        let alone = "--variant is for a run of T-DRV-1 alone: use it with --filter T-DRV-1 and \
+             without --suite";
+        // Not with a suite, with or without the filter, and not without the filter.
+        for args in [
+            &["vm-test", "--suite", "full", "--variant", "WinDivert-2.2.1-A"][..],
+            &[
+                "vm-test",
+                "--suite",
+                "full",
+                "--filter",
+                "T-DRV-1",
+                "--variant",
+                "WinDivert-2.2.1-A",
+            ],
+            &["vm-test", "--variant", "WinDivert-2.2.1-A", "--suite", "smoke"],
+        ] {
+            assert_eq!(usage(args), alone, "{args:?}");
+        }
+        assert_eq!(
+            usage(&["vm-test", "--variant", "WinDivert-2.2.1-A"]),
+            "vm-test needs --suite smoke|full|soak, --filter <id>, or both"
+        );
+        assert_eq!(
+            usage(&["vm-test", "--filter", "T-DRV-1", "--variant"]),
+            "--variant needs a value"
+        );
+        // The name is a table's name: nothing that a message or a path could trip on.
+        for bad in ["", "a b", "it's", "..\\x", "a/b", "\u{1b}[2J", "caf\u{e9}"] {
+            let message = usage(&["vm-test", "--filter", "T-DRV-1", "--variant", bad]);
+            assert!(message.starts_with("--variant needs the name of a"), "{bad:?}: {message}");
+        }
+        // Without the option nothing changes.
+        assert_eq!(
+            parse(&["vm-test", "--filter", "T-DRV-1"]),
+            Request::VmTest(VmTestArgs {
+                filter: Some(String::from("T-DRV-1")),
+                ..VmTestArgs::default()
+            })
+        );
     }
 
     #[test]

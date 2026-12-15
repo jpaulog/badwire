@@ -2766,3 +2766,138 @@ Decisions where the spec and the task were silent:
   so every message of a variant run starts with the same three words.
 - **`results.json` is unchanged.** It does not say that the run was a variant run; the
   test's message and its evidence do, and on the host `summary.json` does.
+
+### `cargo xtask vm-test --variant`
+
+What was built:
+
+- **`xtask.toml`** has four tables under `[windivert]`, one per other official archive:
+  `[windivert.variants."WinDivert-2.2.1-A"]`, `..."WinDivert-2.2.0-A"]`,
+  `..."WinDivert-2.2.0-B"]` and `..."WinDivert-2.2.0-C"]`, each with `archive` (under
+  `spikes/driver-probe/variants/`, which git ignores) and `sha256`. `[windivert]`'s own
+  `archive` and `sha256`, the shipped release, are as they were. `config.rs` reads the
+  tables into `WindivertConfig::variants`, sorted by name, and refuses an unknown key in a
+  variant's table as in every other.
+- **`vm-test --variant <name>`** (`main.rs`, `vm_test::main`). A usage error, exit code 2,
+  with `--suite`, without `--filter`, with a name in other characters than a table's name
+  may hold, and when the catalog's selection is not T-DRV-1 alone. A name that `xtask.toml`
+  does not have ends the run with exit code 1 before it has a folder; the message lists the
+  names there are.
+- **The run** (`vm_test.rs`) is a driver run with four differences. `archive` and `payload`
+  take the variant's archive and pin, and the payload script has no copy next to
+  `badwire.exe` (`vm_actions::payload` with `place` false). `doctor-before` and
+  `doctor-after` are recorded as `skipped`, with the reason that doctor checks the release
+  badwire ships only, and no doctor is started. `badwire-vmtests` gets
+  `--windivert <folder> --variant` and no `--badwire`. The verdict of T-DRV-1 is the entry
+  of `results.json`, with no doctor report folded in and no "doctor-before: not run" error.
+  The policy reports, the time limits, the collection and the final restore and start are
+  untouched code.
+- **`summary.json`** has one new key, `variant`: the name in a variant run, null in every
+  other run. `schema_version` stays 1. `warnings` holds `variant run with <name>: not the
+  WinDivert release badwire ships; this is not a result of T-DRV-1's criterion`, and the
+  one-screen summary prints it and names the variant in its first line.
+- **Tests**, all with the fake runner and the fake host: the option's errors; the step list
+  and order of a variant run; the two doctor steps skipped and no doctor launched; the
+  arguments of `badwire-vmtests`; the warning and the key; a refused open; a run that stops
+  early; a variant that the file does not name; a variant's archive that is missing or has
+  another hash; a normal run of T-DRV-1 unchanged, also with the table present. The
+  committed `xtask.toml` is tested to name exactly the four archives with the four hashes,
+  and its names are tested against `badwire_divert`'s `KNOWN_RELEASES` without
+  `DEFAULT_PINS`, one to one.
+
+Decisions where the spec and the task were silent:
+
+- **The shape of the table.** Sub-tables of `[windivert]`, named after the archive. The
+  name may hold ASCII letters, digits, `.`, `_` and `-`, and the table's `archive` must be
+  the path of `<name>.zip` (the case of letters aside), so that a variant cannot be
+  reported under the name of another archive. Errors spell a key as TOML does, with the
+  name quoted: `windivert.variants."WinDivert-2.2.1-A".sha256`.
+- **A name is taken as it is spelled.** `--variant windivert-2.2.1-a` names nothing.
+- **The shipped archive is no variant.** `--variant WinDivert-2.2.2-A` is refused like any
+  name the table does not hold, and the message adds that this release runs without
+  `--variant`. `badwire-vmtests --variant` itself accepts files of 2.2.2-A; the harness
+  simply has no table that brings them.
+- **Which errors are usage errors.** What the command line alone shows (a suite, no filter,
+  a name in other characters) and what the catalog shows (the selection) exit with 2 and
+  leave `latest` alone, like every usage error. A name the file does not have depends on
+  the file, so it ends like an unreadable `xtask.toml`: exit code 1, and `latest` removed.
+  A plan with such a name that reaches `run` all the same is refused at the `archive` step.
+- **One payload script with a switch.** The normal script is the text it was, to the byte:
+  the copy next to `badwire.exe` moved into a constant that the variant form leaves out,
+  and a test holds that the two scripts differ in that block only. The variant form still
+  defines `$bin` and uses it for nothing. `payload_folder` fails the step when a guest
+  reports a copy in a variant run.
+- **The doctor steps stay in the list**, skipped, at their usual places, so a variant run
+  has the nineteen steps of a driver run in the same order.
+- **No doctor before the test, so no guard from it.** In a normal run a `doctor-before`
+  that is not clean ends the run before any test loads a driver. A variant run loads one
+  in a VM that no doctor report showed to be clean. What stands in its place: the restore
+  of the checkpoint just before, and T-DRV-1's own look at the service before it loads
+  anything. This is the test VM only, and it is listed for review below.
+- **The message of a missing variant archive** names the file and the releases page
+  (`https://github.com/basil00/WinDivert/releases`). The harness builds no download URL
+  from a table's name; the comment in `xtask.toml` gives the pattern.
+- **The warning is said first**, after a `latest is STALE` message, and kept whatever
+  happens: a variant run that is refused at the `archive` step carries it too, and its
+  `variant` key is set.
+- **`variant` comes after `filter`** in `summary.json`. `junit.xml` and `results.json` do
+  not name the variant; the test's message, which starts with `variant run of`, is in both.
+- **`latest` shows a variant run** like any other. Whoever reads `latest/summary.json` for
+  T-DRV-1 must read `variant`: the result of a variant run says nothing of the shipped
+  release. Not making `latest` for a variant run was considered and not done: the task did
+  not ask for it, and a run that leaves no `latest` reads as an interrupted one.
+- **`xtask` has `badwire-divert` as a development dependency**, a crate of this workspace,
+  for the one test that compares the names. `Cargo.lock` gained that one line.
+  `cargo xtask check-deps` looks at `badwire-gui` only and is not affected.
+- **Where each hash lives.** The archive hashes are in `xtask.toml` (and, as the expected
+  values, in one test of `config.rs`); the hashes of the two files of each release are in
+  `pin.rs`. The names tie the two tables together.
+
+### Unverified until the VM runs
+
+No variant run was made. Nothing below is known:
+
+- Whether each of the four releases loads in the test VM or Windows refuses it, with which
+  error code, and what the policy reports and the Code Integrity events say of it. That is
+  the question the variant runs exist to answer.
+- That each of the four archives unpacks in the guest to one folder named `x64` with
+  `WinDivert.dll` and `WinDivert64.sys`. The layout was given to the task; the archives were
+  not opened. The payload script looks for the folder by its name and the two files, not by
+  the archive's own folder name.
+- That the payload script without the copy runs in the guest. It was parsed by Windows
+  PowerShell on the host and checked by the rules of `vm_actions`'s tests, never run.
+- That the libraries of 2.2.0 and 2.2.1 refuse an open with `WINDIVERT_FLAG_NO_INSTALL`
+  with 1060 and install nothing. If one installs the driver instead, T-DRV-1 fails at that
+  step and removes the service.
+- That the drivers of 2.2.0 and 2.2.1 register as the service `WinDivert` and report
+  version 2.2. T-DRV-1 looks for, and removes, a service of that name. A driver under
+  another name would be left to the final restore.
+- That `real.rs` passes the variant's policy to the verification on a real machine, and
+  that a file of a known release passes `WinVerifyTrust` and the folder checks there. The
+  fake machine runs the real `PinPolicy::check` and nothing else of `verify`.
+- That the time limit of T-DRV-1 holds for a release that Windows blocks.
+
+### Needs human review, twelfth part
+
+- **The widened gate of the safe load**: `Verified::library_is_known` now accepts the
+  library of any release in `KNOWN_RELEASES`, and the `// SAFETY:` comment of
+  `WinDivert::load` and the one above the first `transmute` in `load_unpinned` rest on the
+  header being identical in the five archives. No `unsafe` block changed, but the argument
+  for one did.
+- **The new public items of `badwire-divert`**: `WINDIVERT_2_2_1_A`, `WINDIVERT_2_2_0_A`,
+  `WINDIVERT_2_2_0_B`, `WINDIVERT_2_2_0_C` and `KNOWN_RELEASES`.
+- **The committed hashes**: the four archive hashes in `xtask.toml` and the file hashes of
+  the four releases in `pin.rs` (four driver files and two libraries: the three 2.2.0
+  archives share one library). They were given to the task and not recomputed by it.
+- **The new flags and the new table**: `badwire-vmtests --variant`,
+  `cargo xtask vm-test --variant <name>`, and `[windivert.variants."<name>"]`.
+- **The new keys**: `variant` in `evidence.json` and `variant` in `summary.json`.
+  `AGENTS.md` lists the keys of `summary.json` without `variant`, and its VM-suite commands
+  without `--variant`. The task did not edit `AGENTS.md`; that is the owner's to do.
+- **A variant run loads a driver without a doctor report before it** (above), in the test
+  VM only.
+- **The spec**: section 3 (the binding bullet and the verification bullet) and section 12
+  (One command, Runs with a driver test, Payload, Doctor, T-DRV-1, the new Variant runs,
+  `summary.json`, Selection). The catalog row of T-DRV-1 is unchanged.
+- **`driver-policy.md`** records the four archives without saying who downloaded or
+  approved them: the task was not told.
