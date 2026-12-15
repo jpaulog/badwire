@@ -20,6 +20,10 @@ file, and the table below is unchanged: what of a driver run may be committed is
 below, the owner's call, which has not been made. See the tenth part of
 `docs/findings/vm-harness.md`.
 
+Third update of 15 December 2026: the owner has ruled on conflict 8 (a summary may be
+recorded, the result files may not), and the 2.2.2-A row for evaluation mode is filled:
+"Results" below.
+
 ## What was built
 
 `spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task
@@ -416,11 +420,16 @@ One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2
 
 ## Results
 
-**Not run yet.** One row per variant and policy mode, filled from `results/<variant>.json`.
+**Run for one variant in one mode.** The 2.2.2-A row for evaluation mode is filled, from four
+runs of T-DRV-1 through `cargo xtask vm-test` on 15 December 2026 ("What the 2.2.2-A runs
+showed" below). Every other row is still not run. The rows were meant to come from
+`run-matrix.ps1` and `results/<variant>.json`; that script has not run, and this row comes
+from the harness's `summary.json`, `evidence.json`, the two policy reports and the collected
+Event Log of each run. Those files stay out of git.
 
 | Variant | Policy mode (`driver_policy.mode`) | Windows build | Outcome | Error code | Driver version | 3076 / 3077 | `.sys` signer chain | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| WinDivert-2.2.2-A | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
+| WinDivert-2.2.2-A | evaluation | 26300.10251 | loaded, opened, closed, removed | none | 2.2 | 0 / 0 | Sectigo EV chain valid; a nested Microsoft signature is present but was not validated (below) | T-DRV-1 passed, 4 runs of 4 |
 | WinDivert-2.2.1-A | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.0-A | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.0-B | evaluation | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
@@ -430,6 +439,64 @@ One archive is on the host, zipped, at `spikes/driver-probe/variants/WinDivert-2
 | WinDivert-2.2.0-A | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.0-B | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 | WinDivert-2.2.0-C | enforcement | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
+
+### What the 2.2.2-A runs showed (evaluation mode)
+
+Recorded on the owner's ruling of 15 December 2026 (conflict 8 below): a summary, not the
+result files. Machine and account names are left out.
+
+- **Machine.** The Hyper-V test VM, restored from its `clean` checkpoint before every run:
+  Windows 11 Pro 26H2, build 26300.10251, Generation 2, Secure Boot on, virtualization-based
+  security off (no memory integrity). It has 16 virtual processors and dynamic memory, not
+  the reference VM's 4 and static 8 GB.
+- **Policy.** `CiTool.exe -lp -json` lists the audit policy
+  `{784C4414-79F4-4C32-A6A5-F0FB42A51D0D}` and not the enforce policy
+  `{8F9CB695-5D48-48D6-A329-7202B44607E3}`: mode `evaluation`, before and after each run.
+- **Runs.** Four, at the commits `a40afef`, `2a85293`, `f96af45` and `d919f01` of the M0-09
+  branch. All four passed; none was retried. The last three include `badwire doctor` and the
+  open with `WINDIVERT_FLAG_NO_INSTALL`.
+- **Files.** `WinDivert.dll` and `WinDivert64.sys` from `x64/` of the archive had the pinned
+  SHA-256 in the guest. `WinVerifyTrust` answered `TRUST_E_NOSIGNATURE` (0x800B0100) for the
+  library and a valid signature for the driver file.
+- **Load.** `WinDivertOpen` (NETWORK layer, filter `false`, SNIFF) returned a handle in
+  1.3 to 2.2 s; the Service Control Manager logged event 7045 (service `WinDivert`
+  installed) and WinDivert logged 12589 "WinDivert2.2 LOAD". Both version parameters read
+  2 and 2. The handle closed.
+- **Removal.** `sc.exe stop WinDivert` took the service from RUNNING to STOPPED, the next
+  query answered 1060 (no such service) and the service's registry key was gone. No
+  `sc.exe delete` was needed. WinDivert logged 12589 "UNLOAD".
+- **No install without the driver.** With no driver loaded, the open with
+  `WINDIVERT_FLAG_NO_INSTALL` failed with 1060 and left neither a service nor a registry key
+  (three runs).
+- **Code Integrity.** No event 3076 (audited) and no event 3077 (blocked) that names
+  WinDivert, in the policy report taken after each run and in doctor's check.
+- **Signer of `WinDivert64.sys`, as `Get-AuthenticodeSignature` reports it.** Status `Valid`.
+  Subject `CN=成都密思听科技有限公司` (serial number 91510107MA7E8Y2876), issued by
+  `Sectigo Public Code Signing CA EV R36`, thumbprint
+  `043589F75FCE2795E7F2CC3E526D46784D5DDAB3`, certificate valid until 25 May 2023, with a
+  timestamp by `Sectigo RSA Time Stamping Signer #3`.
+- **A second, nested signature.** Read on the host from the bytes of the zip entry, never
+  written to disk: the certificate table (21,440 bytes) holds the nested-signature attribute
+  (OID 1.3.6.1.4.1.311.2.4.1) and the names "Microsoft Windows Hardware Compatibility
+  Publisher", "Microsoft Windows Third Party Component CA 2014" and "Microsoft Root
+  Certificate Authority 2010". These are strings found in the block. No chain was built or
+  validated for them.
+
+What this does **not** show:
+
+- **Nothing about enforcement.** The policy only audits on this VM. T-DRV-2 is undecided, and
+  WinDivert issue 414 reports error 1275 for this same variant on this build once the policy
+  enforces.
+- **No audit event is weak evidence.** The second policy report is taken about half a minute
+  after the load, and Code Integrity events can be written later than that. An audit policy
+  that would block this driver should have logged 3076; that none appeared fits the nested
+  Microsoft signature, but that signature was not validated, so the link is a guess.
+- **The verification used the network.** In each run, at verification time, CAPI2 logged
+  event 4097, "Successful auto update of third-party root certificate", for "Sectigo Public
+  Code Signing Root R46" and "USERTrust RSA Certification Authority". A machine with no
+  route to Windows Update might not accept the driver file's signature. Open question for
+  the installer.
+- **One machine, one build.** An Insider build, freshly restored each time.
 
 Archive hashes (SHA-256, recorded at download):
 
@@ -526,6 +593,15 @@ These are reported, not resolved:
    refuses a run unless the zipped archive has the pinned hash. They identify inputs; they are
    not what a probe found. Whether they nevertheless fall under "probe results" is still the
    owner's ruling, and nothing was decided here. No result table is filled in.
+
+   *Ruling, 15 December 2026.* Asked whether the T-DRV-1 result and an evidence summary
+   (pass, version, policy mode, signer names) may be recorded in `docs/findings/`, the owner
+   answered yes. So: a summary of a driver run, with its error codes, event IDs, signer names
+   and the hashes of its inputs, may be committed here. The raw result files
+   (`target/vm-results/`, `results/*.json`) stay out of git, and so do machine and account
+   names. `AGENTS.md` said "never commit ... probe results" without this distinction; its
+   sentence now says "raw probe result files" and points here. That edit of a safety rule
+   is for the owner to confirm.
 9. **Spec questions this work raises.** The spec was not edited (outside this task's files).
    - *Section 3, "The driver installs itself on the first `WinDivertOpen` call".* The 2.2.2
      source says more (see "One variant per clean machine"): `WinDivertOpen` uses a WinDivert

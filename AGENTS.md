@@ -96,8 +96,9 @@ cargo xtask vm-test --filter <test-id>
   VM included. Reading it is allowed.
 - Never weaken the fail-open behaviour or the blast-radius limits of §10 without a spec change in
   the same commit, and flag that change for human review.
-- Never commit secrets (passwords, tokens, keys), WinDivert binaries or probe results. The VM
-  password stays in Windows Credential Manager, and `xtask.toml` holds no secrets.
+- Never commit secrets (passwords, tokens, keys), WinDivert binaries or raw probe result files;
+  a summary of a run goes in `docs/findings/`. The VM password stays in Windows Credential
+  Manager, and `xtask.toml` holds no secrets.
 - Never add code that hides the tool from security products (§10, Coexistence).
 
 ## Task shape and definition of done (§13, Working with agents)

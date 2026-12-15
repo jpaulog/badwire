@@ -2564,8 +2564,8 @@ This part corrects the record; it changes no behaviour and holds no result of a 
 - So the sentences of those parts that say nothing has run in the VM, that no driver has been
   loaded, and that the fourth "Done when" item is open describe the time they were written.
   Each now points here.
-- **What the runs showed is not written in this file.** `AGENTS.md` says never to commit probe
-  results, and whether a summary of a driver run may be recorded in `docs/findings/` is
+- **What the runs showed is not written in this file.** (Ruled on since: eleventh part.)
+  `AGENTS.md` says never to commit probe results, and whether a summary of a driver run may be recorded in `docs/findings/` is
   conflict 8 of `driver-policy.md`, the owner's call, which has not been made. Until it is,
   the lists of "unverified until the VM run" items in the fourth to ninth parts are left as
   they were written, although the runs exercised several of them. The run folders are under
@@ -2624,3 +2624,46 @@ The ninth part had no list of its own:
 - The `AGENTS.md` bullet above.
 - Still open for the owner from earlier parts: whether `badwire doctor` may run on a
   development host, and what of a driver run may be committed (conflict 8).
+
+## Eleventh part: what the T-DRV-1 runs settled
+
+Recorded on the owner's ruling of 15 December 2026 that a summary of a driver run may be
+committed (conflict 8 of `driver-policy.md`, whose "Results" section holds what the runs
+showed of the driver). This part is about the harness, the binding and doctor. The tenth
+part's sentence that the results are not written here was true until this ruling.
+
+Four runs of `cargo xtask vm-test --filter T-DRV-1`, at `a40afef`, `2a85293`, `f96af45` and
+`d919f01`, all passed without a retry; the first took 76 s and the others 109 to 119 s, of
+which the test itself took 2.8 s without doctor and 39.5 s with it. One run of
+`--suite smoke` at `a227017` passed in 109 s.
+
+Points the earlier parts list as unverified, and what the runs showed:
+
+- **The held files do not get in the way.** With `WinDivert.dll` and `WinDivert64.sys` held
+  open without write or delete sharing, `LoadLibraryExW` succeeded and the driver service
+  started from the held file. No sharing violation (error 32).
+- **The path checks accept the guest's folders.** Neither `C:\badwire-test\bin` nor the
+  unpacked `x64` folder was refused as redirected or as holding a reparse point, by `verify`
+  or by doctor's own resolution (`launch_folder` was null: the launch path was the resolved
+  one).
+- **`WINDIVERT_FLAG_NO_INSTALL` refuses.** With no driver loaded the pinned library answered
+  1060 and installed nothing. Until these runs that rested on reading WinDivert's source.
+- **Doctor, elevated, on a real machine.** All six checks were `ok` before, during and after:
+  real `CiTool.exe` output was parsed (mode `evaluation`), the event query ran, and the
+  detached start with redirected JSON, the 240 s and 200 s limits and the guest copy of the
+  two files next to `badwire.exe` all worked. Each report was a JSON document.
+- **A second handle while the test holds its own.** During the test doctor opened its SNIFF
+  handle on the running driver, read version 2.2 and closed it.
+- **The second restore.** Each run ended with `clean` restored and the VM started again.
+- **A program the harness starts detached in the guest runs elevated:** doctor's `elevation`
+  check was `ok` in every report.
+
+Still shown by no run, only by fakes and local tests:
+
+- Every failure path: a `doctor-before` that is not clean, an open with `NO_INSTALL` that is
+  not refused, a driver that Windows blocks, the removal's `delete` branch and its late
+  look, a test that reaches its time limit, the stop script's answer across PowerShell
+  Direct, and the watchdog during a driver run.
+- Ctrl-C during a driver run, and a bug check inside `WinDivertOpen`.
+- The link refusals on a real installation: no run had a link, a substituted drive, a short
+  name, a mounted volume or a cloud provider's folder on its path.
