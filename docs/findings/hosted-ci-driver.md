@@ -20,6 +20,11 @@ table below is empty. Nothing in this file is a result.
 5. Unpack, run `policy-report.ps1` (`policy-before.json`), run `driver-probe.exe --pretty <x64
    folder>` (`probe.json`), run `policy-report.ps1` again (`policy-after.json`). The probe's and
    the scripts' exit codes are saved in `*.exit` files, not propagated.
+   The two policy-report steps start `powershell.exe` from `cmd`, not from `pwsh`: a Windows
+   PowerShell that inherits PowerShell 7's `PSModulePath` can fail to load its own modules (seen
+   in this repository's CI, `vm-harness.md`), and `cmd` writes the script's output to the file
+   byte for byte. The checkout keeps no token (`persist-credentials: false`), since the job
+   runs third-party binaries.
 6. Verdict: write `verdict.json` and the job summary.
 7. Upload the output folder as the artefact `hosted-driver-experiment`, with `if: always()`.
 

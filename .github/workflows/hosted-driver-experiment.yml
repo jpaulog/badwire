@@ -28,6 +28,9 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The job runs third-party binaries: leave no token in the checkout's git config.
+          persist-credentials: false
 
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
@@ -92,15 +95,15 @@ jobs:
           "WINDIVERT_X64=$x64" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Policy report before the probe
-        shell: pwsh
+        # The script is written for Windows PowerShell 5.1. It is started from cmd, not from
+        # pwsh: a powershell.exe that inherits PowerShell 7's PSModulePath can fail to load its
+        # own modules, and cmd writes the script's bytes to the file unchanged. The exit code is
+        # saved, not propagated: the verdict step reads it.
+        shell: cmd
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File spikes/driver-probe/policy-report.ps1 |
-            Out-File -Encoding utf8 (Join-Path $out 'policy-before.json')
-          $code = $LASTEXITCODE
-          $code | Out-File -Encoding ascii (Join-Path $out 'policy-before.exit')
-          if ($code -ne 0) { Write-Warning "policy-report.ps1 exited with $code" }
-          exit 0
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File spikes\driver-probe\policy-report.ps1 > "%RUNNER_TEMP%\hosted-driver-out\policy-before.json"
+          > "%RUNNER_TEMP%\hosted-driver-out\policy-before.exit" echo %ERRORLEVEL%
+          exit /b 0
 
       - name: Run driver-probe
         # This is the step that loads the driver. The probe's own exit code is saved, not
@@ -118,16 +121,12 @@ jobs:
 
       - name: Policy report after the probe
         if: always()
-        shell: pwsh
+        shell: cmd
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
-          if (-not (Test-Path -LiteralPath $out)) { exit 0 }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File spikes/driver-probe/policy-report.ps1 |
-            Out-File -Encoding utf8 (Join-Path $out 'policy-after.json')
-          $code = $LASTEXITCODE
-          $code | Out-File -Encoding ascii (Join-Path $out 'policy-after.exit')
-          if ($code -ne 0) { Write-Warning "policy-report.ps1 exited with $code" }
-          exit 0
+          if not exist "%RUNNER_TEMP%\hosted-driver-out\" exit /b 0
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File spikes\driver-probe\policy-report.ps1 > "%RUNNER_TEMP%\hosted-driver-out\policy-after.json"
+          > "%RUNNER_TEMP%\hosted-driver-out\policy-after.exit" echo %ERRORLEVEL%
+          exit /b 0
 
       - name: Verdict
         # Decides from the probe's exit code and JSON. Written to the job summary and to
@@ -186,6 +185,10 @@ jobs:
             # match the exit code.
             $why += "driver-probe exited with $probeExit, outcome '$outcome': it could not attempt the open"
             if ($null -ne $probe -and $probe.problems) { $why += @($probe.problems) }
+          }
+          foreach ($name in 'policy-before', 'policy-after') {
+            $code = Read-Exit "$name.exit"
+            if ($null -ne $code -and $code -ne 0) { $why += "policy-report.ps1 ($name) exited with $code" }
           }
           if ($null -eq $before -or $null -eq $after) {
             $why += 'a policy-report.ps1 output is missing or is not valid JSON'
