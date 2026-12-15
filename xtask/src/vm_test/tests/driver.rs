@@ -430,7 +430,7 @@ fn a_driver_test_that_hangs_is_stopped_at_its_limit_and_the_vm_is_restored() {
     let reason = summary.reason.as_deref().unwrap();
     assert!(
         reason.starts_with(
-            "the process did not finish within 360 s; 1 of its processes in the VM were stopped"
+            "the process did not finish within 360 s; 1 of its processes in the VM was stopped"
         ),
         "{reason}"
     );
@@ -639,7 +639,8 @@ fn a_doctor_that_does_not_finish_is_stopped_and_the_run_goes_on() {
     assert_eq!(
         before.detail,
         format!(
-            "the process did not finish within {} s; 1 of its processes in the VM were stopped",
+            "the process did not finish within {} s; 1 of its processes in the VM was stopped: \
+             badwire-vmtests.exe (100)",
             DOCTOR_LIMIT.as_secs()
         )
     );

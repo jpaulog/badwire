@@ -1338,12 +1338,23 @@ impl Run<'_> {
     }
 
     /// Stops the harness's processes in the guest. Returns what happened, for a message, or
-    /// why the guest gave no answer.
+    /// why the guest gave no answer. A process that survives is a warning of the run: it may
+    /// hold its output files open, or still write them, while they are collected.
     fn stop_guest_processes(&mut self) -> Result<String, String> {
         let script = vm_actions::stop(&self.vm_id, &self.config.vm.credential);
         match self.guest::<Stopped>("stopping the processes in the VM", &script) {
             Ok(stopped) => {
-                Ok(format!("{} of its processes in the VM were stopped", stopped.stopped.len()))
+                if let Some(survivors) = stopped.survivors() {
+                    let run = if stopped.alive.len() == 1 { "runs" } else { "run" };
+                    let told = if stopped.alive.len() == 1 { "it was" } else { "they were" };
+                    let warning = format!(
+                        "{survivors} still {run} in the VM after {told} told to stop: {}",
+                        vm_actions::PARTIAL
+                    );
+                    self.say(&warning);
+                    self.warnings.push(warning);
+                }
+                Ok(stopped.message())
             }
             Err(GuestError::Failed(reason)) => Ok(reason),
             Err(GuestError::NoAnswer(reason)) => Err(reason),

@@ -1636,3 +1636,35 @@ signature".
 `Duration`s overflows. No limit in the catalog comes near that, so nothing changes for a
 run; the sum is now a fold with `saturating_add`, and a test adds limits of `Duration::MAX`
 and expects the suite's limit.
+
+### The stop in the guest says which processes are gone
+
+The review's point: the `stop` script called `Stop-Process -Force -ErrorAction
+SilentlyContinue` for each process of the harness's bin folder and then reported every
+process ID it had tried as stopped. `Stop-Process` returns before the process is gone, and
+with its error silenced it says nothing when it could not end one.
+
+Now the guest's part of the script lists the processes (ID, name, creation time), tells each
+to stop, and then looks for each again by its ID and its creation time, every 200 ms for at
+most 5 s. Its answer has two lists, `stopped` and `alive`, each of `{ id, name }`. All of
+it is still inside the one guest script block, so the guard test covers it; `Start-Sleep`
+joined the list of commands a harness script may use.
+
+The harness's message names the processes ("1 of its processes in the VM was stopped:
+badwire-vmtests.exe (100)"). When one survives, the message says which, the run's reason
+carries it, and the summary's `warnings` gets "... still runs in the VM after it was told to
+stop: what is collected from the VM may be partial". That warning is also given when the
+stop after a failed switch part of T-SMOKE-1 leaves the echo server running, where the
+message itself was not kept. The run goes on to the collection either way.
+
+Checked on this host, not in a VM: a test runs the guest's part of the script locally
+against one process that the test itself starts, a copy of `ping.exe` in a temporary folder
+of its own that pings `127.0.0.1`. With `Stop-Process` replaced by a function that does
+nothing, the process is reported under `alive` and still runs; with the real cmdlet it is
+reported under `stopped` and is gone; a third call finds nothing. The script matches
+processes by the folder of their program, so nothing else on the host is in its reach.
+
+Not changed: a process is told to stop by its ID, a moment after the listing. In the guest a
+reused ID in that moment would stop another process of a VM that is restored before the next
+run anyway; the look afterwards compares the creation time, so such a process is not then
+reported as one of the harness's.

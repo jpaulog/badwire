@@ -189,11 +189,73 @@ pub(crate) struct FileText {
     pub(crate) text: Option<String>,
 }
 
-/// The guest processes the harness stopped.
+/// A process in the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct GuestProcess {
+    /// Its process ID.
+    pub(crate) id: u32,
+    /// The name of its program, such as `badwire-probe.exe`.
+    pub(crate) name: String,
+}
+
+/// What became of the guest processes the harness told to stop. `Stop-Process` returns before
+/// a process is gone and is silent when it fails, so the guest looks afterwards.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Stopped {
-    /// Their process IDs.
-    pub(crate) stopped: Vec<u32>,
+    /// The processes that are gone.
+    pub(crate) stopped: Vec<GuestProcess>,
+    /// The processes that still ran [`STOP_WAIT_S`] seconds after they were told to stop.
+    pub(crate) alive: Vec<GuestProcess>,
+}
+
+impl Stopped {
+    /// What happened, for a step's detail or a run's reason.
+    pub(crate) fn message(&self) -> String {
+        let gone = self.stopped.len();
+        if self.alive.is_empty() {
+            return match gone {
+                0 => String::from("none of its processes ran in the VM any more"),
+                1 => format!("1 of its processes in the VM was stopped: {}", list(&self.stopped)),
+                _ => format!(
+                    "{gone} of its processes in the VM were stopped: {}",
+                    list(&self.stopped)
+                ),
+            };
+        }
+        let still = match self.alive.len() {
+            1 => String::from("1 of its processes in the VM still runs after it was told to stop"),
+            count => {
+                format!("{count} of its processes in the VM still run after they were told to stop")
+            }
+        };
+        let rest = match gone {
+            0 => String::from("none is gone"),
+            1 => format!("1 is gone: {}", list(&self.stopped)),
+            _ => format!("{gone} are gone: {}", list(&self.stopped)),
+        };
+        format!("{still}: {}; {rest}; {PARTIAL}", list(&self.alive))
+    }
+
+    /// The processes that survived, listed; `None` when none did.
+    pub(crate) fn survivors(&self) -> Option<String> {
+        (!self.alive.is_empty()).then(|| list(&self.alive))
+    }
+}
+
+/// What a process that survives the stop means for the run: it may hold its output files
+/// open, or still write them, while they are collected.
+pub(crate) const PARTIAL: &str = "what is collected from the VM may be partial";
+
+/// `processes` as `name (id)`, separated by commas.
+fn list(processes: &[GuestProcess]) -> String {
+    let named: Vec<String> = processes
+        .iter()
+        .map(|process| match process.name.as_str() {
+            "" => format!("process {}", process.id),
+            name => format!("{name} ({})", process.id),
+        })
+        .collect();
+    named.join(", ")
 }
 
 /// What the collection copied.
@@ -639,19 +701,44 @@ if (-not (Test-Path -LiteralPath $path)) {
     guest("read", vm_id, target, &[quote(path), limit.to_string()], inner, DIRECT_TIMEOUT)
 }
 
-/// Stops every guest process that runs a program from the harness's bin folder.
-pub(crate) fn stop(vm_id: &str, target: &str) -> Script {
-    let inner = r#"param($bin)
-$stopped = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
+/// How long the guest waits, in seconds, for the processes it told to stop to be gone.
+pub(crate) const STOP_WAIT_S: u32 = 5;
+
+/// The guest's part of [`stop`]. `Stop-Process -Force` returns before the process is gone and,
+/// with its errors silenced, says nothing when it could not end one. So each process is looked
+/// for again, by its ID and its creation time, for at most `$wait` seconds, and the answer
+/// says which are gone and which still run.
+const STOP_INNER: &str = r#"param($bin, $wait)
+$found = @(foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
     $path = [string]$process.ExecutablePath
     if ($path.StartsWith($bin, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
-        [int]$process.ProcessId
+        [pscustomobject]@{ id = [int]$process.ProcessId; name = [string]$process.Name; created = $process.CreationDate }
     }
 })
-[pscustomobject]@{ stopped = $stopped }"#;
+foreach ($one in $found) {
+    Stop-Process -Id $one.id -Force -ErrorAction SilentlyContinue
+}
+$deadline = [DateTime]::UtcNow.AddSeconds([int]$wait)
+while ($true) {
+    $alive = @(foreach ($one in $found) {
+        $now = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $one.id)
+        if ($null -ne $now -and $now.CreationDate -eq $one.created) { $one }
+    })
+    if ($alive.Count -eq 0 -or [DateTime]::UtcNow -ge $deadline) { break }
+    Start-Sleep -Milliseconds 200
+}
+$aliveIds = @(foreach ($one in $alive) { $one.id })
+[pscustomobject]@{
+    stopped = @(foreach ($one in $found) { if ($aliveIds -notcontains $one.id) { [pscustomobject]@{ id = $one.id; name = $one.name } } })
+    alive = @(foreach ($one in $alive) { [pscustomobject]@{ id = $one.id; name = $one.name } })
+}"#;
+
+/// Stops every guest process that runs a program from the harness's bin folder, and reports
+/// which of them are gone and which still run ([`Stopped`]).
+pub(crate) fn stop(vm_id: &str, target: &str) -> Script {
     let bin = format!("{GUEST_BIN}\\");
-    guest("stop", vm_id, target, &[quote(&bin)], inner, DIRECT_TIMEOUT)
+    let arguments = [quote(&bin), STOP_WAIT_S.to_string()];
+    guest("stop", vm_id, target, &arguments, STOP_INNER, DIRECT_TIMEOUT)
 }
 
 /// Writes the guest's System and Application Event Log entries since `since_ms` to
@@ -910,6 +997,7 @@ mod tests {
     /// and check every command against the list of what this module may run.
     #[cfg(windows)]
     mod windows {
+        use std::path::PathBuf;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         use serde::Deserialize;
@@ -949,6 +1037,7 @@ mod tests {
                     "New-NetFirewallRule",
                     "Invoke-CimMethod",
                     "Stop-Process",
+                    "Start-Sleep",
                     "Set-Content",
                     "Expand-Archive",
                 ]
@@ -1599,6 +1688,93 @@ $redirections = @($ast.FindAll({{ param($node) $node -is [System.Management.Auto
             for word in ["Set-ExecutionPolicy", "Invoke-Expression", "Add-Type", "::WriteAll"] {
                 assert!(!text.contains(word), "policy-report.ps1 contains {word}");
             }
+        }
+
+        /// A copy of `ping.exe` in a folder of its own, pinging this machine for two minutes:
+        /// a process for the stop script to find by its folder. It is ended, and the folder
+        /// removed, when this goes.
+        struct Sleeper {
+            folder: PathBuf,
+            child: std::process::Child,
+        }
+
+        impl Sleeper {
+            fn start() -> Self {
+                static NEXT: AtomicU32 = AtomicU32::new(0);
+                let folder = std::env::temp_dir().join(format!(
+                    "badwire-xtask-stop-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                // The long form of the path, which is the one Windows reports for the process.
+                let folder = std::fs::canonicalize(&folder).unwrap();
+                let folder = PathBuf::from(
+                    folder.display().to_string().trim_start_matches(r"\\?\").to_owned(),
+                );
+                let system = std::env::var("SystemRoot").unwrap();
+                let program = folder.join("sleeper.exe");
+                std::fs::copy(Path::new(&system).join("System32").join("PING.EXE"), &program)
+                    .unwrap();
+                let child = std::process::Command::new(&program)
+                    .args(["-n", "120", "127.0.0.1"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                Self { folder, child }
+            }
+
+            /// The folder with a backslash at its end, as the stop script takes it.
+            fn bin(&self) -> String {
+                format!("{}\\", self.folder.display())
+            }
+        }
+
+        impl Drop for Sleeper {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_dir_all(&self.folder);
+            }
+        }
+
+        /// Runs the guest's part of the stop script on this machine, for the programs under
+        /// `bin`, after the PowerShell text `before`.
+        fn stop_here(bin: &str, before: &str, wait: u32) -> Stopped {
+            let (params, rest) = STOP_INNER.split_once('\n').unwrap();
+            let body = format!(
+                "{before}\n$answer = & {{\n{params}\n$ErrorActionPreference = 'Stop'\n{rest}\n}} {} \
+                 {wait}\n$answer",
+                quote(bin)
+            );
+            let script = Script { name: "stop-here", body, timeout: Duration::from_secs(60) };
+            call(&WindowsPowerShell::new(), &script).unwrap()
+        }
+
+        #[test]
+        fn the_stop_reports_the_processes_that_are_gone_and_those_that_still_run() {
+            // Only the process this test starts, from a folder this test makes, is stopped.
+            let mut sleeper = Sleeper::start();
+            let bin = sleeper.bin();
+            let it = GuestProcess { id: sleeper.child.id(), name: String::from("sleeper.exe") };
+
+            // A stop that does nothing, as when Stop-Process fails and its error is silenced:
+            // the process is looked for again and reported as still running.
+            let answer = stop_here(&bin, "function Stop-Process { }", 1);
+            assert_eq!(answer, Stopped { stopped: vec![], alive: vec![it.clone()] });
+            assert!(sleeper.child.try_wait().unwrap().is_none(), "the process was not stopped");
+
+            // The real stop: the process is gone, and reported as gone.
+            let answer = stop_here(&bin, "", STOP_WAIT_S);
+            assert_eq!(answer, Stopped { stopped: vec![it], alive: vec![] });
+            assert!(!sleeper.child.wait().unwrap().success());
+
+            // Nothing is left to stop.
+            let answer = stop_here(&bin, "", STOP_WAIT_S);
+            assert_eq!(answer, Stopped { stopped: vec![], alive: vec![] });
         }
 
         #[test]
