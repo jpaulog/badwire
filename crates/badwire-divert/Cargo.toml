@@ -13,6 +13,20 @@ workspace = true
 [dependencies]
 # `Packet`, `PacketMeta`, `Nanos` and the process and endpoint types.
 badwire-core = { path = "../badwire-core" }
+# SHA-256 of the WinDivert files, for the pin check before they are loaded (section 3).
+sha2 = { version = "0.11.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# WinVerifyTrust for the Authenticode check, and LoadLibraryExW and GetProcAddress to load
+# WinDivert.dll at run time. WinDivert's own functions are declared in `windivert::sys`.
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_System_LibraryLoader",
+] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

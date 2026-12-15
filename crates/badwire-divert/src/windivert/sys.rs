@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Every foreign call of the WinDivert binding, and so all of this crate's `unsafe` code.
+//!
+//! Two groups of calls live here:
+//!
+//! - **WinDivert.** `WinDivert.dll` is loaded at run time and three of its exports are called:
+//!   `WinDivertOpen`, `WinDivertGetParam` and `WinDivertClose`. The declarations are written
+//!   from the WinDivert 2.2 documentation and `windivert.h` of release 2.2.2; the header is not
+//!   copied.
+//! - **Authenticode.** `WinVerifyTrust` checks a file's signature. It only reads the file.
+//!
+//! Everything that leaves this module is owned data or a type whose methods keep the
+//! invariants: errors are Win32 codes, and a handle is closed exactly once.
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, c_char, c_int};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows_sys::core::BOOL;
+
+use super::error::{LoadError, Win32Error};
+use super::verify::Verified;
+
+/// `HANDLE WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority,
+/// UINT64 flags)`. `windivert.h` names no calling convention, so it is the C default, which is
+/// the only one on x86-64. `WINDIVERT_LAYER` is a C enum, so an `int`.
+type WinDivertOpenFn = unsafe extern "C" fn(*const c_char, c_int, i16, u64) -> HANDLE;
+/// `BOOL WinDivertClose(HANDLE handle)`.
+type WinDivertCloseFn = unsafe extern "C" fn(HANDLE) -> BOOL;
+/// `BOOL WinDivertGetParam(HANDLE handle, WINDIVERT_PARAM param, UINT64 *pValue)`.
+type WinDivertGetParamFn = unsafe extern "C" fn(HANDLE, c_int, *mut u64) -> BOOL;
+/// The type `GetProcAddress` returns a symbol as, before it is cast to its real signature.
+type RawProc = unsafe extern "system" fn() -> isize;
+
+/// The calling thread's last Win32 error code. Read it right after the call that failed,
+/// before anything else can change it.
+fn last_error() -> Win32Error {
+    Win32Error::new(std::io::Error::last_os_error().raw_os_error().map_or(0, i32::cast_unsigned))
+}
+
+/// `path` as a NUL-terminated UTF-16 string, or `None` if it holds a NUL character.
+pub(super) fn to_wide(path: &Path) -> Option<Vec<u16>> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    Some(wide)
+}
+
+/// Size of a wintrust structure for its `cbStruct` member.
+fn struct_size<T>() -> u32 {
+    u32::try_from(size_of::<T>()).unwrap_or(u32::MAX)
+}
+
+/// What `WinVerifyTrust` returns for the file at `wide`, a NUL-terminated UTF-16 path: 0 when
+/// its Authenticode signature verified, otherwise an HRESULT such as `TRUST_E_NOSIGNATURE`.
+///
+/// The check is `WINTRUST_ACTION_GENERIC_VERIFY_V2` on the embedded signature that Windows
+/// chooses (no `WINTRUST_SIGNATURE_SETTINGS`), with no user interface, no revocation check and
+/// no network retrieval. It only reads the file.
+pub(super) fn trust_status(wide: &[u16]) -> i32 {
+    // The caller's slice ends in a NUL (`to_wide`); a slice that does not is refused here, so
+    // the pointer below always names a terminated string.
+    if wide.last() != Some(&0) {
+        return windows_sys::Win32::Foundation::E_INVALIDARG;
+    }
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: struct_size::<WINTRUST_FILE_INFO>(),
+        pcwszFilePath: wide.as_ptr(),
+        hFile: ptr::null_mut(),
+        pgKnownSubject: ptr::null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: struct_size::<WINTRUST_DATA>(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &raw mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `data` is a fully initialised WINTRUST_DATA whose cbStruct is its size; its file
+    // info points to `file`, whose path is `wide`, checked above to end in a NUL; every other
+    // pointer member is null, which the API allows. `file`, `wide`, `action` and `data` outlive
+    // this call and the CLOSE call below. INVALID_HANDLE_VALUE as the window means no user
+    // interface, as does WTD_UI_NONE.
+    let status =
+        unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &raw mut action, (&raw mut data).cast()) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: the same structures, still alive and unmoved; CLOSE releases the state that the
+    // VERIFY call stored in `data.hWVTStateData`, which nothing else has read or freed.
+    let _ =
+        unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &raw mut action, (&raw mut data).cast()) };
+    status
+}
+
+/// A WinDivert layer a handle can be opened on (`WINDIVERT_LAYER` in `windivert.h`).
+///
+/// Only the layer this crate uses so far; the others of section 3 come with the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Layer {
+    /// `WINDIVERT_LAYER_NETWORK` (0): packets to and from this machine.
+    Network,
+}
+
+impl Layer {
+    /// The `WINDIVERT_LAYER` value in `windivert.h`.
+    fn code(self) -> c_int {
+        match self {
+            Self::Network => 0,
+        }
+    }
+}
+
+/// The flags of `WinDivertOpen` (`WINDIVERT_FLAG_*` in `windivert.h`).
+///
+/// Only [`OpenFlags::SNIFF`] exists so far: every handle this crate can open today copies
+/// packets and diverts none. The flags of section 3 come with the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpenFlags(u64);
+
+impl OpenFlags {
+    /// `WINDIVERT_FLAG_SNIFF` (0x0001): the handle gets copies of the packets that match its
+    /// filter; the packets themselves are not diverted.
+    pub const SNIFF: Self = Self(0x0001);
+
+    /// The flag bits as `WinDivertOpen` takes them.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+}
+
+/// A `WinDivertGetParam` parameter (`WINDIVERT_PARAM` in `windivert.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Param {
+    /// `WINDIVERT_PARAM_VERSION_MAJOR` (3): the loaded driver's major version.
+    VersionMajor,
+    /// `WINDIVERT_PARAM_VERSION_MINOR` (4): the loaded driver's minor version.
+    VersionMinor,
+}
+
+impl Param {
+    /// The `WINDIVERT_PARAM` value in `windivert.h`.
+    fn code(self) -> c_int {
+        match self {
+            Self::VersionMajor => 3,
+            Self::VersionMinor => 4,
+        }
+    }
+}
+
+/// The WinDivert exports this crate calls, from a `WinDivert.dll` that stays loaded until the
+/// process exits.
+#[derive(Debug)]
+pub struct WinDivert {
+    open: WinDivertOpenFn,
+    close: WinDivertCloseFn,
+    get_param: WinDivertGetParamFn,
+}
+
+/// Looks up one export of `module`.
+fn symbol(module: HMODULE, name: &'static CStr, shown: &'static str) -> Result<RawProc, LoadError> {
+    // SAFETY: `module` is a module handle that LoadLibraryExW returned and that is never freed,
+    // and `name` is a NUL-terminated string that outlives the call.
+    let found = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+    match found {
+        Some(found) => Ok(found),
+        None => Err(LoadError::Symbol { name: shown, error: last_error() }),
+    }
+}
+
+impl WinDivert {
+    /// Loads the `WinDivert.dll` that `verified` names, by its absolute path, and looks up the
+    /// exports. The library's own dependencies are searched for only in its folder and in
+    /// `System32` (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`), never
+    /// in the current directory or on `PATH`.
+    ///
+    /// The module is never freed, so the functions stay valid for the rest of the process.
+    /// Loading runs the library's entry point; WinDivert's (`WinDivertDllEntry` in
+    /// `dll/windivert.c`) only allocates a thread-local slot and an event. Nothing here
+    /// installs or starts the driver; [`WinDivert::open`] does.
+    ///
+    /// The exports are called with the signatures of WinDivert 2.2. That the file has them is
+    /// what the SHA-256 pin shows; with [`PinPolicy::Unpinned`](super::PinPolicy::Unpinned)
+    /// the caller of `verify` vouched for it.
+    ///
+    /// Never call this on a development host or from a test of the commit gate: see the
+    /// module's documentation.
+    pub fn load(verified: &Verified) -> Result<Self, LoadError> {
+        let path = verified.dll_path();
+        let library = |error| LoadError::Library { path: path.to_path_buf(), error };
+        // `verify` refused a path with a NUL, so this cannot fail; if it did, nothing is loaded.
+        let wide = to_wide(path).ok_or_else(|| library(Win32Error::new(87)))?;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call, the reserved
+        // file handle is null as the API requires, and the flags are documented values that
+        // are valid together for an absolute path, which `verify` established.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(library(last_error()));
+        }
+        let open = symbol(module, c"WinDivertOpen", "WinDivertOpen")?;
+        let close = symbol(module, c"WinDivertClose", "WinDivertClose")?;
+        let get_param = symbol(module, c"WinDivertGetParam", "WinDivertGetParam")?;
+        // SAFETY: both are function pointers of the same size. `RawProc` is only how
+        // GetProcAddress types every export; the pointer is never called through it, so its
+        // "system" ABI does not matter. The file is WinDivert 2.x (the pin `verify` checked,
+        // or the caller's word with the pin off), whose export WinDivertOpen has exactly the
+        // signature and C calling convention of `WinDivertOpenFn` (windivert.h, 2.2.2).
+        let open = unsafe { std::mem::transmute::<RawProc, WinDivertOpenFn>(open) };
+        // SAFETY: as above, for WinDivertClose and `WinDivertCloseFn`.
+        let close = unsafe { std::mem::transmute::<RawProc, WinDivertCloseFn>(close) };
+        // SAFETY: as above, for WinDivertGetParam and `WinDivertGetParamFn`.
+        let get_param = unsafe { std::mem::transmute::<RawProc, WinDivertGetParamFn>(get_param) };
+        Ok(Self { open, close, get_param })
+    }
+
+    /// Opens a handle on `layer` with the WinDivert filter `filter`, `priority` (WinDivert
+    /// takes -30000 to 30000) and `flags`.
+    ///
+    /// If no WinDivert driver is loaded, this installs and starts one, which needs
+    /// Administrator rights: the service named `WinDivert` if one is registered, whatever file
+    /// it points at, otherwise a new one for the `WinDivert64.sys` beside the library. A driver
+    /// that fails to start leaves its service registered (`docs/findings/driver-policy.md`).
+    ///
+    /// The error is the Win32 code read right after the call. `WinDivertOpen` reports failure
+    /// as `INVALID_HANDLE_VALUE` and, on two allocation failures, as `NULL`
+    /// (`dll/windivert.c`, 2.2.2); both are failures here, and the code can then be 0.
+    /// [`Win32Error::DRIVER_BLOCKED`] (1275) means Code Integrity or security software refused
+    /// the driver.
+    pub fn open(
+        &self,
+        filter: &CStr,
+        layer: Layer,
+        priority: i16,
+        flags: OpenFlags,
+    ) -> Result<Handle<'_>, Win32Error> {
+        // SAFETY: `filter` is a NUL-terminated string that outlives the call; the layer and
+        // the flags are values of windivert.h, which `Layer` and `OpenFlags` only hold; any
+        // priority is passed as it is, since WinDivertOpen itself refuses one out of range
+        // with ERROR_INVALID_PARAMETER; `self.open` is WinDivertOpen from a module that is
+        // never unloaded.
+        let raw = unsafe { (self.open)(filter.as_ptr(), layer.code(), priority, flags.bits()) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        Ok(Handle { library: self, raw, closed: false })
+    }
+}
+
+/// An open WinDivert handle. It is closed exactly once: by [`Handle::close`], or when it is
+/// dropped without that call. Closing the handle does not stop or remove the driver.
+#[derive(Debug)]
+pub struct Handle<'a> {
+    library: &'a WinDivert,
+    raw: HANDLE,
+    closed: bool,
+}
+
+impl Handle<'_> {
+    /// Reads one parameter of the handle (`WinDivertGetParam`). The error is the Win32 code
+    /// read right after the call.
+    pub fn param(&self, param: Param) -> Result<u64, Win32Error> {
+        let mut value = 0_u64;
+        // SAFETY: `self.raw` is open (it is closed only by `close`, which consumes `self`, or
+        // by `drop`); `value` is a writable u64 that outlives the call; the parameter is a
+        // WINDIVERT_PARAM value of windivert.h, which `Param` only holds.
+        let ok = unsafe { (self.library.get_param)(self.raw, param.code(), &raw mut value) };
+        if ok == 0 { Err(last_error()) } else { Ok(value) }
+    }
+
+    /// Closes the handle (`WinDivertClose`). The error is the Win32 code read right after the
+    /// call; the handle is not closed again when this fails.
+    pub fn close(mut self) -> Result<(), Win32Error> {
+        self.closed = true;
+        self.close_raw()
+    }
+
+    fn close_raw(&self) -> Result<(), Win32Error> {
+        // SAFETY: `self.raw` is an open WinDivert handle and this is its only close: `close`
+        // and `drop` both set `closed` before calling here, and `drop` calls only when `closed`
+        // was still false.
+        let ok = unsafe { (self.library.close)(self.raw) };
+        if ok == 0 { Err(last_error()) } else { Ok(()) }
+    }
+}
+
+impl Drop for Handle<'_> {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            // Nothing can report the error from here; `close` is the path that reports it.
+            let _ = self.close_raw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Nothing here loads a library or opens a handle: see the module's documentation.
+
+    use super::*;
+
+    #[test]
+    fn a_path_becomes_a_nul_terminated_wide_string() {
+        let wide = to_wide(Path::new(r"C:\x\WinDivert.dll")).unwrap();
+        assert_eq!(wide.last(), Some(&0));
+        assert_eq!(String::from_utf16(&wide[..wide.len() - 1]).unwrap(), r"C:\x\WinDivert.dll");
+        assert_eq!(wide.iter().filter(|&&unit| unit == 0).count(), 1);
+    }
+
+    #[test]
+    fn a_path_with_a_nul_character_is_refused() {
+        assert_eq!(to_wide(Path::new("C:\\x\0y")), None);
+    }
+
+    #[test]
+    fn the_constants_are_those_of_windivert_h() {
+        assert_eq!(Layer::Network.code(), 0);
+        assert_eq!(OpenFlags::SNIFF.bits(), 1);
+        assert_eq!(Param::VersionMajor.code(), 3);
+        assert_eq!(Param::VersionMinor.code(), 4);
+    }
+
+    #[test]
+    fn a_path_that_is_not_terminated_is_never_handed_to_wintrust() {
+        let unterminated: Vec<u16> = "C:\\x".encode_utf16().collect();
+        assert_eq!(trust_status(&unterminated), windows_sys::Win32::Foundation::E_INVALIDARG);
+        assert_eq!(trust_status(&[]), windows_sys::Win32::Foundation::E_INVALIDARG);
+    }
+}

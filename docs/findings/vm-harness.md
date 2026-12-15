@@ -941,3 +941,77 @@ Smaller points:
   interactively in the VM before the checkpoint; block rules win over allow rules.
 - The wildcard question of the first part ("Still unverified from the first part") is still
   open.
+
+## Third part: the first driver test, T-DRV-1 (task M0-09, first slice)
+
+Nothing in this part has run against the VM or against WinDivert. This section says what was
+built and what is unverified; it holds no result.
+
+### The WinDivert binding in `badwire-divert`
+
+`badwire_divert::windivert` is the minimal binding the first driver test needs: verify the two
+files, load `WinDivert.dll` by absolute path, `WinDivertOpen`, `WinDivertGetParam`,
+`WinDivertClose`. It is the reusable part of the M0-01 spike (`spikes/driver-probe/src/`),
+whose FFI was reviewed and never executed.
+
+- The pins, the hashing and the error types build on every OS. The folder rules, the
+  Authenticode check and the FFI are behind `cfg(windows)`.
+- All `unsafe` code is in `windivert/sys.rs`; the crate root denies `unsafe_code` and that
+  module allows it. The calls are `WinVerifyTrust` (verify, then close its state),
+  `LoadLibraryExW`, `GetProcAddress`, three function-pointer casts and the three WinDivert
+  functions.
+- `WinDivert::load` takes only a `Verified`, which only `verify` makes. The Authenticode check
+  runs whatever the pin policy is.
+- The spike's reading of the signer chain (`WTHelperProvDataFromStateData`,
+  `CryptQueryObject`) and of the service's registry key was **not** moved: the gate needs only
+  `WinVerifyTrust`'s verdict, and less `unsafe` code is better. The first driver test records
+  the signer through `Get-AuthenticodeSignature` instead.
+- The tier 1 tests exercise `WinVerifyTrust` for real, on the host and in CI: unsigned
+  temporary files are refused, and a copy of a Windows file with an embedded signature
+  (`winload.exe`, or the next of a short list that verifies) passes, under the names
+  `WinDivert.dll` and `WinDivert64.sys` in a temporary folder. Those files are read and never
+  loaded or run. No test calls `WinDivert::load`, and none can open a handle, since a handle
+  comes only from a loaded library. If a CI image ever ships none of the listed files with an
+  embedded signature that its trust store accepts, these two tests fail and say which files
+  they tried.
+
+Unverified until the first run in the VM: that the declared signatures of the three WinDivert
+functions are right in practice (they were written from `windivert.h` 2.2.2 and reviewed, not
+executed); that `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+LOAD_LIBRARY_SEARCH_SYSTEM32` loads the real `WinDivert.dll`; and that the real files pass the
+Authenticode check as it is configured (next question).
+
+### Open questions from the binding
+
+1. **What "verify the Authenticode signature" means (§3).** The spec does not say which
+   signature, whether revocation is checked or whether the network may be used. The binding
+   calls `WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2` on the embedded signature
+   Windows chooses, with `WTD_REVOKE_NONE` and `WTD_CACHE_ONLY_URL_RETRIEVAL`, and looks up no
+   catalog. That makes the result independent of what the machine can reach, and it also means:
+   a revoked certificate is accepted; a machine whose root store lacks the signer's root, and
+   which would normally fetch it from Windows Update, refuses the files; a file with several
+   signatures is judged by the one Windows picks, which need not be the one Code Integrity
+   uses. `docs/findings/driver-policy.md` says `WinDivert64.sys` 2.2.2 carries a
+   cross-signature and that some variants ship an unsigned DLL; **if the 2.2.2-A files do not
+   pass this check in the VM, T-DRV-1 fails at the verification and never reaches
+   `WinDivertOpen`, so the question "does the driver load on build 26300" stays unanswered by
+   that run.** The gate was not weakened to avoid this; the test records `WinVerifyTrust`'s
+   result for each file so the owner can decide. Should the check allow network retrieval of
+   roots, check revocation, or accept a catalog signature? Should it require a specific signer
+   rather than any trusted one?
+2. **The window between the check and the load.** `verify` reads the files, and
+   `LoadLibraryExW` and later the Service Control Manager open them again by path. Whoever can
+   write to the folder in between defeats the pin and the signature check. The service's
+   folder must be writable by Administrators only; whether the service should also hold the
+   files open without write sharing from the check until the driver has started is for the
+   task that builds the service's start.
+3. **`PinPolicy::Unpinned` is a soundness precondition.** With the pin off, nothing shows that
+   the library's exports have the WinDivert 2.2 signatures the binding calls them with: a
+   signed DLL of another kind with exports of the same names would be called with the wrong
+   types. The Administrator who turns the pin off vouches for the build. Is that acceptable for
+   the service's configuration switch, or should the unpinned path at least check the file's
+   version resource?
+4. **An already-registered `WinDivert` service.** `WinDivertOpen` starts an existing service
+   named `WinDivert` whatever file it points at, so the verification says nothing about a
+   driver another program installed. T-DRV-1 refuses to load when the service exists; what the
+   product does (the `doctor` warning of §3, or more) is for the later slices.

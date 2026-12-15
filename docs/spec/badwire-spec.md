@@ -98,7 +98,7 @@ Clients send JSON-RPC to the service. Only the service opens WinDivert handles, 
 | `badwire-scenario` | Scenario schema, parser, validator, timeline compiler | Any OS |
 | `badwire-script` | Lua host and the script API | Any OS |
 | `badwire-proto` | JSON-RPC message types and generated JSON Schema | Any OS |
-| `badwire-divert` | `PacketBackend` and `ProcessSource` traits with their simulated implementations (section 12); WinDivert FFI, capture and send loops, process tracker, high-resolution timer | Any OS for the traits and simulated implementations; Windows for the rest |
+| `badwire-divert` | `PacketBackend` and `ProcessSource` traits with their simulated implementations (section 12); WinDivert FFI, capture and send loops, process tracker, high-resolution timer. The SHA-256 pins of the WinDivert files and the hashing build on every OS; the verification and the loading are Windows only (section 3). Depends on `badwire-core`, `sha2` and, on Windows only, `windows-sys` | Any OS for the traits, simulated implementations, pins and hashing; Windows for the rest |
 | `badwire-service` | `badwired`: service lifecycle, control plane, leases, persistence | Windows |
 | `badwire-cli` | `badwire` | Windows |
 | `badwire-gui` | `badwire-gui` | Windows |
@@ -212,6 +212,8 @@ The service opens one WinDivert handle that diverts packets and two that only ob
 
 `badwire-divert` declares its own FFI for the dozen functions it uses and loads `WinDivert.dll` at runtime. It does not depend on the published Rust crates.
 
+The library is loaded only by its absolute path, from a folder that passed the verification of "Driver lifecycle and licensing" below; in code, the load takes the proof that the verification returns and nothing else. The folder is an absolute path on a drive letter, without a `..` component, and at most 242 UTF-16 units long, which is what WinDivert 2.2 can build the driver file's path from. A relative, UNC, verbatim (`\\?\`) or device (`\\.\`) path is refused, so nothing is loaded from the current directory or through the DLL search path; the library's own dependencies are looked for only in its folder and in `System32`.
+
 - Functions: `WinDivertOpen`, `RecvEx`, `SendEx`, `Shutdown`, `Close`, `SetParam`, `GetParam`, `HelperCalcChecksums`, `HelperCompileFilter`, `HelperEvalFilter`.
 - [windivert-sys](https://lib.rs/crates/windivert-sys) last shipped a beta (0.11.0-beta.0, December 2024), and the higher-level `windivert` wrapper describes itself as work in progress with breaking changes before 1.0.
 - All calls use overlapped I/O and batches of up to `WINDIVERT_BATCH_MAX` packets.
@@ -273,6 +275,8 @@ With large send offload or receive coalescing enabled, one captured packet can b
 ### Driver lifecycle and licensing
 
 - Ship the unmodified, signed `WinDivert.dll` and `WinDivert64.sys` next to `badwired.exe`. Pin their SHA-256 hashes and verify the Authenticode signature at start. An Administrator can turn the pin off in the service configuration to run their own WinDivert build.
+- The verification runs before `WinDivert.dll` is loaded, and the library is not loaded unless it passes. In order: the folder's path (Binding, above); the SHA-256 of both files, which must be the two files of one pinned release (the pins in code are those of the official WinDivert 2.2.2-A x64 files); the Authenticode signature of both files. The caller passes the pins, so the pin can be turned off and other releases can be pinned; the Authenticode check has no switch. A refusal says which check failed and for which file.
+- The Authenticode check is `WinVerifyTrust` with the generic verification policy on the file's embedded signature, without a revocation check and without network retrieval, so its result does not depend on what the machine can reach. It is not what Code Integrity decides when the driver starts: a file that passes can still be refused there with error 1275. Whether this is the check the product wants (which signature, revocation, catalog signatures), and how to keep a file from being replaced between the check and the load, are open questions in `docs/findings/vm-harness.md`.
 - `badwire service uninstall` removes the driver service only if the Reflect handle shows no other WinDivert user.
 - `badwire doctor` prints the loaded driver version from `WINDIVERT_PARAM_VERSION_MAJOR` and `MINOR`, and warns if another tool loaded a different one. On ARM64 Windows, where x64 kernel drivers cannot load, it and the installer stop with a clear message. It also reports the Windows Driver Policy mode and any Code Integrity event that names the WinDivert driver.
 - WinDivert is dual-licensed under LGPL v3 or GPL v2. The project uses it under the LGPL v3 option, ships its license text and loads it dynamically.
