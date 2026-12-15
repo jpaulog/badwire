@@ -73,15 +73,16 @@ pub fn run_system32(
 }
 
 /// The variable that tells a PowerShell where its modules are.
-pub const PS_MODULE_PATH: &str = "PSModulePath";
+const PS_MODULE_PATH: &str = "PSModulePath";
 
 /// The command [`run`] starts: the program at `path` with `args`, in this process's
 /// environment without [`PS_MODULE_PATH`].
 ///
 /// A process started from PowerShell 7 inherits a module path that lists PowerShell 7's
-/// modules first. Windows PowerShell 5.1 started with it finds those first, cannot load them
-/// (`Microsoft.PowerShell.Security`, for one), and its cmdlets fail. Without the variable it
-/// builds its own default. The variable is taken from every program started here, whether it
+/// modules first. Windows PowerShell 5.1 started with it finds those first and cannot load
+/// some of them (`Microsoft.PowerShell.Security`, for one), so the cmdlets of those modules
+/// fail. Without the variable it builds its own default. The variable is taken from every
+/// program started here, whether it
 /// is PowerShell or not: no other program this crate starts reads it, and one that starts a
 /// PowerShell of its own is then not caught by it either.
 fn command(path: &Path, args: &[&str]) -> Command {
@@ -99,9 +100,9 @@ fn command(path: &Path, args: &[&str]) -> Command {
 /// `path` is given to the system as it is: pass an absolute path, so that nothing is looked for
 /// in the current directory or on `PATH`.
 ///
-/// The program gets this process's environment without [`PS_MODULE_PATH`], so that a Windows
-/// PowerShell started here, or by the program, loads its own modules whatever started this
-/// process.
+/// The program gets this process's environment without the variable `PSModulePath`, so that a
+/// Windows PowerShell started here, or by the program, loads its own modules whatever started
+/// this process.
 pub fn run(
     path: &Path,
     args: &[&str],
@@ -454,7 +455,7 @@ mod tests {
     /// A process started from PowerShell 7 inherits its `PSModulePath`, which lists the
     /// modules of PowerShell 7 first. Windows PowerShell 5.1 started with it finds PowerShell
     /// 7's `Microsoft.PowerShell.Security` first and cannot load it, so every cmdlet of that
-    /// module fails, and so did every use this crate and its callers make of it.
+    /// module fails, as `Get-AuthenticodeSignature` did for a caller of this runner.
     ///
     /// The test does not need PowerShell 7: its module path names one folder, made here, that
     /// holds a module of that name which cannot be loaded. It shows first that Windows

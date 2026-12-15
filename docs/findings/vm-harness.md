@@ -2443,12 +2443,18 @@ PowerShell 7's `Microsoft.PowerShell.Security` first and cannot load it ("The
 loaded"). PowerShell 7 resets the variable only for a `powershell.exe` it starts itself, not
 for one that a program it started starts.
 
-This was a product bug too: `badwire doctor` started from a PowerShell 7 prompt, and
-`cargo xtask` started from one, hand the same variable to every Windows PowerShell they start.
-
 Reproduced on this host, with the value a PowerShell 7 process has for the variable put into
 the environment of the whole test run: exactly those two tests failed, as in CI. After the
 change the same run passes.
+
+What that run did not show: a fault in the product. `badwire doctor` started from a
+PowerShell 7 prompt, and `cargo xtask` started from one, hand the same variable to every
+Windows PowerShell they start, but the test that runs doctor's real event query and the
+tests that run the harness's scripts in the real Windows PowerShell passed with it. Doctor's
+query uses no cmdlet of `Microsoft.PowerShell.Security` (it uses a .NET class and
+`ConvertTo-Json`), and neither do those scripts' tests. Only the signers call was seen to
+fail. For doctor and for the harness the removal is a precaution: which modules the
+inherited path breaks was not looked into further than that one.
 
 The change: every place that starts Windows PowerShell takes `PSModulePath` out of the
 child's environment (`Command::env_remove`), and Windows PowerShell then builds its default.
