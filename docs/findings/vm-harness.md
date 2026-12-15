@@ -998,7 +998,8 @@ whose FFI was reviewed and never executed.
 - `WinDivert::load` takes only a `Verified`, which only `verify` makes, and loads only a
   library whose hash is pinned in this crate. The Authenticode check runs whatever the pin
   policy is; what it must say of each file is in open question 1 below (the driver file must
-  verify; the pinned library may be unsigned, as the official one is).
+  verify; the pinned library may get the answer `TRUST_E_NOSIGNATURE`, as the official one
+  does).
 - The spike's reading of the signer chain (`WTHelperProvDataFromStateData`,
   `CryptQueryObject`) and of the service's registry key was **not** moved: the gate needs only
   `WinVerifyTrust`'s verdict, and less `unsafe` code is better. The first driver test records
@@ -1046,11 +1047,11 @@ LOAD_LIBRARY_SEARCH_SYSTEM32` loads the real `WinDivert.dll`; that `WinVerifyTru
    **The rule was changed for the library, and that is a spec correction for the owner to
    review.** As first built, the verification asked both files for a valid signature, which
    the official library cannot have. Now: `WinDivert64.sys` needs its pin and a valid
-   signature; a pinned `WinDivert.dll` that carries no signature (`TRUST_E_NOSIGNATURE`)
-   passes on its pin, with `WinVerifyTrust`'s answer kept in `Verified::dll_signature` and in
-   T-DRV-1's evidence (`verification.library_signed`); a pinned library that carries a
-   signature which does not verify is still refused; with the pin off both files need a valid
-   signature. Spec section 3 said "signed `WinDivert.dll`" and "verify the Authenticode
+   signature; a pinned `WinDivert.dll` of which `WinVerifyTrust` says `TRUST_E_NOSIGNATURE`
+   passes on its pin, with that answer kept in `Verified::dll_signature` and in
+   T-DRV-1's evidence (`verification.library_signature_valid`); a pinned library that gets
+   any other answer but a valid signature is still refused; with the pin off both files need
+   a valid signature. Spec section 3 said "signed `WinDivert.dll`" and "verify the Authenticode
    signature at start" and was corrected. Section 10's install-directory control ("loaded by
    absolute path after hash and signature checks") was reworded to point at section 3, because
    for the library the signature check is no longer a condition. That is a change to a section
@@ -1171,8 +1172,9 @@ What was added:
   answering. Its keys: `test`, `windivert_folder`, `doctor`, `before` (the `sc.exe`
   query, the registry key, `absent`, and `sc.exe qc` if a service exists), `files` (length,
   SHA-256, pin, `WinVerifyTrust` result of each), `signers`, `verification` (the decision of
-  `badwire-divert`; when the files passed, `library_signed` says whether the library has a
-  valid signature and `library_signature_error` holds the status if it has none; when they
+  `badwire-divert`; when the files passed, `library_signature_valid` says whether
+  `WinVerifyTrust` accepted a signature of the library and `library_signature_error` holds
+  its status if it did not; when they
   did not, `failed_check` and `failed_file`), `load`, `open` (layer, filter, priority, flags,
   `ok`, the error with code, hex, name and text), `version`, `close`, `cleanup` (every
   `sc.exe` call with exit code, state and output; `stop_sent`, `delete_sent`, the registry
@@ -1604,3 +1606,26 @@ limit did not change. The test that locked the old count in
 (`the_wait_is_bounded_by_time_and_slow_sc_calls_do_not_stretch_it`) now expects the extra
 look, and five new tests cover a late `stop`, a late `delete`, a service still stopping, an
 unreadable last look, the lingering key, and that no command follows the last look.
+
+### "No signature" is an answer of `WinVerifyTrust`, not a proven property of the file
+
+The review's point: the texts said that "only a library with no signature at all passes".
+`WinVerifyTrust` does not promise that much. It returns `TRUST_E_NOSIGNATURE` when it finds
+no signature it can check, which is the case for a file that carries none, and also for a
+signature blob it cannot read and for a file it cannot open.
+
+The rule in code did not change: a pinned `WinDivert.dll` passes when the answer is a valid
+signature or `TRUST_E_NOSIGNATURE`, and is refused for any other answer. The texts now say
+that, and that the pin, not that answer, is what identifies the library: the doc comments of
+`verify`, `PinPolicy::Pinned`, `Win32Error::NO_SIGNATURE` and `VerifyError::Untrusted`, the
+module text of `windivert`, spec section 3 and section 12 (step 2), and this file. That the
+official library carries no embedded signature is a separate finding, made by reading its
+certificate table (`docs/findings/driver-policy.md`), and those sentences stay.
+
+The evidence field `verification.library_signed` claimed more than it knew and is now
+`verification.library_signature_valid`: `true` when `WinVerifyTrust` accepted a signature,
+`false` when it answered `TRUST_E_NOSIGNATURE`, with the status in
+`verification.library_signature_error`. The evidence's `schema_version` stays 2: version 2
+has not left this branch. `badwire doctor` already used `signature_valid` and
+`signature_status` for each file, and its message already said "did not find a valid
+signature".

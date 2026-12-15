@@ -87,8 +87,10 @@ impl Win32Error {
     /// `WINDIVERT_FLAG_NO_INSTALL` when no WinDivert driver is loaded.
     pub const SERVICE_DOES_NOT_EXIST: Self = Self(1060);
 
-    /// `TRUST_E_NOSIGNATURE` (0x800B0100): what `WinVerifyTrust` returns for a file that
-    /// carries no signature. The official `WinDivert.dll` of release 2.2.2-A is such a file.
+    /// `TRUST_E_NOSIGNATURE` (0x800B0100): what `WinVerifyTrust` returns when it finds no
+    /// signature that it can check. A file that carries none gets it, and the official
+    /// `WinDivert.dll` of release 2.2.2-A is such a file; so does a file whose signature
+    /// Windows cannot read, and one it cannot open. It is not proof that a file is unsigned.
     pub const NO_SIGNATURE: Self = Self(0x800B_0100);
 
     /// The error with the Win32 code `code`.
@@ -280,7 +282,8 @@ pub enum VerifyError {
         found: FileDigest,
     },
     /// A file's Authenticode signature did not verify, and the file needs one: the driver
-    /// always, the library unless it is pinned and carries no signature at all.
+    /// always, the library unless it is pinned and `WinVerifyTrust` said
+    /// `TRUST_E_NOSIGNATURE` of it.
     Untrusted {
         /// Which file.
         file: DriverFile,

@@ -19,10 +19,11 @@
 //!    release in the caller's [`PinPolicy`]; [`DEFAULT_PINS`] holds the official 2.2.2-A files.
 //!    The caller can pass other pins or turn the pin off.
 //! 3. **Authenticode.** `WinVerifyTrust` must accept `WinDivert64.sys`, always. It must
-//!    accept `WinDivert.dll` too when the pin is off. A pinned `WinDivert.dll` that carries no
-//!    signature passes on its pin, and what `WinVerifyTrust` said of it is kept in the
+//!    accept `WinDivert.dll` too when the pin is off. A pinned `WinDivert.dll` of which it
+//!    says `TRUST_E_NOSIGNATURE` passes on its pin, and that answer is kept in the
 //!    `Verified`: the official 2.2.2-A x64 library is not signed, only the driver is
-//!    (`docs/findings/driver-policy.md`).
+//!    (`docs/findings/driver-policy.md`). The answer itself proves nothing of a file, since
+//!    Windows also gives it for a signature it cannot read; the pin is the library's check.
 //!
 //! A [`VerifyError`] says which check failed and for which file.
 //!

@@ -202,9 +202,14 @@ impl Verified {
 /// - `WinDivert64.sys` must have a valid signature, always.
 /// - `WinDivert.dll` must have a valid signature when the pin is off
 ///   ([`PinPolicy::Unpinned`]). When it is pinned, its SHA-256 pin is its check: a library
-///   that carries no signature at all ([`Win32Error::NO_SIGNATURE`]) passes, and what
-///   `WinVerifyTrust` said is kept in [`Verified::dll_signature`]. Any other result, such as a
-///   signature that does not fit the file, still refuses it.
+///   of which `WinVerifyTrust` says [`Win32Error::NO_SIGNATURE`] passes, and that answer is
+///   kept in [`Verified::dll_signature`]. Any other result, such as a signature that does not
+///   fit the file, still refuses it.
+///
+/// [`Win32Error::NO_SIGNATURE`] does not prove that a file carries no signature: Windows also
+/// gives that answer for a signature it cannot read and for a file it cannot open. So the
+/// rule is not "an unsigned library passes". It is "a pinned library is not refused for that
+/// answer", and what says which file it is, byte for byte, is the pin alone.
 ///
 /// The checks run in that order, the library before the driver, and the first failure is
 /// returned; the error says which check failed and for which file. Nothing is loaded,
@@ -246,11 +251,12 @@ pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyErr
     let untrusted = |file, status| VerifyError::Untrusted { file, path: path_of(file), status };
     let dll_signature = authenticode(&dll_path);
     if let Err(status) = dll_signature {
-        // A pinned library is the file that was pinned, byte for byte: if that file carries
-        // no signature, there is none to ask for. With the pin off, the signature is all
-        // there is.
-        let pinned_and_unsigned = release.is_some() && status == Win32Error::NO_SIGNATURE;
-        if !pinned_and_unsigned {
+        // A pinned library is the file that was pinned, byte for byte, and "no signature" is
+        // what Windows says of the official one. That answer proves nothing of the file (a
+        // signature that cannot be read gets it too); the pin does. With the pin off, the
+        // signature is all there is.
+        let pinned_without_signature = release.is_some() && status == Win32Error::NO_SIGNATURE;
+        if !pinned_without_signature {
             return Err(untrusted(DriverFile::Dll, status));
         }
     }
@@ -690,8 +696,8 @@ mod tests {
 
     #[test]
     fn a_pinned_library_whose_signature_is_broken_is_refused() {
-        // Only "no signature" is let through for a pinned library. A signature that is there
-        // and does not verify refuses it, pinned or not.
+        // Only the answer "no signature" is let through for a pinned library. A signature
+        // that is there and does not verify refuses it, pinned or not.
         let signed = std::fs::read(signed_windows_file()).unwrap();
         let mut changed = signed.clone();
         let middle = changed.len() / 2;

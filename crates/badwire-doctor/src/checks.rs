@@ -265,8 +265,8 @@ fn driver_files<H: Host>(host: &mut H) -> (Check, Option<H::Verified>) {
     match verified {
         Ok(verified) => {
             let release = host.release(&verified);
-            let library_unsigned = files[0]["signature_valid"] == json!(false);
-            let library = if library_unsigned {
+            let library_on_its_pin = files[0]["signature_valid"] == json!(false);
+            let library = if library_on_its_pin {
                 "; WinDivert.dll passes on its SHA-256 pin, and WinVerifyTrust did not find a \
                  valid signature in it, as for the official library"
             } else {

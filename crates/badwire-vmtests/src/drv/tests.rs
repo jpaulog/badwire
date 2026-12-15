@@ -604,7 +604,7 @@ fn a_clean_run_passes_and_every_step_is_saved_before_the_next() {
     assert!(verification.passed);
     assert_eq!(verification.release, Some("WinDivert 2.2.2-A x64"));
     // The library passed on its pin, without a signature.
-    assert_eq!(verification.library_signed, Some(false));
+    assert_eq!(verification.library_signature_valid, Some(false));
     assert_eq!(verification.library_signature_error.as_ref().unwrap().hex, "0x800B0100");
     assert!(evidence.signers.as_ref().unwrap().collected);
     assert!(evidence.load.as_ref().unwrap().ok);
@@ -972,7 +972,7 @@ fn files_that_fail_the_verification_are_never_loaded() {
         assert_eq!(fake.count("verify"), 1);
         let verification = evidence.verification.as_ref().unwrap();
         assert!(!verification.passed && verification.release.is_none());
-        assert!(verification.library_signed.is_none());
+        assert!(verification.library_signature_valid.is_none());
         assert_eq!(verification.failed_check.as_deref(), Some(check));
         assert_eq!(verification.failed_file, file);
         assert_eq!(verification.detail.as_deref(), Some(text.as_str()));
@@ -1072,7 +1072,7 @@ fn a_library_that_is_signed_is_recorded_as_signed() {
     let evidence = fake.run();
     assert_eq!(evidence.result, Some(TestResult::Passed));
     let verification = evidence.verification.as_ref().unwrap();
-    assert_eq!(verification.library_signed, Some(true));
+    assert_eq!(verification.library_signature_valid, Some(true));
     assert!(verification.library_signature_error.is_none());
     assert!(evidence.files[0].authenticode_valid);
 }

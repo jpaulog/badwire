@@ -11,10 +11,10 @@
 //! 2. **Verification.** The length, SHA-256 and `WinVerifyTrust` result of `WinDivert.dll` and
 //!    `WinDivert64.sys`, then the verification of `badwire-divert` (folder, pins,
 //!    Authenticode). Unless it passes, nothing is loaded. The driver file needs a valid
-//!    signature; the official library carries none and passes on its pin, which the evidence
-//!    records. The signer of both files is recorded from `Get-AuthenticodeSignature`, as
-//!    evidence only, before the verification: nothing slow sits between the verification and
-//!    the load.
+//!    signature; the official library carries none and passes on its pin, and the evidence
+//!    records what `WinVerifyTrust` said of it. The signer of both files is recorded from
+//!    `Get-AuthenticodeSignature`, as evidence only, before the verification: nothing slow
+//!    sits between the verification and the load.
 //! 3. **Open.** The library is loaded and a handle opened on the NETWORK layer with the filter
 //!    `false`, priority 0 and the SNIFF flag, which diverts nothing. A failure is recorded with
 //!    its Win32 code and text; 1275 (`ERROR_DRIVER_BLOCKED`) is what Code Integrity gives.
@@ -175,8 +175,8 @@ pub(crate) trait Machine {
     fn verify(&mut self, folder: &Path) -> Result<Self::Verified, VerifyError>;
     /// The pinned release the verified files are.
     fn release(&self, verified: &Self::Verified) -> Option<&'static str>;
-    /// What `WinVerifyTrust` said of the verified library, which passes on its pin when it
-    /// carries no signature.
+    /// What `WinVerifyTrust` said of the verified library, which passes on its pin when the
+    /// answer is `TRUST_E_NOSIGNATURE`.
     fn dll_signature(&self, verified: &Self::Verified) -> Result<(), Win32Error>;
     /// Loads `WinDivert.dll`. This and [`Library::open`] are what loads the driver.
     fn load(&mut self, verified: &Self::Verified) -> Result<Self::Library, LoadError>;
@@ -301,10 +301,13 @@ pub(crate) struct Verification {
     passed: bool,
     /// The pinned release the files are.
     release: Option<&'static str>,
-    /// Whether the library that passed has a valid signature. The official `WinDivert.dll`
-    /// carries none and passes on its SHA-256 pin; the driver file always needs one.
-    library_signed: Option<bool>,
-    /// What `WinVerifyTrust` returned for the library that passed without one.
+    /// Whether `WinVerifyTrust` accepted a signature of the library that passed. `false` is
+    /// its answer `TRUST_E_NOSIGNATURE`, on which a pinned library passes, as the official
+    /// `WinDivert.dll` does; that answer says that no signature was found that could be
+    /// checked, not that the file is proven to carry none. The driver file always needs a
+    /// valid signature.
+    library_signature_valid: Option<bool>,
+    /// What `WinVerifyTrust` returned for the library that passed without a valid signature.
     library_signature_error: Option<ErrorInfo>,
     /// The check that refused them: `folder`, `read`, `SHA-256 pin` or `Authenticode`.
     failed_check: Option<String>,
@@ -689,7 +692,7 @@ fn load_and_open<M: Machine>(
         Ok(verified) => Verification {
             passed: true,
             release: machine.release(verified),
-            library_signed: Some(machine.dll_signature(verified).is_ok()),
+            library_signature_valid: Some(machine.dll_signature(verified).is_ok()),
             library_signature_error: machine.dll_signature(verified).err().map(ErrorInfo::from),
             failed_check: None,
             failed_file: None,
@@ -699,7 +702,7 @@ fn load_and_open<M: Machine>(
         Err(error) => Verification {
             passed: false,
             release: None,
-            library_signed: None,
+            library_signature_valid: None,
             library_signature_error: None,
             failed_check: Some(error.check().to_string()),
             failed_file: error.file().map(DriverFile::file_name),

@@ -72,8 +72,9 @@ pub enum PinPolicy<'a> {
     /// `WinDivert64.sys` must have the two hashes of the same entry. An empty list accepts
     /// nothing.
     ///
-    /// A pinned `WinDivert.dll` that carries no signature is accepted on its pin, since the
-    /// official library is not signed. One that carries a signature must verify.
+    /// A pinned `WinDivert.dll` of which `WinVerifyTrust` says `TRUST_E_NOSIGNATURE` is
+    /// accepted on its pin, since the official library is not signed. Any other answer but a
+    /// valid signature refuses it.
     Pinned(&'a [DriverPins]),
     /// No hash is compared, for an Administrator who runs their own WinDivert build. Both
     /// files must then have a valid Authenticode signature.
