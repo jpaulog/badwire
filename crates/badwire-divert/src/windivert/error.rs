@@ -230,7 +230,8 @@ impl std::error::Error for FolderError {}
 /// The check that refused a WinDivert folder, in the order the checks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Check {
-    /// The folder's path ([`FolderError`]).
+    /// The folder's path: its text ([`FolderError`]), and, once a file in it is held, that the
+    /// system resolves the file's path to that same path ([`VerifyError::Redirected`]).
     Folder,
     /// Reading a file to hash it.
     Read,
@@ -270,6 +271,18 @@ pub enum VerifyError {
         /// The error from the file system.
         source: io::Error,
     },
+    /// The system resolves a file's path to another path: a folder on it is a junction, a
+    /// symbolic link, a substituted or mapped drive or a short (8.3) name. What such a path
+    /// leads to can be changed after the check without touching the files that were checked,
+    /// so nothing is loaded through it.
+    Redirected {
+        /// The file whose path it is.
+        file: DriverFile,
+        /// The path that was given, in its plain form.
+        path: PathBuf,
+        /// The path the system reports for the file, without the `\\?\` prefix.
+        resolved: PathBuf,
+    },
     /// The files are not a pinned WinDivert release: this file's SHA-256 is not the one the
     /// pins expect.
     PinMismatch {
@@ -298,18 +311,19 @@ impl VerifyError {
     /// The check that failed.
     pub fn check(&self) -> Check {
         match self {
-            Self::Folder { .. } => Check::Folder,
+            Self::Folder { .. } | Self::Redirected { .. } => Check::Folder,
             Self::Read { .. } => Check::Read,
             Self::PinMismatch { .. } => Check::Pin,
             Self::Untrusted { .. } => Check::Authenticode,
         }
     }
 
-    /// The file the failed check was about; `None` for the folder itself.
+    /// The file the failed check was about; `None` for the text of the folder's path.
     pub fn file(&self) -> Option<DriverFile> {
         match self {
             Self::Folder { .. } => None,
             Self::Read { file, .. }
+            | Self::Redirected { file, .. }
             | Self::PinMismatch { file, .. }
             | Self::Untrusted { file, .. } => Some(*file),
         }
@@ -325,6 +339,15 @@ impl fmt::Display for VerifyError {
             Self::Read { path, source, .. } => {
                 write!(f, "{} could not be read: {source}", path.display())
             }
+            Self::Redirected { path, resolved, .. } => write!(
+                f,
+                "WinDivert is not loaded from {}: the system resolves that path to {}, so a \
+                 folder on it is a link, a substituted or mapped drive or a short name, and \
+                 what it leads to could change after the check; give the folder by the path \
+                 the system reports",
+                path.display(),
+                resolved.display()
+            ),
             Self::PinMismatch { path, found, .. } => write!(
                 f,
                 "the SHA-256 pin check failed: {} ({} bytes, SHA-256 {}) is not a file of a \
@@ -349,7 +372,7 @@ impl std::error::Error for VerifyError {
             Self::Folder { problem, .. } => Some(problem),
             Self::Read { source, .. } => Some(source),
             Self::Untrusted { status, .. } => Some(status),
-            Self::PinMismatch { .. } => None,
+            Self::PinMismatch { .. } | Self::Redirected { .. } => None,
         }
     }
 }
@@ -534,6 +557,21 @@ mod tests {
         );
         assert!(text.ends_with(" for WinDivert64.sys"), "{text}");
         assert_eq!(Check::Pin.to_string(), "SHA-256 pin");
+
+        let redirected = VerifyError::Redirected {
+            file: DriverFile::Dll,
+            path: PathBuf::from("C:\\via\\x64\\WinDivert.dll"),
+            resolved: PathBuf::from("C:\\real\\x64\\WinDivert.dll"),
+        };
+        assert_eq!((redirected.check(), redirected.file()), (Check::Folder, Some(DriverFile::Dll)));
+        assert_eq!(
+            redirected.to_string(),
+            "WinDivert is not loaded from C:\\via\\x64\\WinDivert.dll: the system resolves that \
+             path to C:\\real\\x64\\WinDivert.dll, so a folder on it is a link, a substituted or \
+             mapped drive or a short name, and what it leads to could change after the check; \
+             give the folder by the path the system reports"
+        );
+        assert!(std::error::Error::source(&redirected).is_none());
     }
 
     #[test]

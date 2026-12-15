@@ -1607,6 +1607,8 @@ What is still not covered, and is now written as the precondition of the safe `l
   whose real form (`GetFinalPathNameByHandle`) differs from the plain path, which would
   refuse every link and every `subst` or mapped drive? It would also refuse an install
   directory that is reached through a junction on purpose, so it is the owner's decision.
+  **Answered in the seventh part:** yes, they are refused ("`verify` refuses a folder that
+  is reached through a link", below).
 - **A writable mapping made before `verify`.** The sharing mode refuses new opens for
   writing. A program that mapped the file for writing and closed its handle before `verify`
   ran is taken to keep its view; no test here shows either way.
@@ -2004,3 +2006,111 @@ pinned `WinDivert.dll` answers 1060 on a machine without the driver, and that it
 service. If it does not, T-DRV-1 fails in step 3 and says which of the two it was; that
 would also mean that doctor's second safeguard does not hold, and that only the query
 before the open keeps doctor from installing the driver.
+
+### `verify` refuses a folder that is reached through a link
+
+The Rust review's point: `verify` refused a file that is a link, and looked at no folder
+above it. A folder on the path that already is a junction when `verify` runs can be pointed
+at another folder between `verify` and `LoadLibraryExW` without renaming anything, and the
+safe `load` then maps a library that was never hashed.
+
+The change, in safe code (`crates/badwire-divert/src/windivert/verify.rs`): with each file
+open and held, and before it is hashed, `verify` calls `std::fs::canonicalize` on the file's
+path, which opens the path and asks the system for the final path of what it opened. It
+removes the `\\?\` prefix and compares the result with the plain path it was given, unit for
+unit, ignoring the case of ASCII letters. When they differ it refuses with the new
+`VerifyError::Redirected { file, path, resolved }`, whose check is `Check::Folder` and whose
+message names both paths. That refuses a junction, a symbolic link to a folder, a `subst`
+drive, a mapped network drive (the final path is a UNC path) and a short (8.3) name anywhere
+on the path. This answers the open question of the fifth part: links and substituted drives
+are refused. An install directory that is reached through a link on purpose must be given
+by its real path.
+
+Tests, on temporary folders and with nothing loaded: a folder whose parent is a junction or
+a symbolic link, and a folder that is one itself, are refused with both paths named, with
+the pin off and with pins (this host could make both kinds; where a kind cannot be made,
+the test says so and checks the other, as the test for a file link does); the folder passes
+by its own path; a path given in upper or in lower case passes; the comparison is tested on
+its own. The tests' temporary folder is now taken in the form the system reports, because
+the temporary folder of a CI runner is often given by a short name.
+
+What this changes for callers, **unverified until the VM run**:
+
+- `badwire doctor` verifies the folder of its own executable, as `current_exe` names it.
+  Started through a junction, a substituted drive or a short name, `driver_files` is now
+  `fail` (check `folder`, with both paths in the message). Since a `doctor-before` that is
+  not clean ends the run, a guest path with any such component would end every run with a
+  driver test there. The harness starts `C:\badwire-test\bin\badwire.exe` and passes as
+  `--windivert` the `x64` folder the guest found under `C:\badwire-test\windivert\unpacked`,
+  spelled as `Get-ChildItem` reports it. The guest made both folders itself; no link is
+  expected on either path, and no run has shown it.
+- T-DRV-1 reports such a folder as an error (the harness's problem), like a folder it cannot
+  read. Section 12, step 2, says so.
+
+Open points, for the owner:
+
+1. **The belief the check rests on.** Once every folder on the path is a real folder and a
+   file below is held, the path keeps leading to that file only if Windows refuses to rename
+   or replace a folder while a file below it is open. A new test sees that refusal on the
+   machine it runs on (the folder of the held files and its parent cannot be renamed, and
+   the folder cannot be removed; after the proof is dropped the rename works). That is this
+   host and the CI runners, on NTFS. It is not shown for every Windows version or file
+   system, and Windows has relaxed related rules before (POSIX delete and rename semantics
+   for files). If the test fails on some machine, the precondition of the safe `load` does
+   not hold there.
+2. **A race the check does not close.** `canonicalize` opens the path a second time; it
+   does not ask the held handle where it is. Someone who can write to a folder on the path
+   can have a junction there when `verify` opens the file (holding and hashing a genuine
+   file in the junction's target) and a real folder, with another file, when the path is
+   resolved a moment later. The check passes, and the loader opens the other file. The
+   window is the time between two system calls in `verify`. Closing it needs the final path
+   of the held handle itself (`GetFinalPathNameByHandleW`) or the file's identity
+   (`GetFileInformationByHandle`), both `unsafe` calls in `badwire-divert`; the safe
+   equivalents in `std` (`MetadataExt::file_index` and `volume_serial_number`) are unstable
+   on the pinned toolchain, 1.100. No `unsafe` block was changed in this round, as
+   instructed, so this waits for the owner. Until then the folders on the path must be
+   writable by Administrators only, as before; the `SAFETY` comment of `load` and the
+   `# Safety` section of `load_unpinned` say so.
+3. **Volume mount points.** A folder that is the mount point of a volume without a drive
+   letter resolves to a path spelled the same, so it is not refused. Changing a mount point
+   needs Administrator rights.
+4. **Only ASCII case is ignored.** A path that differs from the system's spelling in the
+   case of another letter is refused, although the file system would accept it. It fails
+   closed, and the message names the spelling to use.
+
+### What the held files guarantee of the driver was said too strongly
+
+The spec (section 3), the module documentation of `windivert` and the documentation of
+`WinDivert` said that "the file the driver starts from is the file that was hashed". That
+holds only when `WinDivertOpen` installs the driver service itself: it then registers the
+`WinDivert64.sys` beside the library, which is held. When a service named `WinDivert` is
+already registered, `WinDivertOpen` starts that service, whatever file its image path names
+(`docs/findings/driver-policy.md`), and the hold says nothing of the driver that starts.
+The three places now say that: the hold guarantees the library that is loaded and, when the
+open installs the service itself, the driver file it registers. T-DRV-1 is not affected: it
+refuses to load when a `WinDivert` service exists (step 1), and its new step 3 shows that
+none appeared before its own open.
+
+**Open question for the service (M1):** before it opens, the service should read the image
+path of a registered `WinDivert` service and refuse, or remove and reinstall, one that does
+not point at the verified `WinDivert64.sys`. Otherwise a stopped service left by another
+tool, or planted by someone with the right to create services, decides which driver file
+the product starts. Reading the path needs the Service Control Manager or the registry
+(`ImagePath` under the service's key); nothing of it is built.
+
+### Two limits of the verification, recorded and not changed
+
+- **`WinVerifyTrust` opens the file by path.** `trust_status` passes the path and a null
+  `hFile`. For a pinned file that does not matter: the pin is checked on the bytes read
+  through the held handle. With the pin off, the signature is all there is, and the
+  signature that is checked is that of whatever the path leads to when `WinVerifyTrust`
+  opens it; the points above tie that to the held file only as far as they go. Passing the
+  held handle as `hFile` would close this. It changes an `unsafe` call, so it waits for the
+  owner's review and was not done.
+- **Every reparse point is refused, not only links.** `hold` refuses a file with
+  `FILE_ATTRIBUTE_REPARSE_POINT`. Files that the system compresses (WOF), deduplicated files
+  and placeholders of a cloud provider may carry that attribute while they read as plain
+  files; which of them show it to a reader was not checked here. Such a `WinDivert.dll` or
+  `WinDivert64.sys` fails the verification with a read error that says "reparse point". It
+  fails closed; whether an install directory can ever hold such files (a compressed system
+  volume, for one) has not been looked at.

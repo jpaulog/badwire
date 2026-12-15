@@ -326,7 +326,8 @@ pub(crate) struct Verification {
     library_signature_error: Option<ErrorInfo>,
     /// The check that refused them: `folder`, `read`, `SHA-256 pin` or `Authenticode`.
     failed_check: Option<String>,
-    /// The file it refused.
+    /// The file it refused; with `folder`, the file whose path leads through a link, and
+    /// `null` when the text of the folder's path was refused.
     failed_file: Option<&'static str>,
     detail: Option<String>,
     elapsed_ms: u64,
@@ -904,8 +905,9 @@ fn load_and_open<M: Machine>(
     let verified = match verified {
         Ok(verified) => verified,
         Err(error) => {
-            // A folder or a file that cannot be read is the harness's problem; files that are
-            // not the pinned ones, or not signed, are a finding.
+            // A folder that is no folder to load from, or is reached through a link, and a
+            // file that cannot be read are the harness's problem; files that are not the
+            // pinned ones, or not signed, are a finding.
             let result = match error.check() {
                 Check::Folder | Check::Read => TestResult::Error,
                 Check::Pin | Check::Authenticode => TestResult::Failed,

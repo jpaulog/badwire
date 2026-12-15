@@ -14,7 +14,10 @@
 //!
 //! 1. **The folder.** An absolute path on a drive letter, without `..`, at most
 //!    [`MAX_FOLDER_UTF16`] UTF-16 units long. A relative path is refused, so nothing is loaded
-//!    from the current directory or through the DLL search path.
+//!    from the current directory or through the DLL search path. Once each file is held (see
+//!    below), the system must resolve the file's path to that same path: a folder reached
+//!    through a junction, a symbolic link, a substituted or mapped drive or a short (8.3)
+//!    name is refused ([`VerifyError::Redirected`]).
 //! 2. **The SHA-256 pin.** `WinDivert.dll` and `WinDivert64.sys` must be the files of one
 //!    release in the caller's [`PinPolicy`]; [`DEFAULT_PINS`] holds the official 2.2.2-A files.
 //!    The caller can pass other pins or turn the pin off.
@@ -57,18 +60,36 @@
 //! hashes it through that handle, and keeps the handles in the `Verified`; a loaded
 //! `WinDivert` keeps them too. Until the last of these is dropped, Windows refuses every
 //! other open of the files for writing or deleting, under any of their names, so they cannot
-//! be changed, deleted, renamed or replaced: the file the loader maps, and the file the
-//! driver service starts from, is the file that was hashed. A file that is a link is refused,
-//! because the handle would hold the link's target while the path could be pointed elsewhere.
+//! be changed, deleted, renamed or replaced. What that guarantees: the library the loader
+//! maps is the file that was hashed, and when `WinDivertOpen` installs the driver service
+//! itself, the driver file it registers is the file that was hashed. When a service named
+//! `WinDivert` is already registered, `WinDivertOpen` starts that service, and the driver that
+//! starts is that service's, whatever file it points at (below). A file that is a link is
+//! refused, because the handle would hold the link's target while the path could be pointed
+//! elsewhere; so is a folder that is reached through a link, for the same reason.
 //!
 //! # What is not covered
 //!
 //! - The loader and `WinVerifyTrust` open the files again by path. The held handles keep the
-//!   files as they were, and not the path: whoever can replace a folder on the path by a link
-//!   to another folder leads the load to another file. The hold also does not undo a writable
-//!   mapping of a file that was made before `verify` opened it. So the folders on the path
-//!   must be ones that only Administrators can write to. Whether `verify` should refuse a
-//!   path with a link in it is an open question (`docs/findings/vm-harness.md`).
+//!   files as they were, and not the path. `verify` refuses a path that the system resolves
+//!   to another one, so every folder on the path was a real folder when it was resolved, and
+//!   the files below it have been held open since. That the path then keeps leading to them
+//!   rests on Windows refusing to rename or replace a folder while a file below it is open.
+//!   A test of this crate sees that on the machine it runs on; it is not shown for every
+//!   Windows version and file system (`docs/findings/vm-harness.md`).
+//! - The resolution opens the path a second time and does not ask the held handle. A link on
+//!   the path that is swapped for a real folder between `verify`'s two opens is not seen:
+//!   `verify` then holds and hashes one file while the path leads to another. Asking the held
+//!   handle for its own final path would close that; it needs an `unsafe` call that is not
+//!   made yet (`docs/findings/vm-harness.md`). Because of this, and because the hold does not
+//!   undo a writable mapping of a file that was made before `verify` opened it, the folders on
+//!   the path must still be ones that only Administrators can write to.
+//! - `WinVerifyTrust` is given the path, not the held handle. With the pin off, the signature
+//!   that is checked is that of whatever the path leads to at that moment, which the two
+//!   points above tie to the held file only as far as they go.
+//! - Every reparse point is refused, not only links: a file that is compressed by the system,
+//!   deduplicated or a cloud provider's placeholder may be one, and then fails the
+//!   verification although it is a plain file to every reader. That fails closed.
 //! - The library's own dependencies are resolved from its folder first and then from
 //!   `System32` (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`). A DLL that someone puts beside
 //!   `WinDivert.dll` under the name of one of its imports is loaded unchecked, which is one
@@ -76,7 +97,9 @@
 //! - `WinDivertOpen` uses a WinDivert driver that is already loaded, or a `WinDivert` service
 //!   that is already registered, whatever file it points at
 //!   (`docs/findings/driver-policy.md`). The checks cover the files in the folder, not a driver
-//!   that another program loaded first.
+//!   that another program loaded first, and not the file a registered service points at.
+//!   T-DRV-1 refuses to load when a `WinDivert` service exists; the service of M1 has to check
+//!   a registered service's image path before it opens (`docs/findings/vm-harness.md`).
 //!
 //! # Safety rule of the repository
 //!

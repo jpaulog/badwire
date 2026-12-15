@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The checks that come before `WinDivert.dll` is loaded: the folder, the SHA-256 pin and the
-//! Authenticode signatures.
+//! The checks that come before `WinDivert.dll` is loaded: the folder and the path to each
+//! file, the SHA-256 pin and the Authenticode signatures.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
@@ -35,12 +36,14 @@ pub(super) struct Held {
     _sys: File,
 }
 
-/// Opens the file at `path` as [`Held`] keeps it, and hashes it through that handle, so the
-/// digest is of the very file the handle holds.
+/// Opens the file at `path` as [`Held`] keeps it. The caller hashes it through the returned
+/// handle, so the digest is of the very file the handle holds.
 ///
 /// A link is refused: the handle would hold what the link points at, while the path, which is
-/// what the loader opens, could be pointed elsewhere.
-fn open_and_hold(path: &Path) -> io::Result<(File, FileDigest)> {
+/// what the loader opens, could be pointed elsewhere. So is every other reparse point, which
+/// may be a file that is compressed, deduplicated or a placeholder of a cloud provider: the
+/// check cannot tell them from a link, and refuses them all.
+fn hold(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -52,8 +55,58 @@ fn open_and_hold(path: &Path) -> io::Result<(File, FileDigest)> {
             "the file is a symbolic link or another reparse point; it must be a file",
         ));
     }
-    let digest = sha256_reader(&file)?;
-    Ok((file, digest))
+    Ok(file)
+}
+
+/// `resolved`, a path as [`std::fs::canonicalize`] returns it, without the `\\?\` prefix that
+/// function puts before a drive path. A path on a network share then starts with `UNC\`, and
+/// equals no drive path.
+fn without_verbatim_prefix(resolved: &Path) -> PathBuf {
+    let units: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+    let prefix: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+    match units.strip_prefix(prefix.as_slice()) {
+        Some(rest) => PathBuf::from(OsString::from_wide(rest)),
+        None => resolved.to_path_buf(),
+    }
+}
+
+/// Refuses the file at `path`, a path in the plain form of [`driver_folder`], unless the
+/// system resolves that path to itself.
+///
+/// [`std::fs::canonicalize`] opens the path and asks the system for the final path of what it
+/// opened. That differs from `path` when a folder on it is a junction, a symbolic link, a
+/// substituted or mapped drive or a short (8.3) name, or when the file is one of those. Such a
+/// path is refused whatever it leads to: where it leads can be changed without touching the
+/// held file.
+///
+/// The caller holds the file while this runs. This opens the path a second time, and does not
+/// ask the held handle: a link that was on the path when the file was opened and is a real
+/// folder by now is not seen (module documentation, "What is not covered").
+fn refuse_redirected(file: DriverFile, path: &Path) -> Result<(), VerifyError> {
+    let resolved = std::fs::canonicalize(path).map_err(|source| VerifyError::Read {
+        file,
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let resolved = without_verbatim_prefix(&resolved);
+    if is_same_path(path, &resolved) {
+        Ok(())
+    } else {
+        Err(VerifyError::Redirected { file, path: path.to_path_buf(), resolved })
+    }
+}
+
+/// Whether `plain` and `resolved` are the same path, unit for unit, but for the case of ASCII
+/// letters. The case of other letters is not ignored, although the file system ignores it: a
+/// path that differs there is refused, and can be given as the system reports it.
+fn is_same_path(plain: &Path, resolved: &Path) -> bool {
+    let fold = |unit: u16| match u8::try_from(unit) {
+        Ok(byte) => u16::from(byte.to_ascii_lowercase()),
+        Err(_) => unit,
+    };
+    let plain = plain.as_os_str().encode_wide().map(fold);
+    let resolved = resolved.as_os_str().encode_wide().map(fold);
+    plain.eq(resolved)
 }
 
 /// Checks that WinDivert can be loaded from `folder` and returns it in its plain form: with
@@ -67,7 +120,7 @@ fn open_and_hold(path: &Path) -> io::Result<(File, FileDigest)> {
 /// driver service as its image path.
 ///
 /// Only the text of the path is checked. The folder is not opened, and links in it are not
-/// resolved.
+/// resolved: [`verify`] does that, once it holds the files.
 pub fn driver_folder(folder: &Path) -> Result<PathBuf, FolderError> {
     if folder.as_os_str().encode_wide().any(|unit| unit == 0) {
         return Err(FolderError::Nul);
@@ -125,9 +178,12 @@ pub fn authenticode(path: &Path) -> Result<(), Win32Error> {
 ///
 /// The proof keeps both files open, sharing only read access, until it and every clone of it
 /// are dropped, and a library loaded from it keeps them open for as long as it lives. In that
-/// time the files cannot be written, deleted, renamed or replaced, so what is loaded from
-/// them is what was hashed. What this does not cover is in "What is not covered" in the
-/// documentation of the [`windivert`](super) module.
+/// time the files cannot be written, deleted, renamed or replaced, so the library that is
+/// loaded from the proof is the file that was hashed, and so is the driver file that
+/// `WinDivertOpen` registers when it installs the driver service itself. A service named
+/// `WinDivert` that is already registered starts from whatever file it points at. That, and
+/// what else this does not cover, is in "What is not covered" in the documentation of the
+/// [`windivert`](super) module.
 #[derive(Debug, Clone)]
 pub struct Verified {
     folder: PathBuf,
@@ -193,8 +249,9 @@ impl Verified {
 }
 
 /// Verifies the WinDivert files in `folder` (specification, section 3): the folder's path
-/// ([`driver_folder`]), then the SHA-256 of `WinDivert.dll` and `WinDivert64.sys` against
-/// `pins`, then the Authenticode signatures ([`authenticode`]).
+/// ([`driver_folder`]) and that it leads to each file through no link, then the SHA-256 of
+/// `WinDivert.dll` and `WinDivert64.sys` against `pins`, then the Authenticode signatures
+/// ([`authenticode`]).
 ///
 /// The Authenticode rule depends on the pin, because the official `WinDivert.dll` carries no
 /// signature:
@@ -219,6 +276,14 @@ impl Verified {
 /// handles stay open in the returned [`Verified`]. So a file that another program has open
 /// for writing is a read error (a sharing violation), and so is a file that is a link. While
 /// the proof lives, nobody else can write, delete or replace the two files.
+///
+/// With each file held, the system is asked for the final path of what the file's path leads
+/// to ([`std::fs::canonicalize`]). Unless that is the path that was given, in its plain form
+/// and but for the case of ASCII letters, the folder is refused with
+/// [`VerifyError::Redirected`], which names both paths: a folder on the path is then a
+/// junction, a symbolic link, a substituted or mapped drive or a short (8.3) name, and where
+/// such a path leads can be changed after the check without touching the held files. So a
+/// folder that is reached through a link on purpose must be given by its real path.
 pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyError> {
     let plain = driver_folder(folder)
         .map_err(|problem| VerifyError::Folder { folder: folder.to_path_buf(), problem })?;
@@ -230,11 +295,12 @@ pub fn verify(folder: &Path, pins: &PinPolicy<'_>) -> Result<Verified, VerifyErr
     };
 
     let hash = |file| {
-        open_and_hold(&path_of(file)).map_err(|source| VerifyError::Read {
-            file,
-            path: path_of(file),
-            source,
-        })
+        let read = |source| VerifyError::Read { file, path: path_of(file), source };
+        let held = hold(&path_of(file)).map_err(read)?;
+        // With the file held, and before anything is made of its bytes.
+        refuse_redirected(file, &path_of(file))?;
+        let digest = sha256_reader(&held).map_err(read)?;
+        Ok((held, digest))
     };
     let (dll_file, dll) = hash(DriverFile::Dll)?;
     let (sys_file, sys) = hash(DriverFile::Sys)?;
@@ -277,12 +343,14 @@ mod tests {
     struct TempFolder(PathBuf);
 
     impl TempFolder {
+        /// The folder's path is the one the system reports for it: the temporary folder is
+        /// often given by a short name (`RUNNER~1`), which `verify` refuses.
         fn new(name: &str) -> Self {
             let path = std::env::temp_dir()
                 .join(format!("badwire-divert-verify-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(without_verbatim_prefix(&std::fs::canonicalize(&path).unwrap()))
         }
 
         fn write(&self, file: DriverFile, bytes: &[u8]) {
@@ -529,8 +597,8 @@ mod tests {
         let held = TempFolder::new("gate-held");
         held.write(DriverFile::Dll, b"a stand-in");
         held.write(DriverFile::Sys, b"a stand-in");
-        let (dll_file, _) = open_and_hold(&held.0.join("WinDivert.dll")).unwrap();
-        let (sys_file, _) = open_and_hold(&held.0.join("WinDivert64.sys")).unwrap();
+        let dll_file = hold(&held.0.join("WinDivert.dll")).unwrap();
+        let sys_file = hold(&held.0.join("WinDivert64.sys")).unwrap();
         let known = Verified {
             folder: PathBuf::from(r"C:\no-such-folder"),
             dll_path: PathBuf::from(r"C:\no-such-folder\WinDivert.dll"),
@@ -656,6 +724,147 @@ mod tests {
         assert_eq!((error.check(), error.file()), (Check::Read, Some(DriverFile::Dll)));
         let VerifyError::Read { source, .. } = error else { panic!("not a read error") };
         assert!(source.to_string().contains("link"), "{source}");
+    }
+
+    #[test]
+    fn a_resolved_path_is_compared_without_its_prefix_and_without_ascii_case() {
+        let same = |plain: &str, resolved: &str| {
+            is_same_path(Path::new(plain), &without_verbatim_prefix(Path::new(resolved)))
+        };
+        assert!(same(r"C:\wd\x64\WinDivert.dll", r"\\?\C:\wd\x64\WinDivert.dll"));
+        assert!(same(r"c:\WD\x64\windivert.DLL", r"\\?\C:\wd\X64\WinDivert.dll"));
+        assert!(same(r"D:\WinDivert.dll", r"\\?\D:\WinDivert.dll"));
+        // A path that carries no prefix is compared as it is.
+        assert!(same(r"C:\wd\WinDivert.dll", r"C:\wd\WinDivert.dll"));
+        // Another folder, a longer path, a short name, a mapped drive.
+        assert!(!same(r"C:\wd\x64\WinDivert.dll", r"\\?\C:\other\x64\WinDivert.dll"));
+        assert!(!same(r"C:\wd\WinDivert.dll", r"\\?\C:\wd\WinDivert.dll2"));
+        assert!(!same(r"C:\wd\WinDivert.dll2", r"\\?\C:\wd\WinDivert.dll"));
+        assert!(!same(r"C:\PROGRA~1\wd\WinDivert.dll", r"\\?\C:\Program Files\wd\WinDivert.dll"));
+        assert!(!same(r"X:\x64\WinDivert.dll", r"\\?\UNC\server\share\x64\WinDivert.dll"));
+        // Only the case of ASCII letters is ignored.
+        assert!(!same("C:\\w\u{e9}\\WinDivert.dll", "\\\\?\\C:\\w\u{c9}\\WinDivert.dll"));
+        assert!(!same(r"C:\wd@\WinDivert.dll", r"\\?\C:\wd`\WinDivert.dll"));
+        assert!(!same(r"C:\wd[\WinDivert.dll", r"\\?\C:\wd{\WinDivert.dll"));
+    }
+
+    /// The two ways a folder can lead to another folder that this test can make.
+    #[derive(Debug, Clone, Copy)]
+    enum FolderLink {
+        /// Made with `mklink /J` of `cmd.exe` from `System32`, which needs no privilege.
+        Junction,
+        /// Needs a privilege or developer mode.
+        Symbolic,
+    }
+
+    /// Makes `link` lead to the folder `target`, and says whether that worked.
+    fn link_folder(kind: FolderLink, target: &Path, link: &Path) -> bool {
+        match kind {
+            FolderLink::Symbolic => std::os::windows::fs::symlink_dir(target, link).is_ok(),
+            FolderLink::Junction => {
+                let Some(root) = std::env::var_os("SystemRoot") else { return false };
+                let cmd = PathBuf::from(root).join("System32").join("cmd.exe");
+                let made = std::process::Command::new(cmd)
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output();
+                made.is_ok_and(|made| made.status.success()) && link.is_dir()
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_reached_through_a_link_is_refused() {
+        // A junction or a symbolic link on the path can be pointed at another folder while the
+        // files it led to are held, without renaming anything. Where neither can be made, this
+        // test checks only the plain path, and says so.
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("redirected");
+        let real = folder.0.join("real");
+        let x64 = real.join("x64");
+        std::fs::create_dir_all(&x64).unwrap();
+        for file in DriverFile::ALL {
+            std::fs::write(x64.join(file.file_name()), &signed).unwrap();
+        }
+        // By its own path the folder passes.
+        let verified = verify(&x64, &PinPolicy::Unpinned).unwrap();
+        assert_eq!(verified.folder(), x64);
+        drop(verified);
+
+        let mut checked = 0;
+        for kind in [FolderLink::Junction, FolderLink::Symbolic] {
+            // The link is a folder above the files' folder, and the files' folder itself.
+            let above = folder.0.join(format!("above-{kind:?}"));
+            let itself = folder.0.join(format!("itself-{kind:?}"));
+            if !link_folder(kind, &real, &above) || !link_folder(kind, &x64, &itself) {
+                eprintln!("no {kind:?} link to a folder could be made here; it was not checked");
+                continue;
+            }
+            for given in [above.join("x64"), itself] {
+                // Through the link the files are there and their signature verifies.
+                let dll = given.join("WinDivert.dll");
+                assert_eq!(authenticode(&dll), Ok(()));
+                let error = verify(&given, &PinPolicy::Unpinned).unwrap_err();
+                assert_eq!((error.check(), error.file()), (Check::Folder, Some(DriverFile::Dll)));
+                let VerifyError::Redirected { file, path, resolved } = error else {
+                    panic!("{error}")
+                };
+                assert_eq!(file, DriverFile::Dll);
+                assert_eq!(path, dll, "{kind:?}");
+                assert_eq!(resolved, x64.join("WinDivert.dll"), "{kind:?}");
+                // With the pins too: the path is checked before the files are judged.
+                let pins = [pins_of(&signed, &signed)];
+                let error = verify(&given, &PinPolicy::Pinned(&pins)).unwrap_err();
+                assert!(matches!(error, VerifyError::Redirected { .. }), "{error}");
+                checked += 1;
+            }
+        }
+        if checked == 0 {
+            eprintln!("no link to a folder could be made here; only the plain path was checked");
+        }
+    }
+
+    #[test]
+    fn a_path_that_differs_only_in_the_case_of_ascii_letters_passes() {
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("Case-Of-Letters");
+        folder.write(DriverFile::Dll, &signed);
+        folder.write(DriverFile::Sys, &signed);
+        let as_reported = folder.0.to_str().unwrap();
+        let (upper, lower) = (as_reported.to_ascii_uppercase(), as_reported.to_ascii_lowercase());
+        assert_ne!(upper, lower);
+        for given in [upper.as_str(), lower.as_str(), as_reported] {
+            let verified = verify(Path::new(given), &PinPolicy::Unpinned).unwrap();
+            // The proof names the folder as it was given.
+            assert_eq!(verified.folder().to_str(), Some(given));
+        }
+    }
+
+    #[test]
+    fn a_folder_cannot_be_renamed_away_while_a_file_in_it_is_held() {
+        // What the check of the path rests on: once every folder on the path is a real folder
+        // and the files in it are held, the path keeps leading to them, because Windows
+        // refuses to rename a folder while a file below it is open. This is a property of the
+        // system that this test sees on the machine it runs on, and no more.
+        let signed = std::fs::read(signed_windows_file()).unwrap();
+        let folder = TempFolder::new("held-path");
+        let parent = folder.0.join("parent");
+        let x64 = parent.join("x64");
+        std::fs::create_dir_all(&x64).unwrap();
+        for file in DriverFile::ALL {
+            std::fs::write(x64.join(file.file_name()), &signed).unwrap();
+        }
+        let verified = verify(&x64, &PinPolicy::Unpinned).unwrap();
+        for (held, elsewhere) in [(&x64, parent.join("moved")), (&parent, folder.0.join("moved"))] {
+            let renamed = std::fs::rename(held, &elsewhere);
+            assert!(renamed.is_err(), "{} was renamed with its files held", held.display());
+            assert!(held.is_dir() && !elsewhere.exists());
+        }
+        // Nor can it be removed, or made a link: it is not empty, and its files cannot go.
+        assert!(std::fs::remove_dir(&x64).is_err());
+        drop(verified);
+        std::fs::rename(&parent, folder.0.join("moved")).unwrap();
     }
 
     #[test]

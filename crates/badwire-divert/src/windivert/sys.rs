@@ -189,8 +189,11 @@ impl Param {
 /// process exits.
 ///
 /// It keeps the two verified files open, as the [`Verified`] it was loaded from does, for as
-/// long as it lives: `WinDivertOpen` starts the driver from `WinDivert64.sys`, and that file
-/// must still be the one that was verified.
+/// long as it lives: when `WinDivertOpen` installs the driver service itself, it registers the
+/// `WinDivert64.sys` beside the library, and that file must still be the one that was
+/// verified. When a service named `WinDivert` is already registered, `WinDivertOpen` starts
+/// that service instead, and the driver that starts is that service's, whatever file it points
+/// at: the hold says nothing of it. T-DRV-1 refuses to load when such a service exists.
 #[derive(Debug)]
 pub struct WinDivert {
     open: WinDivertOpenFn,
@@ -256,13 +259,23 @@ impl WinDivert {
         // (windivert.h, 2.2.2). That digest is of the file the loader maps: `verify` hashed
         // the file through a handle that `verified` still holds and that denies every other
         // open for writing or deleting, so since it was hashed the file could not be
-        // changed, deleted, renamed or replaced, and it was not a link.
+        // changed, deleted, renamed or replaced, and it was not a link. With the file held,
+        // `verify` also had the system resolve the file's path and refused unless the answer
+        // was that same path, so every folder on the path was a real folder then: none was a
+        // junction, a symbolic link or another redirection that can be pointed elsewhere.
         //
-        // This rests on three things the call cannot check, which are the preconditions of
-        // the safe `load` (module documentation, "What is not covered"):
-        // - No folder on the path is turned into a link to another folder between `verify`
-        //   and the load, so the path still leads to the held file. The folders on the path
-        //   must be writable by Administrators only.
+        // This rests on things the call cannot check, which are the preconditions of the
+        // safe `load` (module documentation, "What is not covered"):
+        // - The path still leads to the held file. Every folder on it was checked at
+        //   verification time and the files below it are held from then on; that Windows
+        //   refuses to rename or replace a folder while a file below it is open is believed,
+        //   and seen by a test on the machine the test runs on, not shown for every Windows
+        //   version and file system.
+        // - The file `verify` holds is the file its path led to when the path was resolved.
+        //   `verify` resolves the path by opening it a second time, not through the held
+        //   handle, so a link on the path that was swapped for a real folder between the two
+        //   opens is not seen. The folders on the path must be writable by Administrators
+        //   only.
         // - Nobody mapped the file for writing before `verify` opened it; the sharing mode
         //   refuses new writers and does not undo such a mapping.
         // - No library of another build was loaded from this path earlier in the process by
@@ -291,9 +304,14 @@ impl WinDivert {
     ///
     /// - **The file that is loaded.** The loader opens `verified`'s path again. `verified`
     ///   holds the file it hashed open against writers and deleters, so that file is
-    ///   unchanged; but the path leads to it only while no folder on the path is replaced by
-    ///   a link, and the hold does not undo a writable mapping made before `verify`. The
-    ///   folders on the path must be writable by Administrators only.
+    ///   unchanged, and `verify` refused a path that the system resolved to another one, so
+    ///   every folder on the path was a real folder at verification time and the files below
+    ///   it are held from then on. What rests on the system and on the caller: that Windows
+    ///   refuses to rename or replace a folder while a file below it is open is believed, not
+    ///   shown for every Windows version and file system; `verify` resolved the path by
+    ///   opening it a second time, so a link on it that was swapped for a real folder between
+    ///   the two opens is not seen; and the hold does not undo a writable mapping made before
+    ///   `verify`. The folders on the path must be writable by Administrators only.
     /// - **Code that runs during the load.** Loading runs the library's `DllMain`, and that
     ///   of every import the loader resolves for it, first from the library's own folder and
     ///   then from `System32`. A DLL placed in that folder under the name of an import is

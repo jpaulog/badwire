@@ -1180,6 +1180,18 @@ fn verification_errors() -> Vec<(VerifyError, TestResult, &'static str, Option<&
             "read",
             Some("WinDivert64.sys"),
         ),
+        // A folder reached through a link is the harness's problem, like a folder it cannot
+        // read: the files themselves were not judged.
+        (
+            VerifyError::Redirected {
+                file: DriverFile::Dll,
+                path: dll.clone(),
+                resolved: PathBuf::from("C:\\elsewhere\\x64\\WinDivert.dll"),
+            },
+            TestResult::Error,
+            "folder",
+            Some("WinDivert.dll"),
+        ),
         (
             VerifyError::PinMismatch {
                 file: DriverFile::Dll,
