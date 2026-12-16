@@ -883,7 +883,9 @@ Not observed on those runs:
    hosted runner, "the smoke suite also runs there". The smoke suite is now T-SMOKE-1, which
    needs the Hyper-V VM and the internal switch, so it cannot run on a hosted runner as it is.
    M0-10 must resolve it (for example the loopback part alone, or the driver tests when they
-   exist); this branch does not change that sentence.
+   exist); this branch does not change that sentence. *Decided on 16 December 2026: no smoke
+   test runs hosted, and the sentence is replaced (`hosted-ci-driver.md`, "Step 3: the job on
+   every push").*
 6. **No automatic retry.** §12's flake policy says a VM test may retry once and every retry is
    logged; the harness never retries, and AGENTS.md now points to that policy. Should
    `vm-test` retry a failed test once itself, and how should the retry appear in

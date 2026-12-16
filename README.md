@@ -38,10 +38,11 @@ The Rust toolchain is pinned in `rust-toolchain.toml`. `cargo nextest` and
 
 ## Driver tests
 
-Tests that load the packet-capture driver never run on a development machine
-or in hosted CI. They run inside a local Hyper-V VM through
-`cargo xtask vm-test`, which milestone M0 adds. See section 12 of the
-specification.
+Tests that load the packet-capture driver never run on a development machine.
+They run inside a local Hyper-V VM through `cargo xtask vm-test`. The one
+exception is a hosted workflow that loads the driver on a GitHub runner, on
+every push to `main` (test T-HOST-1) and when the owner starts it by hand; it
+is not part of the commit gate. See section 12 of the specification.
 
 ## WinDivert and the Windows Driver Policy
 

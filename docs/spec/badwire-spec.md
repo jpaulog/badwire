@@ -17,10 +17,10 @@ This document is written to be handed to coding agents. Each section states beha
 | Process model | Privileged service plus unprivileged clients; a portable single-process mode as well | Scripting and CI need a long-lived daemon; quick manual use needs one exe |
 | Engine design | Pure library with no I/O and an injected clock | Most logic is testable on any OS with no driver |
 | Scripting | CLI with JSON output, YAML scenarios, embedded Lua, JSON-RPC API, Python and PowerShell clients | Covers one-liners, CI pipelines and closed-loop tests |
-| Testing | Deterministic tests everywhere; driver tests on a local Hyper-V VM, driven over PowerShell Direct | Matches the available environment |
+| Testing | Deterministic tests everywhere; driver tests on a local Hyper-V VM, driven over PowerShell Direct; one driver-load check on a hosted runner (section 12, Hosted CI) | Matches the available environment |
 | Name | badwire | No existing project was found under that name |
 | License | MIT or Apache-2.0, at the user's choice, for the project's own code | The usual Rust dual license; WinDivert keeps its own license |
-| Hosting and CI | GitHub with GitHub Actions | Deterministic tests on every push; driver tests on the local VM |
+| Hosting and CI | GitHub with GitHub Actions | Deterministic tests on every push; driver tests on the local VM; a check that the hosted runner still loads the driver on every push to `main` |
 | GUI toolkit | egui | One language and a single binary; accessibility is not a priority for this tool |
 
 ### Goals
@@ -1234,7 +1234,26 @@ Statistical tests use fixed seeds and tolerances computed from the sample size. 
 
 ### Hosted CI
 
-The repository is hosted on GitHub. Tier 1 runs in GitHub Actions on Linux and Windows runners. M0 includes a one-job experiment that tries to load WinDivert on a hosted Windows runner; if it loads, the smoke suite also runs there on every push. T-DRV-2 and the full suite stay on the local VM, because a hosted runner is a fresh image that is probably still in the driver policy's evaluation period.
+The repository is hosted on GitHub. Tier 1 runs in GitHub Actions on Linux and Windows runners, on every push to `main` and for every pull request.
+
+M0 included a one-job experiment that tried to load WinDivert on a hosted Windows runner, and the driver loaded (`docs/findings/hosted-ci-driver.md`). The workflow of that experiment, `.github/workflows/hosted-driver-experiment.yml`, now also runs on every push to `main`, as test T-HOST-1 of the hosted test catalog below. It is the only place outside the test VM where a driver is loaded.
+
+- **When it runs.** On a push to `main`, and when the owner starts it by hand (`workflow_dispatch`). It has no pull request trigger, and its job is skipped on any ref but `main` and in a fork of the repository, so as the workflow stands it loads a driver for the code of `main` only. It is a workflow of its own and not part of the commit gate: a pull request is not held back by it, and a failed T-HOST-1 leaves the gate's result as it is.
+- **What it does.** On a `windows-latest` runner the job builds `spikes/driver-probe`, downloads the official archive of the WinDivert release badwire ships from a pinned URL, and unpacks it only when its SHA-256 is the pinned one. It takes a policy report with `policy-report.ps1`, runs `driver-probe`, which opens one handle on the NETWORK layer with the filter `false` and the sniff flag, reads the driver's version and closes the handle, and takes a second policy report. It uploads the JSON documents and its `verdict.json` as an artefact. The workflow uses no secrets, has read access to the repository only, and pins every action by commit. The verdict is decided by `.github/scripts/hosted-verdict.ps1`, which only reads those documents; `hosted-verdict.tests.ps1` next to it tests it against made-up documents. The job runs that test before it downloads or loads anything, and so does the commit gate's workflow, which loads nothing.
+- **Verdict.** `driver_loaded`: `driver-probe` exited with 0 and its `outcome` is `opened`; a version that could not be read, or a close that failed, is a note in the summary and does not change it. `driver_blocked`: the open was refused with error 577, 1275, 4551, 4552 or 4553. `driver_not_loaded_other`: the open was refused with any other error but 5, or with none recorded. `experiment_broke`: there is no result about the driver, because no exit code of `driver-probe` was saved (an earlier step failed, or the probe never ran or did not end within its 10 minutes), it exited with another code than 0, or with 0 and an `outcome` that is neither `opened` nor `open_failed` (it could not attempt the open), it printed no JSON document with `schema_version` 1, or the open was refused with error 5 (it was not elevated). A policy report that is missing or is not JSON makes the verdict `experiment_broke` whatever the probe said, `driver_loaded` included.
+- **Result of the job.** On a push the job is T-HOST-1, and it passes only with `driver_loaded`. Started by hand it is the experiment, for which a driver that Windows refuses is a result: its verdict fails it only with `experiment_broke`. Under both rules a step that fails, such as the upload, also fails the job. `verdict.json` holds `event` and, on a push, `t_host_1` (`passed` or `failed`; null when started by hand).
+- **A failed T-HOST-1** with `driver_blocked` or `driver_not_loaded_other` says that the runner image no longer loads the driver, not that the commit is at fault. It is recorded in `docs/findings/hosted-ci-driver.md`. With `experiment_broke`, or with a failed step and any verdict, it says nothing about the driver: the logs say what broke.
+- **What a pass does not show.** It is neither T-DRV-1 nor T-DRV-2. The probe is not badwire's binding, the runner is a server image and not Windows 11, and a hosted runner is a fresh image that is probably still in the driver policy's evaluation period, so a pass says nothing about a machine where the policy enforces.
+
+The smoke suite, T-DRV-1, T-DRV-2 and the full suite stay on the local VM. T-SMOKE-1 needs the test VM and its internal switch, and the function of T-DRV-1 can be reached only with the proof that `badwire-vmtests` runs inside the test VM (Tier 2, above).
+
+#### Hosted test catalog
+
+A hosted test is not in the VM test catalog: `cargo xtask vm-test` neither selects nor runs it, and it is in no suite.
+
+| ID | Test | Passes when |
+| --- | --- | --- |
+| T-HOST-1 | The official WinDivert driver loads on a GitHub-hosted Windows runner, on every push to `main` | The verdict of the hosted workflow is `driver_loaded` |
 
 ## 13. Milestones and agent workflow
 

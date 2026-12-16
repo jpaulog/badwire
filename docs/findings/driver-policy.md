@@ -369,7 +369,8 @@ force") and is not cited as evidence.
   evaluation-mode runs must start from a checkpoint and be rolled back afterwards, which the run
   steps do. The same applies to the host: a probe run there would reset the host's own progress.
 - A hosted CI runner is a fresh image and is probably in evaluation. Spec section 12 says
-  "probably" too; nobody has read the mode on one.
+  "probably" too; nobody has read the mode on one. *Since 15 December 2026 one has been read:
+  `evaluation`, on a `windows-latest` runner (`hosted-ci-driver.md`, "Result").*
 
 ### What an enforcing test needs
 
