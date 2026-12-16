@@ -12,6 +12,12 @@ same workflow on every push to `main`, as a new test T-HOST-1 ("Step 3: the job 
 The push rule was tested against JSON fixtures only. No push has started the workflow yet: it
 starts for the first time when this change is merged.
 
+**Later on 16 December 2026: T-HOST-1 has run once, on a push, and passed.** The merge of
+pull request 18 into `main` (`c9e77cd`) started run 49781972755. The job ran and was not
+skipped, every step succeeded, and the verdict was `driver_loaded` with `t_host_1` `passed`, on
+a newer runner image than the run by hand ("Result"). Task M0-10 is done; the policy still
+audits, so this says nothing about T-DRV-2.
+
 ## What was built
 
 `.github/workflows/hosted-driver-experiment.yml`, one job on `windows-latest`, no secrets,
@@ -98,6 +104,10 @@ not committed: this file records the outcome in words and numbers only.
 | Date | Runner image | Windows build | Policy mode | Driver loaded | Error code | Run |
 |---|---|---|---|---|---|---|
 | 2026-12-15 | `win25-vs2026` 20261207.335.1 (`windows-latest`) | 26100.33828, Windows Server 2025 Datacenter 24H2 | evaluation, before and after | yes: verdict `driver_loaded`, probe exit 0, `outcome` `opened`, driver version 2.2 | none | run 49672650911, attempt 1, at commit `828f8cc` |
+| 2026-12-16 | `win25-vs2026` 20261213.340.1 (`windows-latest`) | 26100.34034, Windows Server 2025 Datacenter 24H2 | evaluation, before and after | yes: verdict `driver_loaded`, probe exit 0, `outcome` `opened`, driver version 2.2; T-HOST-1 `passed` | none | run 49781972755, attempt 1, started by the push of `c9e77cd` |
+
+The second row is the first run under the push rule. As on the first run, both policy reports
+were complete, Secure Boot was off, and no event 3076 or 3077 named WinDivert.
 
 ### What the run showed
 
@@ -237,6 +247,12 @@ test the change, because the owner's approval covered the job on every push and 
 hand, already used. So the first run under the push rule is the merge of this change. The
 documents for a refused open are made up from the probe's JSON shape: no real refusal has been
 seen on any machine.
+
+*Outcome, run 49781972755 (16 December 2026):* the push of `c9e77cd` started the workflow, the
+job's condition let it run on `main` (it was not skipped), the verdict-script test and the
+verdict step ran from the checkout, the download step with its retry parameters and the upload
+step with the retention expression succeeded. The documents for a refused open are still made
+up: this run took the `driver_loaded` branch again.
 
 **What departs from the task's text.** The task's rule "a failed driver load is a valid
 result, not a failed task" still holds for a run by hand. On a push a refused load now turns
