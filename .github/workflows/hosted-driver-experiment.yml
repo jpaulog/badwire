@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Task M0-10, step 1: does the official WinDivert driver load on a GitHub-hosted Windows runner?
-# Started by hand only (specification, section 12, Hosted CI). It loads a kernel driver on the
-# hosted runner, a throwaway VM that GitHub owns; it never runs on a developer's machine.
-# A driver that does not load is a valid result: the job stays green, uploads the JSON and says
-# so in its summary. It fails only when the experiment itself broke. See
-# docs/findings/hosted-ci-driver.md.
-name: Hosted driver experiment
+# Task M0-10: does the official WinDivert driver load on a GitHub-hosted Windows runner?
+# (Specification, section 12, Hosted CI; docs/findings/hosted-ci-driver.md.) The job loads a
+# kernel driver on the hosted runner, a throwaway VM that GitHub owns; it never runs on a
+# developer's machine. It has two rules, by what started it:
+# - A push to main runs test T-HOST-1: the job passes only when the driver loaded. It tells when
+#   a new runner image stops loading the driver. It is not part of the commit gate (ci.yml).
+# - Started by hand, it is the experiment of M0-10: a driver that does not load is a valid
+#   result, and the verdict fails the job only when the experiment itself broke.
+# Under both rules a step that fails also fails the job.
+# It has no pull_request trigger, and its job is skipped on any ref but main and in a fork, so
+# as the file stands it never loads a driver for code that is not on main.
+name: Hosted driver load
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -23,6 +30,9 @@ env:
 jobs:
   driver-load:
     name: Load the driver on a hosted runner
+    # Started by hand on another branch, or in a fork, the job is skipped: the driver is
+    # loaded for the code of main only.
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -31,6 +41,12 @@ jobs:
         with:
           # The job runs third-party binaries: leave no token in the checkout's git config.
           persist-credentials: false
+
+      - name: Test the verdict script
+        # Before anything is downloaded or loaded: the script that decides whether this job
+        # passes is run against made-up documents. It only reads and writes files.
+        shell: pwsh
+        run: ./.github/scripts/hosted-verdict.tests.ps1
 
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
@@ -71,7 +87,7 @@ jobs:
           $dl = Join-Path $env:RUNNER_TEMP 'windivert-download'
           New-Item -ItemType Directory -Path $dl | Out-Null
           $zip = Join-Path $dl 'WinDivert-2.2.2-A.zip'
-          Invoke-WebRequest -Uri $env:WINDIVERT_URL -OutFile $zip -MaximumRedirection 5
+          Invoke-WebRequest -Uri $env:WINDIVERT_URL -OutFile $zip -MaximumRedirection 5 -MaximumRetryCount 3 -RetryIntervalSec 5
           $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $env:WINDIVERT_SHA256) {
             Remove-Item -LiteralPath $zip -Force
@@ -129,106 +145,12 @@ jobs:
           exit /b 0
 
       - name: Verdict
-        # Decides from the probe's exit code and JSON. Written to the job summary and to
-        # verdict.json. The step fails only when the experiment broke.
+        # Decides from the probe's exit code and JSON, and writes verdict.json and the job
+        # summary. On a push the step fails unless the verdict is driver_loaded (T-HOST-1);
+        # started by hand it fails only when the experiment broke.
         if: always()
         shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'hosted-driver-out'
-          if (-not (Test-Path -LiteralPath $out)) { New-Item -ItemType Directory -Path $out | Out-Null }
-
-          function Read-Json([string] $Name) {
-            $path = Join-Path $out $Name
-            if (-not (Test-Path -LiteralPath $path)) { return $null }
-            try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json) } catch { return $null }
-          }
-          function Read-Exit([string] $Name) {
-            $path = Join-Path $out $Name
-            if (-not (Test-Path -LiteralPath $path)) { return $null }
-            $text = (Get-Content -LiteralPath $path -Raw).Trim()
-            $number = 0
-            if ([int]::TryParse($text, [ref] $number)) { return $number } else { return $null }
-          }
-
-          $probe = Read-Json 'probe.json'
-          $probeExit = Read-Exit 'probe.exit'
-          $before = Read-Json 'policy-before.json'
-          $after = Read-Json 'policy-after.json'
-          $runner = Read-Json 'runner.json'
-
-          $verdict = 'experiment_broke'
-          $why = @()
-          $errorCode = $null
-          $errorName = $null
-          $outcome = $null
-          if ($null -ne $probe) { $outcome = $probe.outcome }
-
-          if ($null -eq $probeExit) {
-            $why += 'driver-probe did not finish or never ran (no exit code was saved)'
-          } elseif ($null -eq $probe -or $probe.schema_version -ne 1) {
-            $why += "driver-probe exited with $probeExit and printed no JSON document with schema_version 1"
-          } elseif ($probeExit -eq 0 -and $outcome -eq 'opened') {
-            $verdict = 'driver_loaded'
-          } elseif ($probeExit -eq 0 -and $outcome -eq 'open_failed') {
-            $errorCode = $probe.open.error.code
-            $errorName = $probe.open.error.name
-            if ($errorCode -eq 5) {
-              # The runner should be elevated; access denied says the probe lacked the rights.
-              $why += 'WinDivertOpen failed with ERROR_ACCESS_DENIED (5): the probe was not elevated, so this says nothing about the policy'
-            } elseif (@(577, 1275, 4551, 4552, 4553) -contains $errorCode) {
-              $verdict = 'driver_blocked'
-            } else {
-              $verdict = 'driver_not_loaded_other'
-            }
-          } else {
-            # Exit 1 (load_failed, not_attempted), 2 (usage error), or an outcome that does not
-            # match the exit code.
-            $why += "driver-probe exited with $probeExit, outcome '$outcome': it could not attempt the open"
-            if ($null -ne $probe -and $probe.problems) { $why += @($probe.problems) }
-          }
-          foreach ($name in 'policy-before', 'policy-after') {
-            $code = Read-Exit "$name.exit"
-            if ($null -ne $code -and $code -ne 0) { $why += "policy-report.ps1 ($name) exited with $code" }
-          }
-          if ($null -eq $before -or $null -eq $after) {
-            $why += 'a policy-report.ps1 output is missing or is not valid JSON'
-            if ($verdict -ne 'experiment_broke') { $verdict = 'experiment_broke' }
-          }
-
-          $mode = if ($null -ne $before) { $before.driver_policy.mode } else { $null }
-          $build = if ($null -ne $before) { $before.windows.build } else { $null }
-          [ordered]@{
-            schema_version = 1
-            verdict        = $verdict
-            probe_exit     = $probeExit
-            probe_outcome  = $outcome
-            error_code     = $errorCode
-            error_name     = $errorName
-            policy_mode_before = $mode
-            windows_build  = $build
-            notes          = $why
-          } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'verdict.json')
-
-          $lines = @(
-            '## Hosted driver experiment',
-            '',
-            "- **Verdict:** ``$verdict``",
-            "- Runner image: ``$($runner.image_os) $($runner.image_version)``",
-            "- Windows build: ``$build``",
-            "- Windows Driver Policy mode (before the probe): ``$mode``",
-            "- driver-probe exit code: ``$probeExit``, outcome: ``$outcome``",
-            "- WinDivertOpen error: ``$errorCode $errorName``"
-          )
-          foreach ($line in $why) { $lines += "- Note: $line" }
-          switch ($verdict) {
-            'driver_loaded'           { $lines += '- The official driver loaded on this runner.' }
-            'driver_blocked'          { $lines += '- Windows refused the driver. This is a valid result, not a failure.' }
-            'driver_not_loaded_other' { $lines += '- The driver did not load, for a reason that is not one of the known policy codes. This is a valid result; read probe.json.' }
-            default                   { $lines += '- The experiment itself broke, so there is no result. Read the step logs and the artefact.' }
-          }
-          $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-          $lines | ForEach-Object { Write-Host $_ }
-          if ($verdict -eq 'experiment_broke') { exit 1 }
+        run: ./.github/scripts/hosted-verdict.ps1
 
       - name: Upload the JSON outputs
         if: always()
@@ -237,4 +159,5 @@ jobs:
           name: hosted-driver-experiment
           path: ${{ runner.temp }}/hosted-driver-out/
           if-no-files-found: warn
-          retention-days: 90
+          # A run by hand is evidence for the findings; a push run is one of many.
+          retention-days: ${{ github.event_name == 'push' && 30 || 90 }}

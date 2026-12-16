@@ -59,3 +59,9 @@ jobs:
 
       - name: xtask runs
         run: cargo xtask --help
+
+      - name: Hosted verdict script test
+        # The script that decides the result of the hosted driver workflow, against made-up
+        # documents. It only reads and writes files: no driver is involved.
+        shell: pwsh
+        run: ./.github/scripts/hosted-verdict.tests.ps1
