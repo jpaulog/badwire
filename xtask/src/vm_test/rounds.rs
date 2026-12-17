@@ -68,10 +68,12 @@ pub(crate) enum RoundsVerdict {
     /// Every release ran under enforcement and none loaded: the test failed, and each round
     /// records its block. Which fallback follows is not the harness's to decide.
     NoneLoaded,
-    /// No round ran under enforcement: no driver was loaded, and the test is an error. Neither
-    /// a pass nor a block.
+    /// No round got past both readings of the policy, `policy-before` and the test's own: no
+    /// driver was loaded, and the test is an error. Neither a pass nor a block.
     NotRunUnderEnforcement,
-    /// None loaded, and not every release ran under enforcement: an error.
+    /// None loaded, and not every release came to a load, a block or a failure under
+    /// enforcement, though at least one round got past `policy-before` in enforcement mode:
+    /// an error.
     Incomplete,
 }
 
@@ -86,17 +88,22 @@ impl RoundsVerdict {
     }
 }
 
-/// The verdict over the rounds' outcomes, one per release in the order they ran: passed when one
-/// loaded; none loaded when every one of the five known releases ran under enforcement
-/// ([`Outcome::under_enforcement`]) and none loaded; not run under enforcement when none did;
-/// incomplete otherwise.
-pub(crate) fn rounds_verdict(outcomes: &[Outcome]) -> RoundsVerdict {
-    if outcomes.contains(&Outcome::Loaded) {
+/// The verdict over the rounds, one per release in the order they ran, each as its outcome and
+/// whether its `policy-before` read enforcement: passed when one loaded; none loaded when every
+/// one of the five known releases ran under enforcement ([`Outcome::under_enforcement`]) and
+/// none loaded; not run under enforcement when no round got past both readings of the policy
+/// (a round that passed `policy-before` and then ended in an error may have loaded the driver,
+/// so it does not count as unloaded); incomplete otherwise.
+pub(crate) fn rounds_verdict(rounds: &[(Outcome, bool)]) -> RoundsVerdict {
+    let reached = |&(outcome, gate): &(Outcome, bool)| {
+        outcome.under_enforcement() || (gate && outcome == Outcome::Error)
+    };
+    if rounds.iter().any(|(outcome, _)| *outcome == Outcome::Loaded) {
         RoundsVerdict::Passed
-    } else if !outcomes.iter().any(|outcome| outcome.under_enforcement()) {
+    } else if !rounds.iter().any(reached) {
         RoundsVerdict::NotRunUnderEnforcement
-    } else if outcomes.len() == drv2::archives().len()
-        && outcomes.iter().all(|outcome| outcome.under_enforcement())
+    } else if rounds.len() == drv2::archives().len()
+        && rounds.iter().all(|(outcome, _)| outcome.under_enforcement())
     {
         RoundsVerdict::NoneLoaded
     } else {
@@ -270,20 +277,27 @@ pub(crate) fn round_archives(config: &Config) -> Result<Vec<RoundArchive>, Strin
     Ok(archives)
 }
 
-/// The Code Integrity events 3077 of `after` whose record ID `before` does not list: the
-/// blocks logged during the round. The policy report lists only events that name WinDivert.
+/// The Code Integrity events 3077 of `after` that `before` does not list, by record ID, or by
+/// time for an event without one: the blocks logged during the round. The policy report lists
+/// only events that name WinDivert.
 fn new_blocks(before: Option<&Value>, after: Option<&Value>) -> Vec<CiEvent> {
     let events = |report: Option<&Value>| -> Vec<Value> {
         report
             .and_then(|report| report["code_integrity_events"]["events"].as_array().cloned())
             .unwrap_or_default()
     };
-    let seen: Vec<u64> =
-        events(before).iter().filter_map(|event| event["record_id"].as_u64()).collect();
+    let key = |event: &Value| -> Option<String> {
+        match (event["record_id"].as_u64(), event["time"].as_str()) {
+            (Some(record), _) => Some(format!("record {record}")),
+            (None, Some(time)) => Some(format!("time {time}")),
+            (None, None) => None,
+        }
+    };
+    let seen: Vec<String> = events(before).iter().filter_map(key).collect();
     events(after)
         .iter()
         .filter(|event| event["id"].as_u64() == Some(3077))
-        .filter(|event| event["record_id"].as_u64().is_none_or(|record| !seen.contains(&record)))
+        .filter(|event| key(event).is_none_or(|key| !seen.contains(&key)))
         .map(|event| CiEvent {
             record_id: event["record_id"].as_u64(),
             time: event["time"].as_str().map(|time| scrub_short(time, 40)),
@@ -490,7 +504,7 @@ impl Run<'_> {
     fn classify(&mut self, plan: &Plan, archive: &RoundArchive, round: &mut RoundReport) {
         let results = match self.guest_results() {
             Ok(results) => results,
-            Err(why) => return round.error(why),
+            Err(why) => return self.fault(archive, round, why),
         };
         let problems = self.result_problems(plan, &results);
         if !problems.is_empty() {
@@ -499,31 +513,36 @@ impl Run<'_> {
             return round.error(problems.join("; "));
         }
         let Some(found) = results.tests.iter().find(|test| test.id == drv2::ID) else {
-            return round.error(String::from("vm/results.json has no result for T-DRV-2"));
+            return self.fault(
+                archive,
+                round,
+                String::from("vm/results.json has no result for T-DRV-2"),
+            );
         };
         let said = scrub_short(found.message.as_deref().unwrap_or("no message"), QUOTED * 2);
         if found.result == TestResult::Skipped {
-            return round.error(format!("badwire-vmtests skipped it: {said}"));
+            return self.fault(archive, round, format!("badwire-vmtests skipped it: {said}"));
         }
         match guest_artefacts(&found.artefacts) {
             Ok(artefacts) => {
                 round.artefacts.extend(artefacts.iter().map(|path| self.shown(path)));
             }
-            Err(problem) => return round.error(problem),
+            Err(problem) => return self.fault(archive, round, problem),
         }
         let file = self.shown(&format!("vm/{}/{}", drv2::ID, badwire_vmtests::drv::EVIDENCE_FILE));
         let evidence = match self.round_evidence() {
             Ok(evidence) => evidence,
             Err(why) => {
-                return round.error(format!(
+                let why = format!(
                     "{file} could not be read ({why}); badwire-vmtests reported {}: {said}",
                     found.result.name()
-                ));
+                );
+                return self.fault(archive, round, why);
             }
         };
         let asked = evidence["release_asked"].as_str();
         if asked != Some(archive.release.as_str()) {
-            return round.error(format!(
+            return self.fault(archive, round, format!(
                 "{file} is the evidence of a round of {}, not of {}; badwire-vmtests reported {}: \
                  {said}",
                 asked.map_or_else(|| String::from("no release"), |asked| scrub_short(asked, 80)),
@@ -534,18 +553,41 @@ impl Run<'_> {
         if let Some(verified) = evidence["verification"]["release"].as_str()
             && verified != archive.release
         {
-            return round.error(format!(
-                "the round verified the files as {}, not as {} ({file})",
-                scrub_short(verified, 80),
-                archive.release
-            ));
+            return self.fault(
+                archive,
+                round,
+                format!(
+                    "the round verified the files as {}, not as {} ({file})",
+                    scrub_short(verified, 80),
+                    archive.release
+                ),
+            );
         }
         let outcome = drv2::outcome(&evidence);
+        // The driver is opened only after the files verified as the round's release: a load or a
+        // block without that on record is not this round's.
+        let verified = evidence["verification"]["passed"].as_bool() == Some(true)
+            && evidence["verification"]["release"].as_str() == Some(archive.release.as_str());
+        if matches!(outcome, Outcome::Loaded | Outcome::Blocked) && !verified {
+            return self.fault(
+                archive,
+                round,
+                format!(
+                    "{file} reads {} but has no verification that passed for {}",
+                    outcome.name(),
+                    archive.release
+                ),
+            );
+        }
         if found.result == TestResult::Passed && outcome != Outcome::Loaded {
-            return round.error(format!(
-                "badwire-vmtests reported passed, but {file} reads {}: {said}",
-                outcome.name()
-            ));
+            return self.fault(
+                archive,
+                round,
+                format!(
+                    "badwire-vmtests reported passed, but {file} reads {}: {said}",
+                    outcome.name()
+                ),
+            );
         }
         round.outcome = outcome;
         round.error_code = drv2::open_error(&evidence);
@@ -560,6 +602,14 @@ impl Run<'_> {
         }
     }
 
+    /// Ends the round as an error because what it collected cannot be read, is not this round's
+    /// or contradicts itself, and makes that a problem of the run, as results that cannot be
+    /// taken are: a fault of the harness or of the guest, not a finding about the release.
+    fn fault(&mut self, archive: &RoundArchive, round: &mut RoundReport, why: String) {
+        self.round_problems.push(format!("{}: {why}", archive.name));
+        round.error(why);
+    }
+
     /// The evidence of T-DRV-2 that the collection copied into the round's `vm/`.
     fn round_evidence(&self) -> Result<Value, String> {
         let path: PathBuf = self.vm_dir().join(drv2::ID).join(badwire_vmtests::drv::EVIDENCE_FILE);
@@ -571,7 +621,8 @@ impl Run<'_> {
     pub(super) fn rounds_result(&mut self, reason: Option<&str>) -> (TestReport, DriverPolicyRun) {
         // A run refused before its first round, or stopped in it, still lists every release.
         let mut rounds = std::mem::take(&mut self.rounds);
-        let started = !rounds.is_empty();
+        // A round started when it got past its restore; one that did not is `not_run`.
+        let started = rounds.iter().any(|round| round.outcome != Outcome::NotRun);
         for name in drv2::archives().into_iter().skip(rounds.len()) {
             let mut round = RoundReport::new(&name, &drv2::release_name(&name));
             round.outcome = Outcome::NotRun;
@@ -579,7 +630,11 @@ impl Run<'_> {
             rounds.push(round);
         }
         let outcomes: Vec<Outcome> = rounds.iter().map(|round| round.outcome).collect();
-        let verdict = rounds_verdict(&outcomes);
+        let gates: Vec<(Outcome, bool)> = rounds
+            .iter()
+            .map(|round| (round.outcome, round.policy_mode.as_deref() == Some(drv2::ENFORCEMENT)))
+            .collect();
+        let verdict = rounds_verdict(&gates);
         let lines: Vec<String> = rounds.iter().map(RoundReport::line).collect();
         let lines = lines.join("; ");
         let total = rounds.len();
@@ -598,12 +653,12 @@ impl Run<'_> {
                  person, not the harness"
             ),
             RoundsVerdict::NotRunUnderEnforcement => format!(
-                "not run under enforcement: no round found the Windows Driver Policy in \
-                 enforcement mode, so no driver was loaded: {lines}"
+                "not run under enforcement: in no round did both policy-before and the test read \
+                 the Windows Driver Policy in enforcement mode, so no driver was loaded: {lines}"
             ),
             RoundsVerdict::Incomplete => format!(
-                "incomplete: no release loaded under enforcement, and not every release ran \
-                 under it: {lines}"
+                "incomplete: no release loaded under enforcement, and not every release came to \
+                 a load, a block or a failure under it: {lines}"
             ),
         };
         // A pass does not cover the releases that did not run under enforcement.

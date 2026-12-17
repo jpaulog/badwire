@@ -136,7 +136,10 @@ fn alone_problem(flag: &str, id: &str, selection: &Selection) -> Option<String> 
     let mut selected = ids(&selection.run);
     selected.extend(ids(&selection.not_implemented));
     Some(format!(
-        "{flag} is for a run of {id} alone (--filter {id}, without --suite); this run selects {}",
+        "{flag} is for a run of {id} alone (--filter {id}{}); this run selects {}",
+        // A round of T-DRV-2 may come from `--suite full --filter T-DRV-2`, which selects it
+        // alone too; a variant run never has a suite.
+        if flag == "--variant" { ", without --suite" } else { "" },
         selected.join(", ")
     ))
 }
@@ -354,6 +357,12 @@ mod tests {
         let select = |suite, filter| catalog::select(suite, filter).unwrap();
         assert_eq!(release_problem(&select(None, Some("T-DRV-2"))), None);
         assert_eq!(release_problem(&select(None, Some("t-drv-2"))), None);
+        // A suite that selects T-DRV-2 alone is a round too, so the message does not forbid one.
+        assert_eq!(release_problem(&select(Some(Suite::Full), Some("T-DRV-2"))), None);
+        let problem = release_problem(&select(None, Some("T-DRV"))).unwrap();
+        assert!(
+            problem.starts_with("--release is for a run of T-DRV-2 alone (--filter T-DRV-2); ")
+        );
         for (suite, filter) in [
             (Some(Suite::Full), None),
             (Some(Suite::Full), Some("T-DRV")),

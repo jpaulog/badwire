@@ -368,8 +368,8 @@ fn outside_enforcement_no_round_loads_and_the_run_says_why() {
         let message = test.message.as_deref().unwrap();
         assert!(
             message.starts_with(
-                "not run under enforcement: no round found the Windows Driver Policy in \
-                 enforcement mode, so no driver was loaded"
+                "not run under enforcement: in no round did both policy-before and the test \
+                 read the Windows Driver Policy in enforcement mode, so no driver was loaded"
             ),
             "{case}: {message}"
         );
@@ -438,10 +438,13 @@ fn every_release_blocked_under_enforcement_fails_the_test_with_each_block_record
     // Each policy-after lists one new 3077 event, and repeats an older one that policy-before
     // listed too, which is not the round's.
     let old = blocked_event(7);
+    // An older event with no record ID is matched by its time.
+    let unnumbered = json!({ "id": 3077, "time": "2026-12-14T14:00:00.000Z", "data": {} });
     let mut policies = Vec::new();
     for index in 0..5 {
-        policies.push(policy_with("enforcement", json!([old])));
-        policies.push(policy_with("enforcement", json!([old, blocked_event(100 + index)])));
+        policies.push(policy_with("enforcement", json!([old, unnumbered])));
+        policies
+            .push(policy_with("enforcement", json!([old, unnumbered, blocked_event(100 + index)])));
     }
     let bench = rounds_bench(policies, guests);
     let summary = run_rounds(&bench);
@@ -497,8 +500,69 @@ fn rounds_that_neither_loaded_nor_all_ran_under_enforcement_are_incomplete() {
 }
 
 #[test]
+fn rounds_that_ended_in_error_after_the_gate_are_incomplete_and_never_said_unloaded() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    // Every round's badwire-vmtests starts, then the VM gives no answer: the driver may have
+    // loaded in any of them.
+    let timeout = Answer::Error(RunError::TimedOut { after: Duration::from_secs(120) });
+    bench.runner.set("poll", vec![timeout]);
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    let run = rounds(&summary);
+    for round in &run.rounds {
+        assert_eq!(round.outcome, Outcome::Error, "{}", round.variant);
+        assert_eq!(round.policy_mode.as_deref(), Some("enforcement"));
+    }
+    assert_eq!(tests_launches(&bench).len(), 5);
+    assert_eq!(run.verdict, RoundsVerdict::Incomplete);
+    let test = t_drv_2(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    let message = test.message.as_deref().unwrap();
+    assert!(message.starts_with("incomplete: "), "{message}");
+    assert!(!message.contains("no driver was loaded"), "{message}");
+}
+
+#[test]
+fn a_round_whose_test_reads_no_enforcement_after_policy_before_did_loads_nothing() {
+    // policy-before reads enforcement in every round; the test's own reading does not.
+    let guests = [0, 1, 2, 3, 4].map(|index| {
+        let message = format!(
+            "{}: not_enforcing: not run under enforcement: the Windows Driver Policy is in \
+             evaluation mode",
+            RELEASES[index]
+        );
+        let evidence = json!({ "schema_version": 2, "test": "T-DRV-2",
+            "release_asked": RELEASES[index], "enforcement": { "mode": "evaluation" },
+            "variant": false, "complete": true, "verification": null, "open": null,
+            "version": null, "result": "error" })
+        .to_string();
+        (round_results("error", &message), evidence)
+    });
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    let run = rounds(&summary);
+    for round in &run.rounds {
+        assert_eq!(round.outcome, Outcome::NotEnforcing, "{}", round.message);
+        assert_eq!(round.policy_mode.as_deref(), Some("enforcement"));
+    }
+    assert_eq!(run.verdict, RoundsVerdict::NotRunUnderEnforcement);
+    let message = t_drv_2(&summary).message.as_deref().unwrap();
+    assert!(message.starts_with("not run under enforcement: "), "{message}");
+    assert_eq!(t_drv_2(&summary).result, TestResult::Error);
+}
+
+#[test]
 fn the_verdict_over_the_rounds() {
     use Outcome::{Blocked, Error, Failed, Loaded, NotEnforcing, NotRun};
+    // Each outcome with the gate it implies: only a round that came to a load, a block or a
+    // failure got past policy-before for certain.
+    let gated = |outcomes: Vec<Outcome>| -> Vec<(Outcome, bool)> {
+        outcomes.into_iter().map(|outcome| (outcome, outcome.under_enforcement())).collect()
+    };
     for (outcomes, verdict) in [
         (vec![Loaded, Blocked, Blocked, Blocked, Blocked], RoundsVerdict::Passed),
         (vec![NotEnforcing, NotRun, Error, Failed, Loaded], RoundsVerdict::Passed),
@@ -515,7 +579,22 @@ fn the_verdict_over_the_rounds() {
         (vec![Blocked, Blocked, Blocked, Blocked], RoundsVerdict::Incomplete),
         (vec![], RoundsVerdict::NotRunUnderEnforcement),
     ] {
-        assert_eq!(rounds_verdict(&outcomes), verdict, "{outcomes:?}");
+        assert_eq!(rounds_verdict(&gated(outcomes.clone())), verdict, "{outcomes:?}");
+    }
+    // A round whose policy-before read enforcement and that then ended in an error may have
+    // loaded the driver: the rounds are incomplete, never "not run under enforcement".
+    for (rounds, verdict) in [
+        (vec![(Error, true); 5], RoundsVerdict::Incomplete),
+        (vec![(Error, false); 5], RoundsVerdict::NotRunUnderEnforcement),
+        (
+            vec![(Error, true), (NotEnforcing, false), (NotRun, false), (NotRun, false)],
+            RoundsVerdict::Incomplete,
+        ),
+        // The test's own reading, after policy-before read enforcement, stops the round
+        // before the load as surely as policy-before does.
+        (vec![(NotEnforcing, true); 5], RoundsVerdict::NotRunUnderEnforcement),
+    ] {
+        assert_eq!(rounds_verdict(&rounds), verdict, "{rounds:?}");
     }
     assert_eq!(RoundsVerdict::Passed.result(), TestResult::Passed);
     assert_eq!(RoundsVerdict::NoneLoaded.result(), TestResult::Failed);
@@ -560,17 +639,35 @@ fn evidence_that_does_not_match_the_round_is_an_error() {
     guests[2].1 = refused(RELEASES[2], 1275);
     // The round of 2.2.0-B wrote no evidence at all.
     guests[3].1 = String::from("not JSON");
+    // The round of 2.2.0-C opened the driver with no verification that passed on record.
+    guests[4].1 = guests[4].1.replace(
+        &format!("\"verification\":{{\"passed\":true,\"release\":\"{}\"}}", RELEASES[4]),
+        "\"verification\":{\"passed\":false,\"release\":null}",
+    );
+    assert!(guests[4].1.contains("\"passed\":false"), "{}", guests[4].1);
     let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
     let summary = run_rounds(&bench);
     let run = rounds(&summary);
     assert_eq!(run.rounds[0].outcome, Outcome::Loaded);
-    for round in &run.rounds[1..4] {
+    for round in &run.rounds[1..] {
         assert_eq!(round.outcome, Outcome::Error, "{}", round.message);
     }
     assert!(run.rounds[1].message.contains(RELEASES[3]), "{}", run.rounds[1].message);
     assert!(run.rounds[2].message.contains("reported passed"), "{}", run.rounds[2].message);
     assert!(run.rounds[3].message.contains("evidence.json"), "{}", run.rounds[3].message);
-    assert_eq!(run.rounds[4].outcome, Outcome::Loaded);
+    assert!(
+        run.rounds[4].message.contains("no verification that passed"),
+        "{}",
+        run.rounds[4].message
+    );
+    // Evidence that is not the round's is a fault of the run, even beside a release that
+    // loaded: the run fails and names each round.
+    assert_eq!(run.verdict, RoundsVerdict::Passed);
+    assert!(!summary.passed());
+    let reason = summary.reason.as_deref().unwrap();
+    for name in &NAMES[1..] {
+        assert!(reason.contains(&format!("{name}: ")), "{name}: {reason}");
+    }
 }
 
 #[test]
@@ -646,6 +743,26 @@ fn a_restore_that_fails_ends_the_rounds_and_the_rest_are_not_run() {
     assert!(reason.contains("The checkpoint is gone."), "{reason}");
     assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
     assert_eq!(bench.runner.count("restore"), 4);
+}
+
+#[test]
+fn a_first_restore_that_fails_says_the_rounds_were_not_run_and_reads_no_policy() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    bench.runner.set("restore", vec![Answer::Throw("The checkpoint is gone.")]);
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    let run = rounds(&summary);
+    assert!(run.rounds.iter().all(|round| round.outcome == Outcome::NotRun));
+    assert_eq!(bench.runner.count("policy"), 0);
+    let message = t_drv_2(&summary).message.as_deref().unwrap();
+    assert!(
+        message.starts_with("not run: the round of WinDivert-2.2.2-A could not restore"),
+        "{message}"
+    );
+    assert!(!message.contains("no round"), "{message}");
 }
 
 /// Only the setup checks and the archives' hashes ran, and the run says nothing was changed.

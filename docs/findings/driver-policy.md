@@ -431,9 +431,16 @@ harness side is the thirteenth part of `vm-harness.md`):
   A refusal by Windows is the round's result and is never retried.
 - **The verdict.** Passed when at least one release loaded under enforcement. Failed when all
   five ran under enforcement and none loaded, with each block recorded. An error, never a pass
-  or a block, when no round ran under enforcement (`not_run_under_enforcement`) or when none
-  loaded and not every round ran under it (`incomplete`). `summary.json` holds the verdict and
-  every round under the key `t_drv_2`.
+  or a block, when no round got past both readings of the policy, so no driver was loaded
+  (`not_run_under_enforcement`), or when none loaded and not every round came to a load, a
+  block or a failure under enforcement (`incomplete`). A round that passed `policy-before` in
+  enforcement and then ended in an error (the VM stopped answering after the start, say) may
+  have loaded the driver, so it makes the rounds `incomplete`, never "not run under
+  enforcement". `summary.json` holds the verdict and every round under the key `t_drv_2`.
+- **Evidence that is not the round's fails the run**, even beside a release that loaded: a
+  `loaded` or `blocked` round needs a verification that passed for its own release on record,
+  and results or evidence that cannot be read, name another release or contradict the test's
+  result are a fault of the harness or the guest, not a finding about the release.
 
 What this has run against: **the fake runner only.** The tier 1 tests in
 `xtask/src/vm_test/tests/driver/t_drv_2.rs` and `crates/badwire-vmtests/src/drv/tests.rs`
@@ -856,7 +863,17 @@ These are reported, not resolved:
    addresses and OpenSSH as the test VM before it starts its 250 hours, since adding them
    later from a checkpoint in enforcement would mean changing that checkpoint. Processors,
    memory and the Default Switch are warnings only and do not stop a run.
-13. **`--suite full` cannot pass any more** (17 December 2026). T-DRV-2 is in the full suite
+13. **What `failed` covers** (17 December 2026). Under enforcement, `failed` is every end
+   without a load that is not one of the five block codes: another error of the open, files
+   that did not verify, a library that did not load. It counts towards "all five ran under
+   enforcement", so five rounds that mix blocks and such failures make T-DRV-2 failed, with
+   the same pointer to the fallback decision. A round that failed for a reason of this
+   project (an `xtask.toml` that pins the wrong release's archive under a release's name, for
+   one) would then read like a refusal by Windows. An open that fails with another code while
+   an event 3077 names WinDivert is also `failed`, not `blocked`; the event is recorded with
+   the round either way. The spec was silent on both; whether a failed T-DRV-2 should need
+   five blocks proper is for the owner.
+14. **`--suite full` cannot pass any more** (17 December 2026). T-DRV-2 is in the full suite
    (catalog), but it runs only in a run of its own, so in a full run it is an error that says
    so, and the run fails. The alternative, leaving T-DRV-2 out of the full suite, would hide
    it from a reader of a full run's `summary.json`. Milestone M9 asks for the full suite

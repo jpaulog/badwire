@@ -3154,6 +3154,15 @@ Each was written into section 12 with this part; the alternative is what was not
   `policy-after` that is not `enforcement` is a warning, not a change of outcome.
 - `loaded` needs driver version 2.2, as every official release reports; error 5 on the open
   is an `error` (the test could not try), not a block.
+- The verdict counts a round whose `policy-before` read enforcement and that then ended in
+  an error as one that may have loaded: the rounds are `incomplete`, and only rounds stopped
+  by a gate, or never started, can make them `not_run_under_enforcement`. Counting by outcome
+  alone would have said "no driver was loaded" after a VM that stopped answering mid-load.
+- Results or evidence of a round that cannot be read, are not the round's, or contradict
+  themselves fail the run, even when another release loaded; a `loaded` or `blocked` round
+  needs a passed verification of its release on record. The alternative, a warning beside a
+  pass, would let a harness fault hide behind another round's load.
+- Events 3077 are told apart by record ID, and by time for an event that has none.
 - The archive of 2.2.2-A is the one of `[windivert]` when its file stem names that release;
   the other four come from `[windivert.variants]` tables named after their archives. A run
   missing one is refused before the VM is touched.
@@ -3169,7 +3178,8 @@ listed in `driver-policy.md` under "T-DRV-2 in the harness".
 
 ### For the owner after this part
 
-- `--suite full` can no longer pass (conflict 13 of `driver-policy.md`).
+- `--suite full` can no longer pass (conflict 14 of `driver-policy.md`).
+- `failed` counts towards a failed T-DRV-2 like a block does (conflict 13).
 - The setup check blocks an enforcing machine that has no internal switch, addresses or
   OpenSSH, though T-DRV-2 needs none of them (conflict 12). The check was not changed.
 - A failed T-DRV-2, every release blocked, is the harness's last word; the fallback decision
