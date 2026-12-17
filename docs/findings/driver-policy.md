@@ -32,10 +32,10 @@ still holds no go or no-go, so task M0-01 is not done.
 
 Update of 17 December 2026 (branch `m0-t-drv-2-harness`): T-DRV-2 is now a test of the
 harness, `cargo xtask vm-test --filter T-DRV-2` ("T-DRV-2 in the harness" below). It has run
-only against the harness's fake runner in the tier 1 tests: no VM was touched, no driver was
-loaded, and no machine in enforcement exists yet. A run on the current test VM, which is in
-evaluation mode, was possible but has not been made; it would be expected to stop at the gate
-in every round. No enforcement row is filled, and this file still holds no go or no-go.
+against the harness's fake runner in the tier 1 tests, and once on the test VM, which is in
+evaluation mode: that run stopped at the gate in every round and loaded nothing ("T-DRV-2 in
+the harness" below). No machine in enforcement exists yet, so the enforcement branch has never
+run. No enforcement row is filled, and this file still holds no go or no-go.
 
 ## What was built
 
@@ -399,7 +399,7 @@ while the suite runs on it. Route 2 needs a second VM that is left alone, or at 
 in which nothing restores this one. The spec's plan for T-DRV-2 does not account for this
 (conflict 9).
 
-### T-DRV-2 in the harness (17 December 2026, fake runner only)
+### T-DRV-2 in the harness (17 December 2026; never run under enforcement)
 
 What was built, on the branch `m0-t-drv-2-harness` (spec section 12, "T-DRV-2"; the
 harness side is the thirteenth part of `vm-harness.md`):
@@ -409,8 +409,9 @@ harness side is the thirteenth part of `vm-harness.md`):
   and is reported as an error that says it runs only alone; no driver is loaded for it.
 - **T-DRV-1's guards, but one.** The setup check, the test-VM proof in the guest, and the
   pinned archives: all five are hashed against their pins in `xtask.toml` (2.2.2-A, the
-  release badwire ships, from `[windivert]` only; a `[windivert.variants]` table named after
-  the archive for the other four) before the VM is touched, and a missing or different one
+  release badwire ships, from `[windivert]` only, and a `[windivert.variants]` table of its
+  name is refused; a `[windivert.variants]` table named after the archive for the other
+  four) before the VM is touched, and a missing or different one
   refuses the run. `DEFAULT_PINS` and what the product accepts are unchanged. **The guard
   that is missing:** a round has no `doctor-before` report, so nothing like T-DRV-1's doctor
   gate shows that the freshly restored VM holds no WinDivert service before the load, and no
@@ -453,13 +454,27 @@ harness side is the thirteenth part of `vm-harness.md`):
   and results or evidence that cannot be read, name another release or contradict the test's
   result are a fault of the harness or the guest, not a finding about the release.
 
-What this has run against: **the fake runner only.** The tier 1 tests in
-`xtask/src/vm_test/tests/driver/t_drv_2.rs` and `crates/badwire-vmtests/src/drv/tests.rs`
-script the answers of the VM and of the guest machine. No VM was touched and no driver was
-loaded for this work. What could not be run is the enforcement branch: no machine enforces.
-A run on the current test VM, which is in evaluation mode, would be possible, and would be
-expected to stop at the gate in every round (`not_run_under_enforcement`, nothing loaded).
-Such a run has not been made yet, so that too is unverified.
+What this has run against: **the fake runner, and one run on the test VM in evaluation
+mode.** The tier 1 tests in `xtask/src/vm_test/tests/driver/t_drv_2.rs` and
+`crates/badwire-vmtests/src/drv/tests.rs` script the answers of the VM and of the guest
+machine. What could not be run is the enforcement branch: no machine enforces.
+
+*The run on the test VM (17 December 2026, commit `bd5118d`, run folder
+`2026-12-17T01-13-43Z`, Windows build 26300).* `cargo xtask vm-test --filter T-DRV-2` after
+a clean setup check (15 ok, 2 warnings):
+
+- The five archives matched their pins before the VM was touched.
+- Each of the five rounds restored `clean`, started the VM, waited for it, compared the
+  clocks and took `policy-before`, which read `evaluation` with no incomplete section.
+- No round has a `copy`, `payload`, `run`, `policy-after` or `collect` step: nothing was
+  copied into the VM, and no driver was verified, loaded or opened.
+- `final-restore` and `final-start` followed, so `summary.json` holds six restores.
+- Every round's outcome is `not_enforcing`, the verdict is `not_run_under_enforcement`, the
+  test's result is `error`, and the run exited with 1 after 117 seconds.
+
+What this run does not show: the guest's own reading of the policy, which no round reached
+because the host's gate stopped each one first; and everything under "Unverified until an
+enforcing machine exists" below.
 
 Unverified until an enforcing machine exists:
 

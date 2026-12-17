@@ -3110,8 +3110,9 @@ message shows at most 80 characters of a release name from the evidence.
 T-DRV-2 was only planned in the catalog. It is now built: `cargo xtask vm-test --filter
 T-DRV-2` loads each of the five official WinDivert releases, each from its own restore, and
 only when the Windows Driver Policy reads `enforcement` (spec section 12, "T-DRV-2";
-`driver-policy.md`, "T-DRV-2 in the harness"). **It has run only against the fake runner.**
-No VM was touched for this part and no driver was loaded.
+`driver-policy.md`, "T-DRV-2 in the harness"). **It has run against the fake runner, and
+once on the test VM in evaluation mode, where every round stopped at the gate.** No driver
+was loaded for this part, and the branch past the gate has never run on a VM.
 
 ### What changed in the harness
 
@@ -3169,7 +3170,9 @@ the second review's fixes; the alternative is what was not done.
   by a gate, or never started, can make them `not_run_under_enforcement`. Counting by outcome
   alone would have said "no driver was loaded" after a VM that stopped answering mid-load.
 - Results or evidence of a round that cannot be read, are not the round's, or contradict
-  themselves fail the run, even when another release loaded; a `loaded` or `blocked` round
+  themselves (an open or a verification past a gate that stopped the round, a handle that
+  opened without version 2.2) fail the run, even when another release loaded. A `failed`
+  round whose `policy-after` does not read enforcement keeps `failed`, with a warning; a `loaded` or `blocked` round
   needs a passed verification of its release on record. The alternative, a warning beside a
   pass, would let a harness fault hide behind another round's load.
 - Events 3077 are told apart by record ID, and by time for an event that has none; an event
@@ -3177,15 +3180,19 @@ the second review's fixes; the alternative is what was not done.
   `events_3077` is null (unknown), not "all new".
 - A round whose host folder cannot be made is an `error` and fails the run.
 - The archive of 2.2.2-A, the release badwire ships, comes from `[windivert]` only, whose
-  file stem must name that release; a `[windivert.variants]` table of that name does not
-  stand in for it. The other four come from `[windivert.variants]` tables named after their
+  file stem must name that release; a `[windivert.variants]` table of that name is refused,
+  before the VM is touched, even beside a correct `[windivert]`. The other four come from `[windivert.variants]` tables named after their
   archives. A run missing one is refused before the VM is touched.
 
 ### Unverified until the VM runs
 
-Everything in this part. No run of T-DRV-2 has been made on the current test VM either: it
-is in evaluation mode, so such a run would be expected to stop at the gate in every round
-and load nothing, but that has not been shown. In particular: how long a run of six restores takes (every call has
+Everything in this part but the branch that stops at the gate. One run of T-DRV-2 was made
+on the test VM, which is in evaluation mode (17 December 2026, commit `bd5118d`, run folder
+`2026-12-17T01-13-43Z`): `policy-before` read `evaluation` in all five rounds, no round
+copied, loaded or opened anything, six restores are in `summary.json`, the verdict was
+`not_run_under_enforcement` and the run exited with 1 after 117 seconds
+(`driver-policy.md`, "T-DRV-2 in the harness"). Still unverified: how long a run of six
+restores takes when the rounds go on past the gate (every call has
 its own limit, and the `run` step of a round has T-DRV-2's 10 minutes plus one; the run as a
 whole has no limit of its own);
 that `policy-before` on a freshly restored VM is a reading the guest's CiTool agrees with;

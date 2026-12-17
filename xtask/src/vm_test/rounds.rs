@@ -258,6 +258,14 @@ pub(crate) fn round_archives(config: &Config) -> Result<Vec<RoundArchive>, Strin
     for name in names {
         let release = drv2::release_name(&name);
         if drv2::is_shipped(&name) {
+            // A variant table of its name would be a second pin of the same release: refused,
+            // not skipped, so that what is loaded never depends on which table was read.
+            if windivert.variant(&name).is_some() {
+                return Err(format!(
+                    "{rule}; [windivert.variants.\"{name}\"] names the release badwire ships, \
+                     which comes from [windivert] only: remove that table"
+                ));
+            }
             // The release badwire ships comes from [windivert] only, the table T-DRV-1 loads,
             // and a variant table of its name does not stand in for it.
             if !shipped.is_some_and(|stem| stem.eq_ignore_ascii_case(&name)) {
@@ -581,6 +589,18 @@ impl Run<'_> {
             );
         }
         let outcome = drv2::outcome(&evidence);
+        // Evidence that contradicts itself is a fault of the run, as evidence that is not the
+        // round's is, even beside a release that loaded.
+        if let Some(why) = drv2::contradiction(&evidence) {
+            return self.fault(
+                archive,
+                round,
+                format!(
+                    "{file} contradicts itself: {why}; badwire-vmtests reported {}: {said}",
+                    found.result.name()
+                ),
+            );
+        }
         // The driver is opened only after the files verified as the round's release: a load or a
         // block without that on record is not this round's.
         let verified = evidence["verification"]["passed"].as_bool() == Some(true)
@@ -625,6 +645,20 @@ impl Run<'_> {
                  badwire-vmtests reported {}: {said}",
                 outcome.name(),
                 found.result.name()
+            ));
+        }
+        // A round that failed under enforcement keeps its outcome, which counts towards no
+        // verdict but `incomplete`; a policy that no longer enforced after it is still said.
+        if outcome == Outcome::Failed
+            && round.policy_mode_after.as_deref() != Some(drv2::ENFORCEMENT)
+        {
+            let after = round.policy_mode_after.as_deref().map_or_else(
+                || String::from("could not read the mode of the Windows Driver Policy"),
+                |mode| format!("read the Windows Driver Policy in mode {mode}"),
+            );
+            self.warnings.push(format!(
+                "T-DRV-2: {}: policy-after {after}, not enforcement, after the round",
+                archive.release
             ));
         }
         if outcome == Outcome::Loaded && found.result != TestResult::Passed {

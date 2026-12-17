@@ -179,6 +179,36 @@ pub fn outcome(evidence: &Value) -> Outcome {
     }
 }
 
+/// Why T-DRV-2 evidence contradicts itself, if it does: it records a verification or an open
+/// past a gate that stopped the round, or a handle that opened without the driver reporting
+/// version 2.2. [`outcome`] makes both an [`Outcome::Error`]; the harness also makes them a
+/// fault of the run, since they are neither a finding about the release nor a round that
+/// merely broke.
+pub fn contradiction(evidence: &Value) -> Option<&'static str> {
+    if evidence["test"].as_str() != Some(ID) || !evidence["enforcement"].is_object() {
+        return None;
+    }
+    if evidence["enforcement"]["mode"].as_str() != Some(ENFORCEMENT) {
+        if !evidence["open"].is_null() || !evidence["verification"].is_null() {
+            return Some(
+                "it records a verification or an open past a gate that stopped the round, \
+                 before which nothing is verified or opened",
+            );
+        }
+        return None;
+    }
+    let version = &evidence["version"];
+    if evidence["open"]["ok"].as_bool() == Some(true)
+        && !(version["major"].as_u64() == Some(2) && version["minor"].as_u64() == Some(2))
+    {
+        return Some(
+            "a handle opened, but the driver's version was not read as 2.2, which every known \
+             release reports: the driver in use is not shown to be the round's",
+        );
+    }
+    None
+}
+
 /// The driver's version in `evidence`, as `major.minor`, when both numbers were read.
 pub fn driver_version(evidence: &Value) -> Option<String> {
     let version = &evidence["version"];
@@ -256,6 +286,32 @@ mod tests {
         assert_eq!(outcome(&missing), Outcome::Error);
         missing["enforcement"] = Value::Null;
         assert_eq!(outcome(&missing), Outcome::Error);
+    }
+
+    #[test]
+    fn only_evidence_that_contradicts_itself_is_a_contradiction() {
+        let version = json!({ "major": 2, "minor": 2 });
+        let loaded = evidence(json!("enforcement"), opened(), version.clone(), "passed");
+        assert_eq!(contradiction(&loaded), None);
+        let blocked = evidence(json!("enforcement"), refused(1275), Value::Null, "failed");
+        assert_eq!(contradiction(&blocked), None);
+        let gated = evidence(json!("evaluation"), Value::Null, Value::Null, "error");
+        assert_eq!(contradiction(&gated), None);
+        // Error 5 is an error, but no contradiction: the process was not elevated.
+        let denied = evidence(json!("enforcement"), refused(5), Value::Null, "failed");
+        assert_eq!(contradiction(&denied), None);
+        // Past a gate that stopped the round.
+        let past = evidence(json!("evaluation"), opened(), version, "error");
+        assert!(contradiction(&past).unwrap().contains("past a gate"));
+        let mut verified = gated.clone();
+        verified["verification"] = json!({ "passed": false });
+        assert!(contradiction(&verified).is_some());
+        // A handle without version 2.2.
+        for version in [Value::Null, json!({ "major": 2 }), json!({ "major": 2, "minor": 1 })] {
+            let other = evidence(json!("enforcement"), opened(), version.clone(), "failed");
+            assert_eq!(outcome(&other), Outcome::Error, "{version}");
+            assert!(contradiction(&other).unwrap().contains("version"), "{version}");
+        }
     }
 
     #[test]

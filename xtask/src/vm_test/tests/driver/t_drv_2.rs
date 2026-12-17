@@ -853,6 +853,83 @@ fn evidence_that_does_not_match_the_round_is_an_error() {
 }
 
 #[test]
+fn evidence_past_a_stopped_gate_or_an_unversioned_handle_fails_the_run_beside_a_load() {
+    let past_the_gate = evidence(
+        RELEASES[1],
+        "evaluation",
+        json!({ "ok": true, "error": null }),
+        json!({ "major": 2, "minor": 2 }),
+        "error",
+    );
+    let other_version = evidence(
+        RELEASES[1],
+        "enforcement",
+        json!({ "ok": true, "error": null }),
+        json!({ "major": 2, "minor": 1 }),
+        "failed",
+    );
+    let no_version = evidence(
+        RELEASES[1],
+        "enforcement",
+        json!({ "ok": true, "error": null }),
+        Value::Null,
+        "failed",
+    );
+    for (case, contradicting, said) in [
+        ("an open past the gate", past_the_gate, "past a gate"),
+        ("version 2.1", other_version, "version"),
+        ("no version", no_version, "version"),
+    ] {
+        let mut guests = [0, 1, 2, 3, 4].map(loaded_guest);
+        guests[1] = (round_results("failed", "WinDivert 2.2.1-A x64: error: ..."), contradicting);
+        let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+        let summary = run_rounds(&bench);
+        let run = rounds(&summary);
+        assert_eq!(run.rounds[1].outcome, Outcome::Error, "{case}");
+        assert!(run.rounds[1].message.contains(said), "{case}: {}", run.rounds[1].message);
+        assert!(run.rounds[0].outcome == Outcome::Loaded, "{case}");
+        assert_eq!(run.verdict, RoundsVerdict::Passed, "{case}");
+        // A loaded release beside it does not make the run pass.
+        assert!(!summary.passed(), "{case}");
+        let reason = summary.reason.as_deref().unwrap();
+        assert!(reason.contains(&format!("{}: ", NAMES[1])), "{case}: {reason}");
+    }
+}
+
+#[test]
+fn a_failed_round_whose_policy_after_is_not_enforcement_stays_failed_with_a_warning() {
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    guests[2] = (
+        round_results("failed", &format!("{}: failed: WinDivertOpen failed: 2", RELEASES[2])),
+        refused(RELEASES[2], 2),
+    );
+    let mut policies = Vec::new();
+    for index in 0..5 {
+        policies.push(policy_with("enforcement", json!([])));
+        let after = if index == 2 { "evaluation" } else { "enforcement" };
+        policies.push(policy_with(after, json!([])));
+    }
+    let bench = rounds_bench(policies, guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[2].outcome, Outcome::Failed);
+    assert_eq!(run.rounds[2].error_code, Some(2));
+    assert!(
+        summary.warnings.iter().any(|warning| warning.starts_with(
+            "T-DRV-2: WinDivert 2.2.0-A x64: policy-after read the Windows Driver Policy in mode \
+             evaluation, not enforcement"
+        )),
+        "{:?}",
+        summary.warnings
+    );
+    // The other rounds' policy-after read enforcement: no warning for them.
+    assert_eq!(
+        summary.warnings.iter().filter(|warning| warning.contains("policy-after read")).count(),
+        1
+    );
+}
+
+#[test]
 fn a_round_whose_results_cannot_be_taken_is_an_error_and_fails_the_run() {
     let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
     // The guest of the second round says it did not run elevated: its block says nothing.
@@ -1113,6 +1190,22 @@ fn the_archives_of_t_drv_2_are_named_after_the_known_releases() {
     let problem = round_archives(&config).unwrap_err();
     assert!(problem.contains("[windivert]"), "{problem}");
     assert!(problem.contains("WinDivert-2.2.2-A"), "{problem}");
+    // Nor may one sit beside a correct [windivert]: such a table is refused, not skipped.
+    let mut config = rounds_config();
+    config.windivert.as_mut().unwrap().variants.push(VariantConfig {
+        name: String::from(NAMES[0]),
+        archive: PathBuf::from("spikes/driver-probe/variants/WinDivert-2.2.2-A.zip"),
+        sha256: PIN.to_owned(),
+    });
+    let problem = round_archives(&config).unwrap_err();
+    assert!(problem.contains("[windivert.variants.\"WinDivert-2.2.2-A\"]"), "{problem}");
+    // And a run with it is refused before the VM is touched.
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let summary = run(&bench.runner, &bench.host, &config, &rounds_plan(), &bench.dir, false, None);
+    assert_rounds_refused(&bench, &summary);
 }
 
 #[test]
