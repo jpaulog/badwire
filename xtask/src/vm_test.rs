@@ -2108,19 +2108,24 @@ impl Run<'_> {
                 // Before the tests start, the guest's results folder holds nothing of this run
                 // but the Event Log export: it may come from the checkpoint. It is kept as
                 // evidence and not listed as the run's artefacts (see `finish`).
+                let vm = self.vm_file("");
                 let before = if self.tests_started {
-                    ""
+                    String::new()
                 } else if self.doctor.is_empty() {
-                    "; the tests did not start, so any file in vm/ other than eventlog.json \
-                     predates them (it may come from the checkpoint) and is not listed as an \
-                     artefact"
+                    format!(
+                        "; the tests did not start, so any file in {vm} other than eventlog.json \
+                         predates them (it may come from the checkpoint) and is not listed as an \
+                         artefact"
+                    )
                 } else {
-                    "; the tests did not start, so any file in vm/ other than eventlog.json and \
-                     what badwire doctor wrote to vm/doctor/ predates them (it may come from \
-                     the checkpoint) and is not listed as an artefact"
+                    format!(
+                        "; the tests did not start, so any file in {vm} other than eventlog.json \
+                         and what badwire doctor wrote to {vm}doctor/ predates them (it may come \
+                         from the checkpoint) and is not listed as an artefact"
+                    )
                 };
                 let detail = format!(
-                    "{} files copied to vm/, {} Event Log entries since the restore{before}",
+                    "{} files copied to {vm}, {} Event Log entries since the restore{before}",
                     collected.files.len(),
                     collected.events
                 );
@@ -2359,7 +2364,7 @@ impl Run<'_> {
         variant_evidence(&text)
     }
 
-    /// Reads `vm/results.json`, or says why it cannot be used.
+    /// Reads `vm/results.json`, the round's in a run of T-DRV-2, or says why it cannot be used.
     fn guest_results(&self) -> Result<GuestReport, String> {
         let exit = match self.vmtests_exit {
             Some(Some(code)) => format!("badwire-vmtests exited with {code}"),

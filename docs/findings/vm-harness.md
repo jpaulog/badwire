@@ -3257,6 +3257,14 @@ or when.
   was computed before that save, so a round could read `failed:` with the result `error`.
   It is computed again after a save that failed.
 
+The two reviewer subagents then read the fixes. Neither found anything that had to be
+fixed; their smaller points are fixed in the commit after: the collection step of a round
+names the round's `vm/` too; the spec's sentence on the guest's message after a failed
+last save says that a round the test's own gate stopped keeps `not_enforcing`; the lists of
+faults in section 12 and in `driver-policy.md` include evidence that is not complete; and
+tests now cover a round whose tests never started (only its `vm/eventlog.json` is listed),
+a round whose `badwire-vmtests` crashed, and two more messages about a round's results.
+
 Not run on the VM. The test VM is in evaluation mode, where every round stops at the gate,
 before the code these fixes change; of the five, a VM run there would reach only the limit of
 a full-suite run.

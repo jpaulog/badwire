@@ -1441,9 +1441,83 @@ fn a_round_names_its_own_results_file_when_it_cannot_take_them() {
             loaded_guest(1).0.replace("T-DRV-2/evidence.json", "../evidence.json"),
             format!("WinDivert-2.2.1-A: {round_file} names the artefact \"../evidence.json\""),
         ),
+        (
+            loaded_guest(1).0.replace("\"elevated\":true,", ""),
+            format!(
+                "WinDivert-2.2.1-A: {round_file} does not say whether badwire-vmtests ran \
+                 elevated (see T-DRV-2/WinDivert-2.2.1-A/vm/vmtests.stderr.txt)"
+            ),
+        ),
+        (
+            loaded_guest(1).0.replace("\"schema_version\":1", "\"schema_version\":2"),
+            format!("WinDivert-2.2.1-A: {round_file} has schema_version 2"),
+        ),
     ];
     for (results, expected) in cases {
         let reason = reason_of(results);
         assert!(reason.starts_with(&expected), "{reason}");
     }
+}
+
+#[test]
+fn a_round_whose_tests_did_not_start_lists_only_its_event_log() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    // The archive of the second round cannot be unpacked, so its tests never start; its
+    // guest still holds files, from the checkpoint, beside the Event Log export.
+    bench.runner.set(PAYLOAD_QUEUES[1], vec![Answer::Throw("the archive could not be unpacked")]);
+    let vm = round_dir(&bench, NAMES[1]).join("vm");
+    for file in ["eventlog.json", "vmtests.stdout.txt", "vmtests.stderr.txt", "junit.xml"] {
+        bench.runner.writes(COLLECT_QUEUES[1], vm.join(file), String::from("{}"));
+    }
+    let summary = run_rounds(&bench);
+    let round = &rounds(&summary).rounds[1];
+    assert_eq!(round.outcome, Outcome::Error);
+    assert!(vm.join("results.json").is_file() && vm.join("junit.xml").is_file());
+    let collected: Vec<&String> =
+        round.artefacts.iter().filter(|path| path.contains("/vm/")).collect();
+    assert_eq!(collected, ["T-DRV-2/WinDivert-2.2.1-A/vm/eventlog.json"], "{:?}", round.artefacts);
+    // The collection's detail names the round's folder.
+    let collect = summary
+        .steps
+        .iter()
+        .find(|step| step.name == "collect" && step.variant.as_deref() == Some(NAMES[1]))
+        .unwrap();
+    assert!(
+        collect.detail.contains("files copied to T-DRV-2/WinDivert-2.2.1-A/vm/,"),
+        "{}",
+        collect.detail
+    );
+    assert!(
+        collect.detail.contains(
+            "any file in T-DRV-2/WinDivert-2.2.1-A/vm/ other than eventlog.json predates them"
+        ),
+        "{}",
+        collect.detail
+    );
+}
+
+#[test]
+fn a_round_whose_tests_crashed_points_to_its_own_stderr() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let done = Answer::Json(json!({ "alive": false, "exit_code": "0 \r\n" }));
+    let crashed = Answer::Json(json!({ "alive": false, "exit_code": "3" }));
+    bench.runner.set("poll", vec![done.clone(), crashed, done]);
+    let summary = run_rounds(&bench);
+    let run = summary
+        .steps
+        .iter()
+        .find(|step| step.name == "run" && step.variant.as_deref() == Some(NAMES[1]))
+        .unwrap();
+    assert_eq!(run.result, StepResult::Failed);
+    assert_eq!(
+        run.detail,
+        "badwire-vmtests exited with 3: it crashed or was misused \
+         (T-DRV-2/WinDivert-2.2.1-A/vm/vmtests.stderr.txt)"
+    );
 }

@@ -36,8 +36,10 @@
 //!
 //! Each round's outcome is read from its evidence with [`drv2::outcome`], as the test itself
 //! reads it, once the harness has checked that the evidence is the round's: it names the release
-//! the round asked for, the files verified as that release, and `badwire-vmtests` reported a
-//! result that agrees with it. A `loaded` or `blocked` round counts only when `policy-after`
+//! the round asked for, the files verified as that release, `badwire-vmtests` reported a
+//! result that agrees with it, and the evidence is complete (the test's last save worked).
+//! Evidence that fails one of these is a fault that fails the run. A `loaded` or `blocked` round
+//! counts only when `policy-after`
 //! still reads `enforcement`; otherwise it is an error. The verdict over the rounds is
 //! [`rounds_verdict`]: a pass needs one load, a failure five blocks.
 
