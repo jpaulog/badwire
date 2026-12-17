@@ -472,6 +472,10 @@ a clean setup check (15 ok, 2 warnings):
 - Every round's outcome is `not_enforcing`, the verdict is `not_run_under_enforcement`, the
   test's result is `error`, and the run exited with 1 after 117 seconds.
 
+A second run at the branch's last code commit (`f40e71f`, run folder `2026-12-17T01-22-56Z`)
+gave the same result in 108 seconds: `evaluation` in every round, nothing copied or loaded,
+six restores, `not_run_under_enforcement`.
+
 What this run does not show: the guest's own reading of the policy, which no round reached
 because the host's gate stopped each one first; and everything under "Unverified until an
 enforcing machine exists" below.
