@@ -2650,6 +2650,9 @@ fn a_round_of_t_drv_2_loads_only_after_the_policy_reads_enforcement() {
     assert_eq!(last["enforcement"]["problem"], Value::Null);
     assert_eq!(last["outcome"], "loaded");
     assert_eq!(crate::drv2::outcome(last), crate::drv2::Outcome::Loaded);
+    // What the harness asks of a loaded round's evidence before it takes the load.
+    assert_eq!(last["verification"]["passed"], true);
+    assert_eq!(last["verification"]["release"], crate::drv2::release_name("WinDivert-2.2.1-A"));
     // The first save already names the test, so a round that dies early is not read as T-DRV-1.
     assert_eq!(state.saves[0]["test"], "T-DRV-2");
     assert_eq!(state.saves[0]["outcome"], Value::Null);
@@ -2747,6 +2750,9 @@ fn a_blocked_open_under_enforcement_is_blocked_with_its_code_and_the_service_is_
         let last = state.saves.last().unwrap();
         assert_eq!(last["open"]["error"]["code"], code);
         assert_eq!(last["outcome"], "blocked");
+        // What the harness asks of a blocked round's evidence before it takes the block.
+        assert_eq!(last["verification"]["passed"], true);
+        assert_eq!(last["verification"]["release"], crate::drv2::release_name("WinDivert-2.2.0-A"));
         drop(state);
         let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
         assert!(
