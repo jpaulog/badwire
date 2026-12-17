@@ -1349,3 +1349,101 @@ fn every_call_of_a_t_drv_2_run_has_a_time_limit_and_the_run_step_has_one_rounds_
     // badwire-vmtests runs one round at a time: T-DRV-2's limit and the minute for itself.
     assert_eq!(tests_timeout(&rounds_plan()), Duration::from_secs((10 + 1) * 60));
 }
+
+#[test]
+fn a_block_whose_evidence_is_not_complete_is_a_fault_and_counts_toward_no_verdict() {
+    // The open of 2.2.0-A was refused and saved; the saves after it failed, so the file the
+    // harness reads is the snapshot from before the cleanup, which never says complete.
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    let snapshot = refused(RELEASES[2], 1275).replace("\"complete\":true", "\"complete\":false");
+    assert!(snapshot.contains("\"complete\":false"));
+    guests[2] = (
+        round_results("error", "WinDivert 2.2.0-A x64: blocked: the evidence could not be saved"),
+        snapshot,
+    );
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[2].outcome, Outcome::Error);
+    // What the snapshot records stays in the round's entry.
+    assert_eq!(run.rounds[2].error_code, Some(1275));
+    assert_eq!(run.verdict, RoundsVerdict::Incomplete);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(
+            "WinDivert-2.2.0-A: T-DRV-2/WinDivert-2.2.0-A/vm/T-DRV-2/evidence.json is not \
+             complete"
+        ),
+        "{reason}"
+    );
+    // Evidence without the key is no more complete than evidence that says false.
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    guests[4].1 = refused(RELEASES[4], 1275).replace("\"complete\":true,", "");
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    assert_eq!(rounds(&summary).rounds[4].outcome, Outcome::Error);
+    assert_eq!(rounds(&summary).verdict, RoundsVerdict::Incomplete);
+}
+
+#[test]
+fn a_round_lists_the_files_it_collected_from_the_guest() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let vm = round_dir(&bench, NAMES[1]).join("vm");
+    for file in ["eventlog.json", "vmtests.stdout.txt", "vmtests.stderr.txt", "junit.xml"] {
+        bench.runner.writes(COLLECT_QUEUES[1], vm.join(file), String::from("{}"));
+    }
+    let summary = run_rounds(&bench);
+    let round = &rounds(&summary).rounds[1];
+    let shown = |file: &str| format!("T-DRV-2/WinDivert-2.2.1-A/vm/{file}");
+    for file in
+        ["eventlog.json", "vmtests.stdout.txt", "vmtests.stderr.txt", "junit.xml", "results.json"]
+    {
+        assert!(round.artefacts.contains(&shown(file)), "{file}: {:?}", round.artefacts);
+        assert!(t_drv_2(&summary).artefacts.contains(&shown(file)), "{file}");
+    }
+    // A round lists only what it collected: the first wrote no Event Log.
+    let first = &rounds(&summary).rounds[0];
+    assert!(first.artefacts.contains(&String::from("T-DRV-2/WinDivert-2.2.2-A/vm/results.json")));
+    assert!(!first.artefacts.iter().any(|path| path.ends_with("eventlog.json")), "{first:?}");
+    // No file is listed twice.
+    let mut all = t_drv_2(&summary).artefacts.clone();
+    let count = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), count);
+}
+
+#[test]
+fn a_round_names_its_own_results_file_when_it_cannot_take_them() {
+    let round_file = "T-DRV-2/WinDivert-2.2.1-A/vm/results.json";
+    let reason_of = |results: String| {
+        let mut guests = [0, 1, 2, 3, 4].map(loaded_guest);
+        guests[1].0 = results;
+        let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+        let summary = run_rounds(&bench);
+        assert_eq!(rounds(&summary).rounds[1].outcome, Outcome::Error);
+        summary.reason.unwrap()
+    };
+    let cases = [
+        (String::from("not json"), format!("WinDivert-2.2.1-A: {round_file} is malformed")),
+        (
+            loaded_guest(1).0.replace("\"id\":\"T-DRV-2\"", "\"id\":\"T-DRV-1\""),
+            format!("WinDivert-2.2.1-A: {round_file} has no result for T-DRV-2"),
+        ),
+        (
+            loaded_guest(1).0.replace("\"elevated\":true", "\"elevated\":false"),
+            format!("WinDivert-2.2.1-A: badwire-vmtests ran without elevation ({round_file} reads"),
+        ),
+        (
+            loaded_guest(1).0.replace("T-DRV-2/evidence.json", "../evidence.json"),
+            format!("WinDivert-2.2.1-A: {round_file} names the artefact \"../evidence.json\""),
+        ),
+    ];
+    for (results, expected) in cases {
+        let reason = reason_of(results);
+        assert!(reason.starts_with(&expected), "{reason}");
+    }
+}

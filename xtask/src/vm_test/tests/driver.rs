@@ -425,9 +425,13 @@ fn the_tests_may_run_for_the_sum_of_their_limits_and_no_longer_than_their_suite(
     // a run with only --filter had.
     assert_eq!(tests_timeout(&plan(None, Some("T-DRV-1"))), minutes(10 + 1));
     assert_eq!(tests_timeout(&plan(None, Some("T-SMOKE-1"))), minutes(15 + 1));
-    // The full suite: the three built tests, not the 4 hours of the suite. Tests that are not
-    // built do not run and add nothing.
-    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 10 + 10 + 1));
+    // The full suite: T-SMOKE-1 and T-DRV-1, not the 4 hours of the suite. Tests that are not
+    // built do not run and add nothing, and nor does T-DRV-2, which runs only in a run of its
+    // own and is answered at once in any other.
+    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 10 + 1));
+    assert_eq!(tests_timeout(&plan(None, Some("T-DRV"))), minutes(10 + 1));
+    // T-DRV-2 alone: the limit of its one round in each run of badwire-vmtests.
+    assert_eq!(tests_timeout(&plan(None, Some("T-DRV-2"))), minutes(10 + 1));
     assert_eq!(tests_timeout(&driver_plan()), minutes(5 + 1));
     // A suite's limit still caps a sum that is longer.
     let mut long = driver_plan();

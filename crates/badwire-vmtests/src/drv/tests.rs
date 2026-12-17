@@ -2915,3 +2915,38 @@ fn a_round_of_t_drv_2_fits_its_time_limit() {
     let limit = crate::catalog::find(crate::drv2::ID).unwrap().time_limit;
     assert!(limit >= WORST_CASE_OUTSIDE_THE_DRIVER + Duration::from_secs(120), "{limit:?}");
 }
+
+#[test]
+fn a_round_whose_last_save_fails_names_the_error_it_ends_in() {
+    // Files of another release fail the round; then its last save fails too, which makes the
+    // round an error. Its message names that, not the failure it had before the save.
+    let saves = Fake::holding(WINDIVERT_2_2_0_B);
+    saves.run_enforcing(&WINDIVERT_2_2_1_A);
+    let last = saves.count("save") - 1;
+    let fake = Fake::with(|state| {
+        state.files = WINDIVERT_2_2_0_B;
+        state.save_fails = Box::new(move |call| call == last);
+    });
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_1_A);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.outcome, Some("error"));
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.starts_with("WinDivert 2.2.1-A x64: error: "), "{message}");
+    assert!(message.ends_with("the evidence could not be saved: the disk is full"), "{message}");
+
+    // A block keeps its outcome: the open's refusal is what the round found, saved or not.
+    let saves = Fake::with(|state| {
+        state.files = WINDIVERT_2_2_0_A;
+        state.open_error = Some(Win32Error::new(1275));
+    });
+    saves.run_enforcing(&WINDIVERT_2_2_0_A);
+    let last = saves.count("save") - 1;
+    let fake = Fake::with(|state| {
+        state.files = WINDIVERT_2_2_0_A;
+        state.open_error = Some(Win32Error::new(1275));
+        state.save_fails = Box::new(move |call| call == last);
+    });
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_0_A);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert_eq!(evidence.outcome, Some("blocked"));
+}

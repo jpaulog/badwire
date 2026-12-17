@@ -3231,3 +3231,32 @@ listed in `driver-policy.md` under "T-DRV-2 in the harness".
 - Public items of `badwire-vmtests` changed: `dispatch::Context` has the field `release`,
   and there are the new function `drv::t_drv_2` and module `drv2`. The evidence file gains
   `release_asked`, `enforcement` and `outcome` (section 12).
+
+### Review of pull request 21 at `293dca3`
+
+A code review of the pull request found five gaps. Each one now has a tier 1 test that was
+written first and failed, and is fixed. None changes what a round under enforcement loads
+or when.
+
+- **Evidence that is not complete counted.** A block whose evidence was the snapshot of an
+  earlier save (`complete` false, the test's last saves failed) counted towards
+  `all_blocked` with only a warning. It is now a fault: the round is an `error` and the run
+  fails, and its error code stays recorded.
+- **A round's collected files were not listed.** A round listed its policy reports and the
+  test's own files only, so its `vm/eventlog.json`, `vm/vmtests.stderr.txt`,
+  `vm/vmtests.stdout.txt`, `vm/junit.xml` and `vm/results.json` were in the run folder but
+  not in `summary.json`. They are listed now, by the rule the run uses for its own `vm/`
+  (`collected_files`).
+- **Messages named `vm/results.json` in a run that has none.** In a round, the messages
+  about the results, the run step's pointer to stderr and the refusal of an artefact path
+  now name the file under `T-DRV-2/<archive name>/`.
+- **T-DRV-2's limit in other runs.** `tests_timeout` added T-DRV-2's 10 minutes to the
+  full suite and to `--filter T-DRV`, where `badwire-vmtests` answers it at once. It now
+  counts only in a run of T-DRV-2 alone: the full suite's limit is 26 minutes again.
+- **The guest's message after a failed last save.** The outcome at the start of the message
+  was computed before that save, so a round could read `failed:` with the result `error`.
+  It is computed again after a save that failed.
+
+Not run on the VM. The test VM is in evaluation mode, where every round stops at the gate,
+before the code these fixes change; of the five, a VM run there would reach only the limit of
+a full-suite run.
