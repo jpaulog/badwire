@@ -32,8 +32,8 @@ still holds no go or no-go, so task M0-01 is not done.
 
 Update of 17 December 2026 (branch `m0-t-drv-2-harness`): T-DRV-2 is now a test of the
 harness, `cargo xtask vm-test --filter T-DRV-2` ("T-DRV-2 in the harness" below). It has run
-against the harness's fake runner in the tier 1 tests, and once on the test VM, which is in
-evaluation mode: that run stopped at the gate in every round and loaded nothing ("T-DRV-2 in
+against the harness's fake runner in the tier 1 tests, and twice on the test VM, which is in
+evaluation mode: both runs stopped at the gate in every round and loaded nothing ("T-DRV-2 in
 the harness" below). No machine in enforcement exists yet, so the enforcement branch has never
 run. No enforcement row is filled, and this file still holds no go or no-go.
 
@@ -454,12 +454,12 @@ harness side is the thirteenth part of `vm-harness.md`):
   and results or evidence that cannot be read, name another release or contradict the test's
   result are a fault of the harness or the guest, not a finding about the release.
 
-What this has run against: **the fake runner, and one run on the test VM in evaluation
+What this has run against: **the fake runner, and two runs on the test VM in evaluation
 mode.** The tier 1 tests in `xtask/src/vm_test/tests/driver/t_drv_2.rs` and
 `crates/badwire-vmtests/src/drv/tests.rs` script the answers of the VM and of the guest
 machine. What could not be run is the enforcement branch: no machine enforces.
 
-*The run on the test VM (17 December 2026, commit `bd5118d`, run folder
+*The first run on the test VM (17 December 2026, commit `bd5118d`, run folder
 `2026-12-17T01-13-43Z`, Windows build 26300).* `cargo xtask vm-test --filter T-DRV-2` after
 a clean setup check (15 ok, 2 warnings):
 
@@ -476,7 +476,7 @@ A second run at the branch's last code commit (`f40e71f`, run folder `2026-12-17
 gave the same result in 108 seconds: `evaluation` in every round, nothing copied or loaded,
 six restores, `not_run_under_enforcement`.
 
-What this run does not show: the guest's own reading of the policy, which no round reached
+What these runs do not show: the guest's own reading of the policy, which no round reached
 because the host's gate stopped each one first; and everything under "Unverified until an
 enforcing machine exists" below.
 

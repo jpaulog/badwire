@@ -3111,7 +3111,7 @@ T-DRV-2 was only planned in the catalog. It is now built: `cargo xtask vm-test -
 T-DRV-2` loads each of the five official WinDivert releases, each from its own restore, and
 only when the Windows Driver Policy reads `enforcement` (spec section 12, "T-DRV-2";
 `driver-policy.md`, "T-DRV-2 in the harness"). **It has run against the fake runner, and
-once on the test VM in evaluation mode, where every round stopped at the gate.** No driver
+twice on the test VM in evaluation mode, where every round stopped at the gate.** No driver
 was loaded for this part, and the branch past the gate has never run on a VM.
 
 ### What changed in the harness
@@ -3186,12 +3186,13 @@ the second review's fixes; the alternative is what was not done.
 
 ### Unverified until the VM runs
 
-Everything in this part but the branch that stops at the gate. One run of T-DRV-2 was made
-on the test VM, which is in evaluation mode (17 December 2026, commit `bd5118d`, run folder
-`2026-12-17T01-13-43Z`): `policy-before` read `evaluation` in all five rounds, no round
-copied, loaded or opened anything, six restores are in `summary.json`, the verdict was
-`not_run_under_enforcement` and the run exited with 1 after 117 seconds
-(`driver-policy.md`, "T-DRV-2 in the harness"). Still unverified: how long a run of six
+Everything in this part but the branch that stops at the gate. Two runs of T-DRV-2 were made
+on the test VM, which is in evaluation mode (17 December 2026: commit `bd5118d`, run folder
+`2026-12-17T01-13-43Z`, and commit `f40e71f`, run folder `2026-12-17T01-22-56Z`). In both,
+`policy-before` read `evaluation` in all five rounds, no round copied, loaded or opened
+anything, six restores are in `summary.json`, the verdict was `not_run_under_enforcement`
+and the run exited with 1, after 117 and 108 seconds (`driver-policy.md`, "T-DRV-2 in the
+harness"). Still unverified: how long a run of six
 restores takes when the rounds go on past the gate (every call has
 its own limit, and the `run` step of a round has T-DRV-2's 10 minutes plus one; the run as a
 whole has no limit of its own);
