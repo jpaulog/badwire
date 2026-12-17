@@ -650,6 +650,26 @@ fn a_round_whose_folder_cannot_be_made_fails_the_run() {
     assert!(!summary.passed());
     let reason = summary.reason.as_deref().unwrap();
     assert!(reason.contains(&format!("{}: ", NAMES[1])), "{reason}");
+
+    // No round's folder can be made: nothing halted the run, and the test says why it did not
+    // run rather than that the run stopped.
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    fs::create_dir_all(bench.dir.join("T-DRV-2")).unwrap();
+    for name in NAMES {
+        fs::write(round_dir(&bench, name), "in the way").unwrap();
+    }
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    assert_eq!(bench.runner.count("restore"), 0);
+    let message = t_drv_2(&summary).message.as_deref().unwrap();
+    assert!(
+        message.starts_with("not run: no round's folder could be made on the host"),
+        "{message}"
+    );
+    assert!(!message.contains("the run stopped"), "{message}");
 }
 
 #[test]

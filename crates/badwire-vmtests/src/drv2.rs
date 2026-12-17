@@ -126,12 +126,17 @@ pub fn known_release(archive: &str) -> Option<&'static DriverPins> {
 /// the test itself for its message and its `outcome`, and by the harness as the start of the
 /// round's outcome in `summary.json`. The two can differ: the harness's outcome is the one that
 /// counts, and it is `error` where the evidence says `loaded` or `blocked` but `policy-after`
-/// did not read enforcement, or the round's results or evidence are a fault of the run:
+/// did not read enforcement, or the round's results or evidence are a fault of the run. This
+/// function does not look for evidence that contradicts itself: [`contradiction`] does, the
+/// harness checks it first and it wins, and `outcome` alone must not be used to judge such
+/// evidence (a load past a gate that stopped the round reads here as `not_enforcing`, and an
+/// open refused with another code without a verification that passed as `failed`). Otherwise:
 ///
 /// - `enforcement` is missing: the round ended before its gate, [`Outcome::Error`];
 /// - `enforcement.mode` is not `enforcement`, or is null because it could not be read:
 ///   [`Outcome::NotEnforcing`], unless the evidence also records a verification or an open,
-///   which the gate forbids: then [`Outcome::Error`];
+///   which the gate forbids: then [`Outcome::Error`] (other records past the gate, such as a
+///   load, are left to [`contradiction`]);
 /// - the open returned a handle and the driver reported version 2.2, as every known release
 ///   does: [`Outcome::Loaded`]; a handle without that version: [`Outcome::Error`], since a
 ///   handle that opened is never "not loaded";
@@ -187,9 +192,10 @@ pub fn outcome(evidence: &Value) -> Outcome {
 /// Why T-DRV-2 evidence contradicts itself, if it does: it records a verification, a load or an
 /// open with no reading of the policy or past a gate that stopped the round, a load or an open
 /// under enforcement without a verification that passed, or a handle that opened without the
-/// driver reporting version 2.2. [`outcome`] makes both an [`Outcome::Error`]; the harness also makes them a
-/// fault of the run, since they are neither a finding about the release nor a round that
-/// merely broke.
+/// driver reporting version 2.2. [`outcome`] does not check for these and may read such
+/// evidence as another outcome; the harness checks this function first, and a contradiction
+/// wins: the round is an error and a fault of the run, since such evidence is neither a finding
+/// about the release nor a round that merely broke.
 pub fn contradiction(evidence: &Value) -> Option<&'static str> {
     // What the test records only after the gate, and only after a verification that passed.
     const PAST_THE_GATE: [&str; 5] = ["verification", "load", "no_install", "open", "version"];

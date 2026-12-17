@@ -2836,6 +2836,63 @@ fn a_round_of_t_drv_2_keeps_the_rules_of_the_service() {
 }
 
 #[test]
+fn the_evidence_of_a_round_contradicts_itself_only_where_a_handle_lacks_its_version() {
+    let library = || LoadError::Library {
+        path: PathBuf::from(FOLDER).join("WinDivert.dll"),
+        error: Win32Error::new(126),
+    };
+    type Setup = Box<dyn Fn(&mut State)>;
+    let cases: Vec<(&str, Setup, bool)> = vec![
+        (
+            "a library that does not load",
+            Box::new(move |state| state.load_error = Some(library())),
+            false,
+        ),
+        (
+            "a no-install open that opens",
+            Box::new(|state| state.no_install = NoInstall::Opens),
+            false,
+        ),
+        (
+            "a no-install open with another code",
+            Box::new(|state| state.no_install = NoInstall::Fails(Win32Error::DRIVER_BLOCKED)),
+            false,
+        ),
+        (
+            "a no-install open that leaves a service",
+            Box::new(|state| state.no_install = NoInstall::RefusesAndLeaves),
+            false,
+        ),
+        (
+            "a look after the no-install open that cannot be told",
+            Box::new(|state| {
+                state.no_install = NoInstall::Opens;
+                state.sc_problem_at_refusal = Some(String::from("sc.exe timed out"));
+                state.key_at_refusal = Some(KeyState {
+                    exists: None,
+                    delete_flag: None,
+                    problem: Some(String::from("access denied")),
+                });
+            }),
+            false,
+        ),
+        ("error 5", Box::new(|state| state.open_error = Some(Win32Error::new(5))), false),
+        ("a stop that is refused", Box::new(|state| state.stop_refused = true), false),
+        ("a service already there", Box::new(|state| state.service = Some(1)), false),
+        // By design: a handle that opened without its version contradicts itself.
+        ("an unread version", Box::new(|state| state.minor = Err(Win32Error::new(87))), true),
+        ("version 2.1", Box::new(|state| state.minor = Ok(1)), true),
+    ];
+    for (case, setup, contradicts) in cases {
+        let fake = Fake::with(|state| setup(state));
+        let _ = fake.run_enforcing(&WINDIVERT_2_2_2_A);
+        let state = fake.0.borrow();
+        let last = state.saves.last().unwrap();
+        assert_eq!(crate::drv2::contradiction(last).is_some(), contradicts, "{case}: {last}");
+    }
+}
+
+#[test]
 fn t_drv_1_never_reads_the_policy() {
     let fake = Fake::clean();
     let evidence = fake.run();

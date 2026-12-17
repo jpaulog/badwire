@@ -3160,8 +3160,8 @@ Each is stated in section 12 (T-DRV-2, Selection, Policy evidence, the watchdog 
   its gate, so in a round neither report is "evidence only", as it is in other runs.
 - `loaded` needs driver version 2.2, as every official release reports; a handle without it is
   an `error`, never "not loaded"; error 5 on the open is an `error` (the test could not try),
-  not a block. Evidence whose mode is not `enforcement` but that records a verification or an
-  open is an `error` too.
+  not a block. Evidence that contradicts itself is an `error` and a fault of the run (the full
+  rule is below and in section 12, T-DRV-2).
 - Only five `blocked` rounds make T-DRV-2 failed (`all_blocked`); any other mix without a load
   is `incomplete`. The first version counted `failed` like a block (`driver-policy.md`,
   conflict 13).
@@ -3170,23 +3170,27 @@ Each is stated in section 12 (T-DRV-2, Selection, Policy evidence, the watchdog 
   by a gate, or never started, can make them `not_run_under_enforcement`. Counting by outcome
   alone would have said "no driver was loaded" after a VM that stopped answering mid-load.
 - Results or evidence of a round that cannot be read, are not the round's, or contradict
-  themselves (an open or a verification past a gate that stopped the round, a handle that
-  opened without version 2.2) fail the run, even when another release loaded. A `failed`
-  round whose `policy-after` does not read enforcement keeps `failed`, with a warning; a `loaded` or `blocked` round
-  needs a passed verification of its release on record. The alternative, a warning beside a
+  themselves (by the full rule below) fail the run, even when another release loaded. A
+  `failed` round whose `policy-after` does not read enforcement keeps `failed`, with a
+  warning; a `loaded` or `blocked` round needs a passed verification of its release on
+  record. The alternative, a warning beside a
   pass, would let a harness fault hide behind another round's load.
 - Events 3077 are told apart by record ID, and by time for an event that has none; an event
   with neither is not counted, and when either report cannot list the events the round's
   `events_3077` is null (unknown), not "all new".
 - A round whose host folder cannot be made is an `error` and fails the run; its VM is not
   restored, so it does not count as a round that got past its restore, and a run in which no
-  round did says `not run:`.
+  round did says `not run:` (that no round's folder could be made, when that is why).
+- The guest tests assert, for each way the fake guest can end a round, whether the evidence
+  it writes reads as a contradiction: never, except for a handle that opened without version
+  2.2 (unread, or 2.1), which contradicts itself by design.
 - Evidence that contradicts itself is a fault of the run: a verification, a load or an open
   with no reading of the policy or past a gate that stopped the round; a load or an open under
   enforcement without a verification that passed; a handle without version 2.2. The round's
   error code and driver version stay in its entry.
-- A `blocked` round whose test reported another result than `failed` keeps `blocked`, with a
-  warning, as a `loaded` round does for a result other than `passed`.
+- A `blocked` round whose test reported `error` keeps `blocked`, with a warning, as a
+  `loaded` round does when its test reported `failed` or `error`; `skipped`, or `passed`
+  without a load, is a fault.
 - The round's outcome in `summary.json` is the harness's and wins over the evidence's own
   `outcome`, which can say `loaded` or `blocked` where the harness says `error`.
 - The archive of 2.2.2-A, the release badwire ships, comes from `[windivert]` only, whose

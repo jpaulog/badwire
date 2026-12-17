@@ -706,6 +706,14 @@ impl Run<'_> {
         // A round started when it got past its restore: one that is `not_run`, or whose folder
         // could not be made, never did.
         let started = rounds.iter().any(|round| round.started);
+        // Why no round ran when nothing halted the run: every round that was tried failed on
+        // its folder before its restore.
+        let unstarted = if rounds.is_empty() {
+            "the run stopped"
+        } else {
+            "no round's folder could be made on the host, so no round restored the VM"
+        };
+        let reason = reason.or(if started { None } else { Some(unstarted) });
         for name in drv2::archives().into_iter().skip(rounds.len()) {
             let mut round = RoundReport::new(&name, &drv2::release_name(&name));
             round.outcome = Outcome::NotRun;
