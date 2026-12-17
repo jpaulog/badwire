@@ -3138,7 +3138,8 @@ No VM was touched for this part and no driver was loaded.
 
 ### Decisions where the spec was silent
 
-Each was written into section 12 with this part; the alternative is what was not done.
+Each is stated in section 12 (T-DRV-2, Selection, Policy evidence and `summary.json`) as of
+the second review's fixes; the alternative is what was not done.
 
 - T-DRV-2 runs only alone; selected with other tests it is reported as an error, not refused
   as a usage error. A refusal would have stopped every `--suite full` run before it started.
@@ -3150,10 +3151,19 @@ Each was written into section 12 with this part; the alternative is what was not
 - No watchdog step: a round whose VM stops answering is an error, and the next restore is the
   recovery. A failed restore or start ends the rounds; the rest are `not_run`.
 - A round that is not under enforcement is not collected: nothing ran in the guest.
-- A round that loaded but whose own cleanup failed stays `loaded`, with a warning; a
-  `policy-after` that is not `enforcement` is a warning, not a change of outcome.
-- `loaded` needs driver version 2.2, as every official release reports; error 5 on the open
-  is an `error` (the test could not try), not a block.
+- A round that loaded keeps `loaded` with a warning whatever other result `badwire-vmtests`
+  reported for it (a cleanup that failed, say).
+- A `loaded` or `blocked` round counts only when `policy-after` still reads `enforcement`;
+  otherwise it is an `error`, which neither passes the test nor counts towards a block of
+  every release. The first version only warned. A failed `policy-before` stops the round at
+  its gate, so in a round neither report is "evidence only", as it is in other runs.
+- `loaded` needs driver version 2.2, as every official release reports; a handle without it is
+  an `error`, never "not loaded"; error 5 on the open is an `error` (the test could not try),
+  not a block. Evidence whose mode is not `enforcement` but that records a verification or an
+  open is an `error` too.
+- Only five `blocked` rounds make T-DRV-2 failed (`all_blocked`); any other mix without a load
+  is `incomplete`. The first version counted `failed` like a block (`driver-policy.md`,
+  conflict 13).
 - The verdict counts a round whose `policy-before` read enforcement and that then ended in
   an error as one that may have loaded: the rounds are `incomplete`, and only rounds stopped
   by a gate, or never started, can make them `not_run_under_enforcement`. Counting by outcome
@@ -3162,14 +3172,20 @@ Each was written into section 12 with this part; the alternative is what was not
   themselves fail the run, even when another release loaded; a `loaded` or `blocked` round
   needs a passed verification of its release on record. The alternative, a warning beside a
   pass, would let a harness fault hide behind another round's load.
-- Events 3077 are told apart by record ID, and by time for an event that has none.
-- The archive of 2.2.2-A is the one of `[windivert]` when its file stem names that release;
-  the other four come from `[windivert.variants]` tables named after their archives. A run
-  missing one is refused before the VM is touched.
+- Events 3077 are told apart by record ID, and by time for an event that has none; an event
+  with neither is not counted, and when either report cannot list the events the round's
+  `events_3077` is null (unknown), not "all new".
+- A round whose host folder cannot be made is an `error` and fails the run.
+- The archive of 2.2.2-A, the release badwire ships, comes from `[windivert]` only, whose
+  file stem must name that release; a `[windivert.variants]` table of that name does not
+  stand in for it. The other four come from `[windivert.variants]` tables named after their
+  archives. A run missing one is refused before the VM is touched.
 
 ### Unverified until the VM runs
 
-Everything in this part. In particular: how long a run of six restores takes (every call has
+Everything in this part. No run of T-DRV-2 has been made on the current test VM either: it
+is in evaluation mode, so such a run would be expected to stop at the gate in every round
+and load nothing, but that has not been shown. In particular: how long a run of six restores takes (every call has
 its own limit, and the `run` step of a round has T-DRV-2's 10 minutes plus one; the run as a
 whole has no limit of its own);
 that `policy-before` on a freshly restored VM is a reading the guest's CiTool agrees with;
@@ -3179,7 +3195,10 @@ listed in `driver-policy.md` under "T-DRV-2 in the harness".
 ### For the owner after this part
 
 - `--suite full` can no longer pass (conflict 14 of `driver-policy.md`).
-- `failed` counts towards a failed T-DRV-2 like a block does (conflict 13).
+- Only five blocks fail T-DRV-2; `failed` and every other end make it `incomplete`
+  (conflict 13), a conservative choice the owner may widen.
+- A round has no `doctor-before` gate (`driver-policy.md`, "T-DRV-2 in the harness"): a
+  departure from the AGENTS.md bullet on driver runs, for human review.
 - The setup check blocks an enforcing machine that has no internal switch, addresses or
   OpenSSH, though T-DRV-2 needs none of them (conflict 12). The check was not changed.
 - A failed T-DRV-2, every release blocked, is the harness's last word; the fallback decision

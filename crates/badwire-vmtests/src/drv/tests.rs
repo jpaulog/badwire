@@ -2776,12 +2776,13 @@ fn other_ends_under_enforcement_are_failed_or_error_and_never_loaded() {
     assert_eq!(evidence.result, Some(TestResult::Failed));
     assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "error");
     // A driver that reports another version than 2.2 fails the round itself, as in a variant
-    // run, since no doctor report is taken.
+    // run, since no doctor report is taken. A handle opened, so the outcome is a fault of the
+    // round, never a driver that did not load.
     let fake = Fake::with(|state| state.minor = Ok(1));
     let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
     assert_eq!(evidence.result, Some(TestResult::Failed));
     assert!(evidence.reasons[0].starts_with("the driver reports version 2.1, not 2.2"));
-    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "failed");
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "error");
     // A driver that loaded and whose service could not be removed was still loaded: the
     // round fails, and says so.
     let fake = Fake::with(|state| state.stop_refused = true);

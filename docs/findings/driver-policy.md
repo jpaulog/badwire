@@ -33,8 +33,9 @@ still holds no go or no-go, so task M0-01 is not done.
 Update of 17 December 2026 (branch `m0-t-drv-2-harness`): T-DRV-2 is now a test of the
 harness, `cargo xtask vm-test --filter T-DRV-2` ("T-DRV-2 in the harness" below). It has run
 only against the harness's fake runner in the tier 1 tests: no VM was touched, no driver was
-loaded, and no machine in enforcement exists yet. No enforcement row is filled, and this file
-still holds no go or no-go.
+loaded, and no machine in enforcement exists yet. A run on the current test VM, which is in
+evaluation mode, was possible but has not been made; it would be expected to stop at the gate
+in every round. No enforcement row is filled, and this file still holds no go or no-go.
 
 ## What was built
 
@@ -406,11 +407,17 @@ harness side is the thirteenth part of `vm-harness.md`):
 - **A run of its own.** `cargo xtask vm-test --filter T-DRV-2` selects T-DRV-2 alone. In a
   run that selects other tests too (`--suite full`, `--filter T-DRV`), T-DRV-2 is not run
   and is reported as an error that says it runs only alone; no driver is loaded for it.
-- **The same guards as T-DRV-1.** The setup check, the test-VM proof in the guest, and the
-  pinned archives: all five are hashed against their pins in `xtask.toml` (the one of
-  `[windivert]` for 2.2.2-A, a `[windivert.variants]` table named after the archive for the
-  other four) before the VM is touched, and a missing or different one refuses the run.
-  `DEFAULT_PINS` and what the product accepts are unchanged.
+- **T-DRV-1's guards, but one.** The setup check, the test-VM proof in the guest, and the
+  pinned archives: all five are hashed against their pins in `xtask.toml` (2.2.2-A, the
+  release badwire ships, from `[windivert]` only; a `[windivert.variants]` table named after
+  the archive for the other four) before the VM is touched, and a missing or different one
+  refuses the run. `DEFAULT_PINS` and what the product accepts are unchanged. **The guard
+  that is missing:** a round has no `doctor-before` report, so nothing like T-DRV-1's doctor
+  gate shows that the freshly restored VM holds no WinDivert service before the load, and no
+  `doctor-after` shows it after. Doctor checks only the release badwire ships, so it could not
+  judge four of the five rounds. This departs from the AGENTS.md bullet on driver runs ("Such
+  a run takes a `badwire doctor` report before and after the tests, stops before any test when
+  the first is not clean") and is listed for human review.
 - **One round per release, each from its own restore**, in the order of `KNOWN_RELEASES`
   (2.2.2-A, 2.2.1-A, 2.2.0-A, 2.2.0-B, 2.2.0-C), and a final restore after the last: six
   restores of the configured checkpoint in all. The VM name and the checkpoint come from the
@@ -423,17 +430,21 @@ harness side is the thirteenth part of `vm-harness.md`):
   verifies the files, and stops the same way unless it too reads `enforcement`.
 - **The outcome of a round** (`drv2::outcome` in `badwire-vmtests`):
   `loaded` (opened under enforcement, driver version 2.2), `blocked` (the open failed under
-  enforcement with 577, 1275, 4551, 4552 or 4553), `failed` (under enforcement, another
-  code, or another driver version), `not_enforcing`, `error` (the round could not show
-  anything: error 5, a VM that stopped answering, evidence that is not the round's) and
-  `not_run` (an earlier restore failed). A round that ran records each event 3077 that names
-  WinDivert and that the policy report after the round has and the one before did not.
-  A refusal by Windows is the round's result and is never retried.
-- **The verdict.** Passed when at least one release loaded under enforcement. Failed when all
-  five ran under enforcement and none loaded, with each block recorded. An error, never a pass
-  or a block, when no round got past both readings of the policy, so no driver was loaded
-  (`not_run_under_enforcement`), or when none loaded and not every round came to a load, a
-  block or a failure under enforcement (`incomplete`). A round that passed `policy-before` in
+  enforcement with 577, 1275, 4551, 4552 or 4553), `failed` (under enforcement, the test's
+  open returned no handle and was not refused with a block code: another code, or the round
+  stopped before the open), `not_enforcing`, `error` (the round could not show anything:
+  error 5, a VM that stopped answering, evidence that is not the round's or contradicts
+  itself, a handle that opened without version 2.2) and `not_run` (an earlier restore
+  failed). A `loaded` or `blocked` round counts only when `policy-after` still reads
+  `enforcement`; otherwise it is an `error`. A round that took both policy reports records
+  each event 3077 that names WinDivert and that the report after the round has and the one
+  before did not, or null when either report could not list the events. A refusal by Windows
+  is the round's result and is never retried.
+- **The verdict.** Passed when at least one release loaded under enforcement. Failed
+  (`all_blocked`) only when Windows refused all five with a block code, with each block
+  recorded. An error, never a pass or a block, when no round got past both readings of the
+  policy, so no driver was loaded (`not_run_under_enforcement`), or when none loaded and some
+  round ended otherwise than blocked, `failed` included (`incomplete`). A round that passed `policy-before` in
   enforcement and then ended in an error (the VM stopped answering after the start, say) may
   have loaded the driver, so it makes the rounds `incomplete`, never "not run under
   enforcement". `summary.json` holds the verdict and every round under the key `t_drv_2`.
@@ -445,7 +456,10 @@ harness side is the thirteenth part of `vm-harness.md`):
 What this has run against: **the fake runner only.** The tier 1 tests in
 `xtask/src/vm_test/tests/driver/t_drv_2.rs` and `crates/badwire-vmtests/src/drv/tests.rs`
 script the answers of the VM and of the guest machine. No VM was touched and no driver was
-loaded for this work.
+loaded for this work. What could not be run is the enforcement branch: no machine enforces.
+A run on the current test VM, which is in evaluation mode, would be possible, and would be
+expected to stop at the gate in every round (`not_run_under_enforcement`, nothing loaded).
+Such a run has not been made yet, so that too is unverified.
 
 Unverified until an enforcing machine exists:
 
@@ -841,11 +855,12 @@ These are reported, not resolved:
      enforcing, stays undecided, and so does the go or no-go of this file.
 11. **T-DRV-2's second branch is not the harness's to take** (17 December 2026). The catalog
    row reads "A variant loads; or the block is recorded and the fallback decision is taken
-   before M1". The harness reads it this way: when every release ran under enforcement and
-   none loaded, T-DRV-2 is **failed**, with the block of each release recorded in
-   `summary.json`; the fallback decision (spec section 14, the fallbacks named for the
-   Windows Driver Policy) is then for a person. The other reading, that a recorded block with a decision taken makes the test pass, was not
-   chosen, because the harness cannot know that a decision was taken. Whether a failed
+   before M1". The harness reads it this way: when Windows refused every one of the five
+   releases with a block code under enforcement, T-DRV-2 is **failed** (`all_blocked`), with
+   the block of each release recorded in `summary.json`; the fallback decision (spec section
+   14, the fallbacks named for the Windows Driver Policy) is then for a person. The other
+   reading, that a recorded block with a decision taken makes the test pass, was not chosen,
+   because the harness cannot know that a decision was taken. Whether a failed
    T-DRV-2 with a recorded decision satisfies M0's exit gate is the owner's to rule; it is
    not settled here.
 12. **The setup check and an enforcing machine** (17 December 2026). An enforcing machine for
@@ -863,16 +878,19 @@ These are reported, not resolved:
    addresses and OpenSSH as the test VM before it starts its 250 hours, since adding them
    later from a checkpoint in enforcement would mean changing that checkpoint. Processors,
    memory and the Default Switch are warnings only and do not stop a run.
-13. **What `failed` covers** (17 December 2026). Under enforcement, `failed` is every end
-   without a load that is not one of the five block codes: another error of the open, files
-   that did not verify, a library that did not load. It counts towards "all five ran under
-   enforcement", so five rounds that mix blocks and such failures make T-DRV-2 failed, with
-   the same pointer to the fallback decision. A round that failed for a reason of this
-   project (an `xtask.toml` that pins the wrong release's archive under a release's name, for
-   one) would then read like a refusal by Windows. An open that fails with another code while
-   an event 3077 names WinDivert is also `failed`, not `blocked`; the event is recorded with
-   the round either way. The spec was silent on both; whether a failed T-DRV-2 should need
-   five blocks proper is for the owner.
+13. **Only five blocks make the no-go verdict** (17 December 2026, revised after review).
+   T-DRV-2 is failed, and its message points to the fallback decision, only when all five
+   rounds ended `blocked`: a refusal by Windows with 577, 1275 or 4551 to 4553, with
+   `policy-after` still in enforcement. A run with no load and anything else in some round is
+   `incomplete`, an error that lists every round and speaks of neither a block of every
+   release nor the fallback decision. In particular `failed` does not count: it covers an open
+   that failed with another code (even with an event 3077 that names WinDivert), and rounds
+   that stopped before the open (files that did not verify, a library that did not load, an
+   open with `WINDIVERT_FLAG_NO_INSTALL` that was not refused), some of which can come from
+   this project, such as an `xtask.toml` that pins the wrong archive under a release's name.
+   A handle that opened without version 2.2 is an `error`, never a driver that did not load.
+   This is the coordinator's conservative choice, made with the review; the first version
+   counted `failed` like a block. The owner may widen it.
 14. **`--suite full` cannot pass any more** (17 December 2026). T-DRV-2 is in the full suite
    (catalog), but it runs only in a run of its own, so in a full run it is an error that says
    so, and the run fails. The alternative, leaving T-DRV-2 out of the full suite, would hide

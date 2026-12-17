@@ -1294,12 +1294,23 @@ impl Run<'_> {
                 Ok(report)
             }
             Err(problem) => {
-                let round =
-                    self.round.as_deref().map(|round| format!(" ({round})")).unwrap_or_default();
-                let warning = format!(
-                    "{name}{round}: the policy report was not collected ({problem}); it is \
-                     evidence only, so the run went on"
-                );
+                // In a round of T-DRV-2 the report is the gate and the check of the result, not
+                // evidence only.
+                let warning = match (self.round.as_deref(), name) {
+                    (Some(round), "policy-before") => format!(
+                        "{name} ({round}): the policy report was not collected ({problem}); \
+                         without it the round cannot pass its gate, so the round stopped there: \
+                         nothing was copied, loaded or opened"
+                    ),
+                    (Some(round), _) => format!(
+                        "{name} ({round}): the policy report was not collected ({problem}); \
+                         without it the round's load or block does not count"
+                    ),
+                    (None, _) => format!(
+                        "{name}: the policy report was not collected ({problem}); it is \
+                         evidence only, so the run went on"
+                    ),
+                };
                 self.warnings.push(warning.clone());
                 self.step(name, since, StepResult::Skipped, warning);
                 Err(problem)

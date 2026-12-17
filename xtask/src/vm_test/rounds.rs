@@ -37,7 +37,9 @@
 //! Each round's outcome is read from its evidence with [`drv2::outcome`], as the test itself
 //! reads it, once the harness has checked that the evidence is the round's: it names the release
 //! the round asked for, the files verified as that release, and `badwire-vmtests` reported a
-//! result that agrees with it. The verdict over the rounds is [`rounds_verdict`].
+//! result that agrees with it. A `loaded` or `blocked` round counts only when `policy-after`
+//! still reads `enforcement`; otherwise it is an error. The verdict over the rounds is
+//! [`rounds_verdict`]: a pass needs one load, a failure five blocks.
 
 use std::path::{Path, PathBuf};
 
@@ -65,15 +67,16 @@ const QUOTED: usize = 200;
 pub(crate) enum RoundsVerdict {
     /// At least one release loaded under enforcement: the test passed.
     Passed,
-    /// Every release ran under enforcement and none loaded: the test failed, and each round
+    /// Windows refused every one of the five releases under enforcement with a block code, and
+    /// each round's `policy-after` still read enforcement: the test failed, and each round
     /// records its block. Which fallback follows is not the harness's to decide.
-    NoneLoaded,
+    AllBlocked,
     /// No round got past both readings of the policy, `policy-before` and the test's own: no
     /// driver was loaded, and the test is an error. Neither a pass nor a block.
     NotRunUnderEnforcement,
-    /// None loaded, and not every release came to a load, a block or a failure under
-    /// enforcement, though at least one round got past `policy-before` in enforcement mode:
-    /// an error.
+    /// None loaded, not every release was blocked, and at least one round got past both
+    /// readings of the policy or got past `policy-before` and then ended in an error: an error,
+    /// which speaks of neither a block nor the fallback decision.
     Incomplete,
 }
 
@@ -82,16 +85,16 @@ impl RoundsVerdict {
     pub(crate) fn result(self) -> TestResult {
         match self {
             Self::Passed => TestResult::Passed,
-            Self::NoneLoaded => TestResult::Failed,
+            Self::AllBlocked => TestResult::Failed,
             Self::NotRunUnderEnforcement | Self::Incomplete => TestResult::Error,
         }
     }
 }
 
 /// The verdict over the rounds, one per release in the order they ran, each as its outcome and
-/// whether its `policy-before` read enforcement: passed when one loaded; none loaded when every
-/// one of the five known releases ran under enforcement ([`Outcome::under_enforcement`]) and
-/// none loaded; not run under enforcement when no round got past both readings of the policy
+/// whether its `policy-before` read enforcement: passed when one loaded; all blocked when every
+/// one of the five known releases was blocked; not run under enforcement when no round got past
+/// both readings of the policy
 /// (a round that passed `policy-before` and then ended in an error may have loaded the driver,
 /// so it does not count as unloaded); incomplete otherwise.
 pub(crate) fn rounds_verdict(rounds: &[(Outcome, bool)]) -> RoundsVerdict {
@@ -103,9 +106,9 @@ pub(crate) fn rounds_verdict(rounds: &[(Outcome, bool)]) -> RoundsVerdict {
     } else if !rounds.iter().any(reached) {
         RoundsVerdict::NotRunUnderEnforcement
     } else if rounds.len() == drv2::archives().len()
-        && rounds.iter().all(|(outcome, _)| outcome.under_enforcement())
+        && rounds.iter().all(|(outcome, _)| *outcome == Outcome::Blocked)
     {
-        RoundsVerdict::NoneLoaded
+        RoundsVerdict::AllBlocked
     } else {
         RoundsVerdict::Incomplete
     }
@@ -139,8 +142,9 @@ pub(crate) struct RoundReport {
     pub(crate) error_code: Option<u32>,
     /// The version the loaded driver reported, as `major.minor`.
     pub(crate) driver_version: Option<String>,
-    /// The new events 3077 that name WinDivert.
-    pub(crate) events_3077: Vec<CiEvent>,
+    /// The new events 3077 that name WinDivert; `null` when they are unknown: the round did not
+    /// take both policy reports, or one of them could not list the Code Integrity events.
+    pub(crate) events_3077: Option<Vec<CiEvent>>,
     /// What the round found: `badwire-vmtests`'s message, or the harness's.
     pub(crate) message: String,
     /// The round's files, relative to the run folder.
@@ -162,7 +166,7 @@ impl RoundReport {
             outcome: Outcome::Error,
             error_code: None,
             driver_version: None,
-            events_3077: Vec::new(),
+            events_3077: None,
             message: String::new(),
             artefacts: Vec::new(),
             duration_s: 0.0,
@@ -182,16 +186,23 @@ impl RoundReport {
                 format!(" (version {})", self.driver_version.as_deref().unwrap_or("unknown"))
             }
             Outcome::Blocked | Outcome::Failed => {
-                let events = match self.events_3077.len() {
-                    0 => String::new(),
-                    1 => String::from(", 1 event 3077"),
-                    n => format!(", {n} events 3077"),
+                let events = match self.events_3077.as_ref().map(Vec::len) {
+                    None | Some(0) => String::new(),
+                    Some(1) => String::from(", 1 event 3077"),
+                    Some(n) => format!(", {n} events 3077"),
                 };
                 match self.error_code {
                     Some(code) => format!(" (error {code}{events})"),
                     None if events.is_empty() => String::new(),
                     None => format!(" ({})", events.trim_start_matches(", ")),
                 }
+            }
+            // policy-before let the round through, so the test's own reading stopped it.
+            Outcome::NotEnforcing if self.policy_mode.as_deref() == Some(drv2::ENFORCEMENT) => {
+                String::from(
+                    " (policy-before read enforcement; the test's own reading of the policy \
+                     stopped it)",
+                )
             }
             Outcome::NotEnforcing => format!(
                 " (policy mode {})",
@@ -227,9 +238,9 @@ pub(crate) struct RoundArchive {
     key: String,
 }
 
-/// The archives of the five rounds, in their order, from `config`: for each known release the
-/// `[windivert.variants]` table named after its archive or, for the archive `[windivert]` names,
-/// that table. Or why there is not one for each.
+/// The archives of the five rounds, in their order, from `config`: for the release badwire ships
+/// the `[windivert]` table, whose archive must be named after it; for each other known release
+/// the `[windivert.variants]` table named after its archive. Or why there is not one for each.
 pub(crate) fn round_archives(config: &Config) -> Result<Vec<RoundArchive>, String> {
     let names = drv2::archives();
     let rule = "T-DRV-2 loads each of the five official WinDivert releases, one per round, so \
@@ -246,21 +257,31 @@ pub(crate) fn round_archives(config: &Config) -> Result<Vec<RoundArchive>, Strin
     let mut missing = Vec::new();
     for name in names {
         let release = drv2::release_name(&name);
-        if let Some(variant) = windivert.variant(&name) {
-            archives.push(RoundArchive {
-                key: format!("windivert.variants.\"{name}\".sha256"),
-                name,
-                release,
-                archive: variant.archive.clone(),
-                sha256: variant.sha256.clone(),
-            });
-        } else if shipped.is_some_and(|stem| stem.eq_ignore_ascii_case(&name)) {
+        if drv2::is_shipped(&name) {
+            // The release badwire ships comes from [windivert] only, the table T-DRV-1 loads,
+            // and a variant table of its name does not stand in for it.
+            if !shipped.is_some_and(|stem| stem.eq_ignore_ascii_case(&name)) {
+                return Err(format!(
+                    "{rule}; the release badwire ships, {name}, comes from [windivert] only, \
+                     whose `archive` is {}: point it at the zipped archive {name}.zip \
+                     ({WINDIVERT_URL}), with its SHA-256",
+                    windivert.archive.display()
+                ));
+            }
             archives.push(RoundArchive {
                 name,
                 release,
                 archive: windivert.archive.clone(),
                 sha256: windivert.sha256.clone(),
                 key: String::from("windivert.sha256"),
+            });
+        } else if let Some(variant) = windivert.variant(&name) {
+            archives.push(RoundArchive {
+                key: format!("windivert.variants.\"{name}\".sha256"),
+                name,
+                release,
+                archive: variant.archive.clone(),
+                sha256: variant.sha256.clone(),
             });
         } else {
             missing.push(format!("[windivert.variants.\"{name}\"]"));
@@ -279,12 +300,16 @@ pub(crate) fn round_archives(config: &Config) -> Result<Vec<RoundArchive>, Strin
 
 /// The Code Integrity events 3077 of `after` that `before` does not list, by record ID, or by
 /// time for an event without one: the blocks logged during the round. The policy report lists
-/// only events that name WinDivert.
-fn new_blocks(before: Option<&Value>, after: Option<&Value>) -> Vec<CiEvent> {
-    let events = |report: Option<&Value>| -> Vec<Value> {
-        report
-            .and_then(|report| report["code_integrity_events"]["events"].as_array().cloned())
-            .unwrap_or_default()
+/// only events that name WinDivert. `None` when they cannot be known: a report is missing, or
+/// its Code Integrity section is not `ok` or holds no list of events. An event with neither a
+/// record ID nor a time cannot be told from an older one, and is not counted.
+fn new_blocks(before: Option<&Value>, after: Option<&Value>) -> Option<Vec<CiEvent>> {
+    let events = |report: Option<&Value>| -> Option<Vec<Value>> {
+        let section = &report?["code_integrity_events"];
+        if section["status"].as_str() != Some("ok") {
+            return None;
+        }
+        section["events"].as_array().cloned()
     };
     let key = |event: &Value| -> Option<String> {
         match (event["record_id"].as_u64(), event["time"].as_str()) {
@@ -293,16 +318,17 @@ fn new_blocks(before: Option<&Value>, after: Option<&Value>) -> Vec<CiEvent> {
             (None, None) => None,
         }
     };
-    let seen: Vec<String> = events(before).iter().filter_map(key).collect();
-    events(after)
+    let seen: Vec<String> = events(before)?.iter().filter_map(key).collect();
+    let new = events(after)?
         .iter()
         .filter(|event| event["id"].as_u64() == Some(3077))
-        .filter(|event| key(event).is_none_or(|key| !seen.contains(&key)))
+        .filter(|event| key(event).is_some_and(|key| !seen.contains(&key)))
         .map(|event| CiEvent {
             record_id: event["record_id"].as_u64(),
             time: event["time"].as_str().map(|time| scrub_short(time, 40)),
         })
-        .collect()
+        .collect();
+    Some(new)
 }
 
 /// The mode of the Windows Driver Policy in a policy report.
@@ -399,11 +425,12 @@ impl Run<'_> {
         let mut round = RoundReport::new(&archive.name, &archive.release);
         let folder = self.dir.join(&self.place);
         if let Err(error) = fs::create_dir_all(&folder) {
-            round.error(format!(
+            let why = format!(
                 "the round's folder {} could not be created ({error}); the VM was not touched \
                  in this round",
                 folder.display()
-            ));
+            );
+            self.fault(archive, &mut round, why);
             return Ok(round);
         }
         self.restore_and_start().map_err(Halt::into_reason)?;
@@ -474,16 +501,6 @@ impl Run<'_> {
             return round.error(halt.into_reason());
         }
         self.classify(plan, archive, round);
-        if round.outcome.under_enforcement()
-            && round.policy_mode_after.as_deref() != Some(drv2::ENFORCEMENT)
-        {
-            self.warnings.push(format!(
-                "T-DRV-2: {}: policy-after read the Windows Driver Policy in mode {}, not \
-                 enforcement, after the round",
-                archive.release,
-                round.policy_mode_after.as_deref().unwrap_or("unreadable")
-            ));
-        }
     }
 
     /// The part of a round that may load the driver: the binaries, the archive and
@@ -593,6 +610,23 @@ impl Run<'_> {
         round.error_code = drv2::open_error(&evidence);
         round.driver_version = drv2::driver_version(&evidence);
         round.message = said.clone();
+        // A load or a block shows something of the enforcing policy only if the policy still
+        // enforced after the round: otherwise the round is an error, which neither passes the
+        // test nor counts towards a block of every release. What it recorded stays.
+        if matches!(outcome, Outcome::Loaded | Outcome::Blocked)
+            && round.policy_mode_after.as_deref() != Some(drv2::ENFORCEMENT)
+        {
+            let after = round.policy_mode_after.as_deref().map_or_else(
+                || String::from("could not read the mode of the Windows Driver Policy"),
+                |mode| format!("read the Windows Driver Policy in mode {mode}"),
+            );
+            return round.error(format!(
+                "policy-after {after}, not enforcement, so the round's {} does not count; \
+                 badwire-vmtests reported {}: {said}",
+                outcome.name(),
+                found.result.name()
+            ));
+        }
         if outcome == Outcome::Loaded && found.result != TestResult::Passed {
             self.warnings.push(format!(
                 "T-DRV-2: {} loaded under enforcement, but its round reported {}: {said}",
@@ -647,29 +681,39 @@ impl Run<'_> {
                      loaded under the enforcing Windows Driver Policy: {lines}"
                 )
             }
-            RoundsVerdict::NoneLoaded => format!(
-                "no official WinDivert release loaded under enforcement: all {total} ran under \
-                 it and none loaded: {lines}; the fallback decision of section 14 is for a \
-                 person, not the harness"
+            RoundsVerdict::AllBlocked => format!(
+                "blocked under enforcement: Windows refused all {total} official WinDivert \
+                 releases under the enforcing Windows Driver Policy: {lines}; the fallback \
+                 decision of section 14 is for a person, not the harness"
             ),
             RoundsVerdict::NotRunUnderEnforcement => format!(
                 "not run under enforcement: in no round did both policy-before and the test read \
                  the Windows Driver Policy in enforcement mode, so no driver was loaded: {lines}"
             ),
             RoundsVerdict::Incomplete => format!(
-                "incomplete: no release loaded under enforcement, and not every release came to \
-                 a load, a block or a failure under it: {lines}"
+                "incomplete: no release loaded under enforcement, and not every release was \
+                 refused by Windows under it: {lines}"
             ),
         };
-        // A pass does not cover the releases that did not run under enforcement.
+        // A pass does not cover the releases that did not run under enforcement, nor those that
+        // got past the gate and then broke, which may have loaded.
         if verdict == RoundsVerdict::Passed {
             for round in rounds.iter().filter(|round| !round.outcome.under_enforcement()) {
-                self.warnings.push(format!(
-                    "T-DRV-2: {} did not run under enforcement ({}): {}",
-                    round.release,
-                    round.outcome.name(),
-                    scrub_short(&round.message, QUOTED * 2)
-                ));
+                let said = scrub_short(&round.message, QUOTED * 2);
+                let gate = round.policy_mode.as_deref() == Some(drv2::ENFORCEMENT);
+                self.warnings.push(if gate && round.outcome == Outcome::Error {
+                    format!(
+                        "T-DRV-2: {} got past policy-before in enforcement mode and then ended \
+                         in an error; it may have loaded the driver: {said}",
+                        round.release
+                    )
+                } else {
+                    format!(
+                        "T-DRV-2: {} did not run under enforcement ({}): {said}",
+                        round.release,
+                        round.outcome.name()
+                    )
+                });
             }
         }
         let artefacts = rounds.iter().flat_map(|round| round.artefacts.clone()).collect();

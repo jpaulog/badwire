@@ -24,7 +24,7 @@
 //! reads the same evidence with the same function and decides the verdict of the test over the
 //! five rounds; a refusal by Windows is a result, never something to retry.
 
-use badwire_divert::windivert::{DriverPins, KNOWN_RELEASES};
+use badwire_divert::windivert::{DEFAULT_PINS, DriverPins, KNOWN_RELEASES};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -51,14 +51,17 @@ pub enum Outcome {
     Loaded,
     /// Under enforcement, Windows refused the open with one of [`BLOCK_CODES`].
     Blocked,
-    /// Under enforcement, the round ended otherwise without a loaded driver: another error of
-    /// the open, a handle without a version, files that did not verify, a library that did not
-    /// load, an open with `WINDIVERT_FLAG_NO_INSTALL` that was not refused.
+    /// Under enforcement, the test's open of the release returned no handle and was not refused
+    /// with one of [`BLOCK_CODES`]: it failed with another error, or the round stopped before it
+    /// (files that did not verify, a library that did not load, an open with
+    /// `WINDIVERT_FLAG_NO_INSTALL` that was not refused, which means that some WinDivert driver
+    /// was already loaded). Not a refusal by Windows, so never part of a no-go verdict.
     Failed,
     /// The Windows Driver Policy was not in enforcement mode, or its mode could not be read:
     /// the driver was not loaded. Neither a pass nor a block.
     NotEnforcing,
-    /// Nothing can be said of the driver: the round broke, or its evidence cannot be read.
+    /// Nothing can be said of the driver: the round broke, its evidence cannot be read or
+    /// contradicts itself, or a handle opened without the release's version.
     Error,
     /// The round was not reached: an earlier round's restore failed.
     NotRun,
@@ -104,6 +107,12 @@ pub fn archives() -> Vec<String> {
     KNOWN_RELEASES.iter().map(archive_name).collect()
 }
 
+/// True when `archive` is the archive name of a release badwire ships ([`DEFAULT_PINS`]): the
+/// harness takes its archive from `[windivert]` only.
+pub fn is_shipped(archive: &str) -> bool {
+    DEFAULT_PINS.iter().any(|pins| archive_name(pins) == archive)
+}
+
 /// The known release whose archive is named `archive`, if there is one. The name must match
 /// exactly, letter case included.
 pub fn known_release(archive: &str) -> Option<&'static DriverPins> {
@@ -116,13 +125,15 @@ pub fn known_release(archive: &str) -> Option<&'static DriverPins> {
 ///
 /// - `enforcement` is missing: the round ended before its gate, [`Outcome::Error`];
 /// - `enforcement.mode` is not `enforcement`, or is null because it could not be read:
-///   [`Outcome::NotEnforcing`];
+///   [`Outcome::NotEnforcing`], unless the evidence also records a verification or an open,
+///   which the gate forbids: then [`Outcome::Error`];
 /// - the open returned a handle and the driver reported version 2.2, as every known release
-///   does: [`Outcome::Loaded`];
+///   does: [`Outcome::Loaded`]; a handle without that version: [`Outcome::Error`], since a
+///   handle that opened is never "not loaded";
 /// - the open failed with one of [`BLOCK_CODES`]: [`Outcome::Blocked`];
 /// - the open failed with error 5: [`Outcome::Error`], since the process was not elevated;
-/// - any other end with a `result` of `failed`, and a handle without a version or with
-///   another version: [`Outcome::Failed`];
+/// - the open failed with another error, or none was made and the `result` is `failed`:
+///   [`Outcome::Failed`];
 /// - anything else, a document of another test or another shape among it: [`Outcome::Error`].
 pub fn outcome(evidence: &Value) -> Outcome {
     if evidence["test"].as_str() != Some(ID) {
@@ -133,18 +144,24 @@ pub fn outcome(evidence: &Value) -> Outcome {
         return Outcome::Error;
     }
     if evidence["enforcement"]["mode"].as_str() != Some(ENFORCEMENT) {
+        // The gate comes before the verification and the open: evidence of either past a gate
+        // that stopped the round contradicts itself.
+        if !evidence["open"].is_null() || !evidence["verification"].is_null() {
+            return Outcome::Error;
+        }
         return Outcome::NotEnforcing;
     }
     let open = &evidence["open"];
     match open["ok"].as_bool() {
         Some(true) => {
             // Every known release reports 2.2: another answer is another driver than the one
-            // the round loaded, or none that can be named.
+            // the round loaded, or none that can be named. A handle opened either way, so the
+            // round is a fault, never a driver that did not load.
             let version = &evidence["version"];
             if version["major"].as_u64() == Some(2) && version["minor"].as_u64() == Some(2) {
                 return Outcome::Loaded;
             }
-            return Outcome::Failed;
+            return Outcome::Error;
         }
         Some(false) => match open["error"]["code"].as_u64() {
             Some(code) if BLOCK_CODES.iter().any(|block| u64::from(*block) == code) => {
@@ -206,19 +223,31 @@ mod tests {
         // A cleanup that failed afterwards does not undo the load.
         let loaded = evidence(json!("enforcement"), opened(), version.clone(), "failed");
         assert_eq!(outcome(&loaded), Outcome::Loaded);
-        // A handle without a version is no proof of a loaded driver of that release.
+        // A handle without a version is no proof of a loaded driver of that release, and a
+        // handle that opened is never "not loaded": a fault of the round.
         let half = evidence(json!("enforcement"), opened(), json!({ "major": 2 }), "failed");
-        assert_eq!(outcome(&half), Outcome::Failed);
+        assert_eq!(outcome(&half), Outcome::Error);
         assert_eq!(driver_version(&half), None);
-        // Another version is another driver than the release's.
+        // Another version is another driver than the release's: a fault too.
         let other =
             evidence(json!("enforcement"), opened(), json!({ "major": 2, "minor": 1 }), "failed");
-        assert_eq!(outcome(&other), Outcome::Failed);
+        assert_eq!(outcome(&other), Outcome::Error);
         assert_eq!(driver_version(&other).as_deref(), Some("2.1"));
-        // Whatever the evidence says of the open, a mode other than enforcement is not a load.
+        let none = evidence(json!("enforcement"), opened(), Value::Null, "failed");
+        assert_eq!(outcome(&none), Outcome::Error);
+        // A mode other than enforcement stopped the round before anything was verified,
+        // loaded or opened. Evidence that says otherwise contradicts itself: a fault.
         for mode in [json!("evaluation"), json!("none"), json!("unknown"), Value::Null] {
-            let not = evidence(mode.clone(), opened(), version.clone(), "passed");
-            assert_eq!(outcome(&not), Outcome::NotEnforcing, "{mode}");
+            let gated = evidence(mode.clone(), Value::Null, Value::Null, "error");
+            assert_eq!(outcome(&gated), Outcome::NotEnforcing, "{mode}");
+            let opened = evidence(mode.clone(), opened(), version.clone(), "passed");
+            assert_eq!(outcome(&opened), Outcome::Error, "{mode}");
+            let refused = evidence(mode.clone(), refused(1275), Value::Null, "failed");
+            assert_eq!(outcome(&refused), Outcome::Error, "{mode}");
+            let mut verified = gated.clone();
+            verified["verification"] =
+                json!({ "passed": true, "release": "WinDivert 2.2.2-A x64" });
+            assert_eq!(outcome(&verified), Outcome::Error, "{mode}");
         }
         // A round that ended before the gate read nothing of the policy: an error, not a
         // finding about the mode.
@@ -295,6 +324,9 @@ mod tests {
             assert_eq!(known_release(name), Some(pins));
         }
         assert_eq!(names.len(), KNOWN_RELEASES.len());
+        // badwire ships 2.2.2-A alone.
+        let shipped: Vec<&str> = names.iter().copied().filter(|name| is_shipped(name)).collect();
+        assert_eq!(shipped, ["WinDivert-2.2.2-A"]);
         assert_eq!(archives(), names);
         for pins in KNOWN_RELEASES {
             assert_eq!(known_release(&archive_name(pins)), Some(pins));
