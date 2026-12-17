@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Runs of T-DRV-2 (`vm-test --filter T-DRV-2`): one round per official WinDivert release, each
+//! from its own restore, gated on the Windows Driver Policy being in enforcement mode. As in the
+//! rest of these tests, the runner and the host are fakes: no archive is read or unpacked, no
+//! policy is read, and no VM is touched.
+
+use badwire_vmtests::drv2::Outcome;
+
+use super::*;
+
+/// The archives of the five official releases, in the order of `KNOWN_RELEASES`.
+const NAMES: [&str; 5] = [
+    "WinDivert-2.2.2-A",
+    "WinDivert-2.2.1-A",
+    "WinDivert-2.2.0-A",
+    "WinDivert-2.2.0-B",
+    "WinDivert-2.2.0-C",
+];
+
+/// The release names `badwire-divert` gives them.
+const RELEASES: [&str; 5] = [
+    "WinDivert 2.2.2-A x64",
+    "WinDivert 2.2.1-A x64",
+    "WinDivert 2.2.0-A x64",
+    "WinDivert 2.2.0-B x64",
+    "WinDivert 2.2.0-C x64",
+];
+
+/// Their SHA-256 pins, as `xtask.toml` holds them.
+const PINS: [&str; 5] = [
+    PIN,
+    "cf78031e9de3948e65a7d1ef197dbc3c9d4d67c5ac6a220f3b8a1c540b5e5dfd",
+    "2a7630aac0914746fbc565ac862fa096e3e54233883ac52d17c83107496b7a7f",
+    "9314cc87a362476e71f0818399fea57d05fd75ab33019962ed909cc5919a234c",
+    "bb66d1a8fa068c91fd9ec0710288da882464552e211fa8f903c8f0185880f915",
+];
+
+/// The fake runner's queues of each round, by the archive's name in the script.
+const ARCHIVE_QUEUES: [&str; 5] = ["archive-0", "archive-1", "archive-2", "archive-3", "archive-4"];
+const PAYLOAD_QUEUES: [&str; 5] = ["payload-0", "payload-1", "payload-2", "payload-3", "payload-4"];
+const COLLECT_QUEUES: [&str; 5] = ["collect-0", "collect-1", "collect-2", "collect-3", "collect-4"];
+
+/// The steps of a round that ran under enforcement, and of one the gate stopped.
+const ENFORCING_ROUND: [&str; 10] = [
+    "restore",
+    "start",
+    "wait",
+    "clock",
+    "policy-before",
+    "copy",
+    "payload",
+    "run",
+    "policy-after",
+    "collect",
+];
+const GATED_ROUND: [&str; 5] = ["restore", "start", "wait", "clock", "policy-before"];
+
+/// `xtask.toml` with the shipped archive and the four others.
+fn rounds_config() -> Config {
+    let mut config = driver_config();
+    config.windivert.as_mut().unwrap().variants = NAMES[1..]
+        .iter()
+        .zip(&PINS[1..])
+        .map(|(name, pin)| VariantConfig {
+            name: (*name).to_owned(),
+            archive: PathBuf::from(format!("spikes/driver-probe/variants/{name}.zip")),
+            sha256: (*pin).to_owned(),
+        })
+        .collect();
+    config
+}
+
+fn rounds_plan() -> Plan {
+    Plan {
+        suite: None,
+        filter: Some(String::from("T-DRV-2")),
+        variant: None,
+        selection: catalog::select(None, Some("T-DRV-2")).unwrap(),
+    }
+}
+
+fn x64(name: &str) -> String {
+    format!("C:\\badwire-test\\windivert\\unpacked\\{name}\\x64")
+}
+
+/// The folder of the round of `name` in the run folder.
+fn round_dir(bench: &Bench, name: &str) -> PathBuf {
+    bench.dir.join("T-DRV-2").join(name)
+}
+
+/// A policy report in `mode` that lists `events`, the Code Integrity events that name
+/// WinDivert.
+fn policy_with(mode: &str, events: Value) -> Answer {
+    Answer::Json(json!(
+        json!({ "schema_version": 1, "script": "policy-report.ps1", "incomplete_sections": [],
+            "driver_policy": { "status": "ok", "mode": mode },
+            "code_integrity_events": { "status": "ok", "events": events } })
+        .to_string()
+    ))
+}
+
+/// A 3077 event that names WinDivert, with the record ID `record`.
+fn blocked_event(record: u64) -> Value {
+    json!({ "id": 3077, "meaning": "blocked (enforced policy)", "time": "2026-12-14T15:10:00.000Z",
+        "record_id": record, "data": { "File Name": "\\Device\\HarddiskVolume3\\x64\\WinDivert64.sys" } })
+}
+
+/// `T-DRV-2/evidence.json` of a round for `release` whose open did `open`.
+fn evidence(release: &str, mode: &str, open: Value, version: Value, result: &str) -> String {
+    json!({ "schema_version": 2, "test": "T-DRV-2", "release_asked": release,
+        "enforcement": { "mode": mode }, "variant": false, "complete": true,
+        "verification": { "passed": true, "release": release },
+        "open": open, "version": version, "result": result })
+    .to_string()
+}
+
+/// The evidence of a round whose driver loaded and reported 2.2.
+fn loaded(release: &str) -> String {
+    evidence(
+        release,
+        "enforcement",
+        json!({ "ok": true, "error": null }),
+        json!({ "major": 2, "minor": 2 }),
+        "passed",
+    )
+}
+
+/// The evidence of a round whose open Windows refused with `code`.
+fn refused(release: &str, code: u32) -> String {
+    evidence(
+        release,
+        "enforcement",
+        json!({ "ok": false, "error": { "code": code } }),
+        Value::Null,
+        "failed",
+    )
+}
+
+/// `results.json` as `badwire-vmtests --filter T-DRV-2 --release <name>` writes it.
+fn round_results(result: &str, message: &str) -> String {
+    json!({ "schema_version": 1, "suite": null, "filter": "T-DRV-2", "elevated": true,
+        "tests": [{ "id": "T-DRV-2", "result": result, "duration_s": 2.5, "message": message,
+            "artefacts": ["T-DRV-2/evidence.json"] }] })
+    .to_string()
+}
+
+/// What the guest of each round holds for the collection: `results.json` and the evidence.
+type Guest = (String, String);
+
+fn loaded_guest(index: usize) -> Guest {
+    let message = format!("{}: loaded: the driver loaded", RELEASES[index]);
+    (round_results("passed", &message), loaded(RELEASES[index]))
+}
+
+fn blocked_guest(index: usize, code: u32) -> Guest {
+    let message = format!("{}: blocked: WinDivertOpen failed: {code}", RELEASES[index]);
+    (round_results("failed", &message), refused(RELEASES[index], code))
+}
+
+/// A bench whose host holds the five archives, whose VM reads the policy as `policies` says,
+/// one answer per report in order, and whose guest holds `guests[i]` after round `i`.
+fn rounds_bench(policies: Vec<Answer>, guests: [Guest; 5]) -> Bench {
+    let bench = driver_bench();
+    bench.runner.files.borrow_mut().clear();
+    for index in 0..5 {
+        let name = NAMES[index];
+        bench.runner.route("archive", name, ARCHIVE_QUEUES[index]);
+        bench.runner.route("payload", name, PAYLOAD_QUEUES[index]);
+        bench.runner.route("collect", name, COLLECT_QUEUES[index]);
+        bench.runner.json(
+            ARCHIVE_QUEUES[index],
+            json!({ "exists": true, "sha256": PINS[index].to_uppercase(), "length": 405_000 + index }),
+        );
+        bench.runner.json(
+            PAYLOAD_QUEUES[index],
+            json!({ "host_sha256": PINS[index], "guest_sha256": PINS[index].to_uppercase(),
+                "unpacked": true, "x64": [x64(name)], "placed": [] }),
+        );
+        bench.runner.json(
+            COLLECT_QUEUES[index],
+            json!({ "events": 3, "files": ["results.json", "T-DRV-2\\evidence.json"] }),
+        );
+        let (results, evidence) = &guests[index];
+        let vm = round_dir(&bench, name).join("vm");
+        bench.runner.writes(COLLECT_QUEUES[index], vm.join("results.json"), results.clone());
+        bench.runner.writes(
+            COLLECT_QUEUES[index],
+            vm.join("T-DRV-2").join("evidence.json"),
+            evidence.clone(),
+        );
+    }
+    bench.runner.set("policy", policies);
+    bench
+}
+
+/// Five rounds under enforcement, each with no event before and `after[i]` after.
+fn enforcing(after: [Value; 5]) -> Vec<Answer> {
+    after
+        .into_iter()
+        .flat_map(|events| {
+            [policy_with("enforcement", json!([])), policy_with("enforcement", events)]
+        })
+        .collect()
+}
+
+fn run_rounds(bench: &Bench) -> Summary {
+    run(&bench.runner, &bench.host, &rounds_config(), &rounds_plan(), &bench.dir, false, None)
+}
+
+fn t_drv_2(summary: &Summary) -> &TestReport {
+    summary.tests.iter().find(|test| test.id == "T-DRV-2").unwrap()
+}
+
+fn rounds(summary: &Summary) -> &DriverPolicyRun {
+    summary.t_drv_2.as_ref().expect("a T-DRV-2 run has t_drv_2")
+}
+
+/// The steps of the round of `name`, by name.
+fn round_steps<'a>(summary: &'a Summary, name: &str) -> Vec<&'a str> {
+    summary
+        .steps
+        .iter()
+        .filter(|step| step.variant.as_deref() == Some(name))
+        .map(|step| step.name)
+        .collect()
+}
+
+/// The `launch` scripts that started `badwire-vmtests`, in order.
+fn tests_launches(bench: &Bench) -> Vec<String> {
+    let calls = bench.runner.calls.borrow();
+    calls
+        .iter()
+        .filter(|s| s.name == "launch" && s.body.contains("badwire-vmtests.exe"))
+        .map(|s| s.body.clone())
+        .collect()
+}
+
+#[test]
+fn t_drv_2_restores_before_each_release_and_once_more_at_the_end() {
+    let guests = [0, 1, 2, 3, 4].map(loaded_guest);
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let mut summary = run_rounds(&bench);
+    assert!(summary.passed(), "{summary:#?}");
+
+    // The run's own steps, then each round from its own restore, then the final restore.
+    let run_level: Vec<&str> =
+        summary.steps.iter().filter(|step| step.variant.is_none()).map(|step| step.name).collect();
+    assert_eq!(run_level, ["check", "archive", "build", "final-restore", "final-start"]);
+    for name in NAMES {
+        assert_eq!(round_steps(&summary, name), ENFORCING_ROUND, "{name}");
+    }
+    // The rounds come in the order of the known releases, one after the other.
+    let order: Vec<&str> =
+        summary.steps.iter().filter_map(|step| step.variant.as_deref()).collect();
+    let mut seen: Vec<&str> = order.clone();
+    seen.dedup();
+    assert_eq!(seen, NAMES);
+    assert_eq!(bench.runner.count("restore"), 6);
+    assert_eq!(bench.runner.count("start"), 6);
+    assert_eq!(bench.runner.names().last(), Some(&"start"));
+
+    // Every archive is hashed before the build, which comes before the first restore.
+    let names = bench.runner.names();
+    let first_restore = names.iter().position(|name| *name == "restore").unwrap();
+    for queue in ARCHIVE_QUEUES {
+        assert_eq!(bench.runner.count_from(queue), 1, "{queue}");
+    }
+    assert!(names[..first_restore].iter().filter(|name| **name == "archive").count() == 5);
+    assert!(bench.host.built.get());
+
+    // Each round copies its own archive with its own pin, places nothing next to badwire.exe,
+    // and starts badwire-vmtests for T-DRV-2 alone with that release and no doctor.
+    for (index, name) in NAMES.iter().enumerate() {
+        assert_eq!(bench.runner.count_from(PAYLOAD_QUEUES[index]), 1, "{name}");
+        assert_eq!(bench.runner.count_from(COLLECT_QUEUES[index]), 1, "{name}");
+    }
+    let launches = tests_launches(&bench);
+    assert_eq!(launches.len(), 5);
+    for (launch, name) in launches.iter().zip(NAMES) {
+        assert!(launch.contains("--filter T-DRV-2 --out"), "{launch}");
+        assert!(
+            launch.contains(&format!(
+                "--vm-id {VM_ID} --windivert {} --release {name} 1>",
+                x64(name)
+            )),
+            "{launch}"
+        );
+        assert!(!launch.contains("--badwire"), "{launch}");
+        assert!(!launch.contains("--variant"), "{launch}");
+    }
+    assert!(doctor_launches(&bench).is_empty());
+    assert_eq!(bench.runner.count_from("doctor-read"), 0);
+
+    // The verdict, and each round's evidence.
+    let test = t_drv_2(&summary);
+    assert_eq!(test.result, TestResult::Passed);
+    let message = test.message.as_deref().unwrap();
+    assert!(message.starts_with("loaded under enforcement: 5 of 5 "), "{message}");
+    let run = rounds(&summary);
+    assert_eq!(run.verdict, RoundsVerdict::Passed);
+    assert_eq!(run.rounds.len(), 5);
+    for (index, round) in run.rounds.iter().enumerate() {
+        assert_eq!(round.variant, NAMES[index]);
+        assert_eq!(round.release, RELEASES[index]);
+        assert_eq!(round.outcome, Outcome::Loaded);
+        assert_eq!(round.policy_mode.as_deref(), Some("enforcement"));
+        assert_eq!(round.policy_mode_after.as_deref(), Some("enforcement"));
+        assert_eq!(round.driver_version.as_deref(), Some("2.2"));
+        assert_eq!(round.error_code, None);
+        let folder = format!("T-DRV-2/{}", NAMES[index]);
+        for file in ["policy-before.json", "policy-after.json", "vm/T-DRV-2/evidence.json"] {
+            let path = format!("{folder}/{file}");
+            assert!(round.artefacts.contains(&path), "{path}: {:?}", round.artefacts);
+            assert!(test.artefacts.contains(&path), "{path}");
+            assert!(bench.dir.join(&path).is_file(), "{path}");
+        }
+    }
+    // Nothing is written where a run of another test keeps its files.
+    assert!(!bench.dir.join("vm").exists());
+    assert!(!bench.dir.join("policy-before.json").exists());
+
+    // summary.json holds the rounds after the tests, and each round's steps name the round.
+    let _ = finish(&bench.host, &bench.root, &bench.dir, &mut summary);
+    let text = fs::read_to_string(bench.dir.join("summary.json")).unwrap();
+    let written: Value = serde_json::from_str(&text).unwrap();
+    // The keys at the top level, in the order of the file: `t_drv_2` comes right after `tests`.
+    let at = |key: &str| text.find(&format!("\n  \"{key}\": ")).unwrap();
+    assert!(at("tests") < at("t_drv_2") && at("t_drv_2") < at("artefacts"));
+    assert_eq!(written["t_drv_2"]["verdict"], "passed");
+    assert_eq!(written["t_drv_2"]["rounds"][1]["variant"], NAMES[1]);
+    assert_eq!(written["t_drv_2"]["rounds"][1]["outcome"], "loaded");
+    assert_eq!(written["t_drv_2"]["rounds"][1]["driver_version"], "2.2");
+    let steps = written["steps"].as_array().unwrap();
+    assert!(steps[0].get("variant").is_none(), "a run's own step has no variant key");
+    assert!(steps.iter().any(|step| step["variant"] == NAMES[4] && step["name"] == "run"));
+}
+
+#[test]
+fn outside_enforcement_no_round_loads_and_the_run_says_why() {
+    for (case, policy) in [
+        ("evaluation", policy_with("evaluation", json!([]))),
+        ("not_available", policy_with("not_available", json!([]))),
+        ("unknown", policy_with("unknown", json!([]))),
+        ("not JSON", Answer::Json(json!("CiTool failed"))),
+        ("no answer", Answer::Throw("The policy report could not run.")),
+    ] {
+        let guests = [0, 1, 2, 3, 4].map(loaded_guest);
+        let bench = rounds_bench(vec![policy], guests);
+        let summary = run_rounds(&bench);
+        assert!(!summary.passed(), "{case}");
+
+        // Each round is read from its own restore, and the gate stops it: nothing is copied,
+        // nothing is started, and nothing is collected.
+        for name in NAMES {
+            assert_eq!(round_steps(&summary, name), GATED_ROUND, "{case} {name}");
+        }
+        assert_eq!(bench.runner.count("restore"), 6, "{case}");
+        assert_eq!(bench.runner.count("prepare"), 0, "{case}");
+        assert_eq!(bench.runner.count("payload"), 0, "{case}");
+        assert_eq!(bench.runner.count("launch"), 0, "{case}");
+        assert_eq!(bench.runner.count("collect"), 0, "{case}");
+        assert_eq!(bench.runner.count("archive"), 5, "the archives are still checked first");
+
+        // Not a pass, not a block, not "not implemented": its own words, in the test, in the
+        // verdict and in every round.
+        let test = t_drv_2(&summary);
+        assert_eq!(test.result, TestResult::Error, "{case}");
+        let message = test.message.as_deref().unwrap();
+        assert!(
+            message.starts_with(
+                "not run under enforcement: no round found the Windows Driver Policy in \
+                 enforcement mode, so no driver was loaded"
+            ),
+            "{case}: {message}"
+        );
+        assert!(!message.contains("not implemented"), "{message}");
+        let run = rounds(&summary);
+        assert_eq!(run.verdict, RoundsVerdict::NotRunUnderEnforcement, "{case}");
+        for round in &run.rounds {
+            assert_eq!(round.outcome, Outcome::NotEnforcing, "{case}");
+            assert!(round.message.starts_with("not run under enforcement: "), "{}", round.message);
+            assert_eq!(round.driver_version, None);
+            assert_eq!(round.error_code, None);
+            assert_eq!(round.policy_mode_after, None);
+        }
+        let mode = run.rounds[0].policy_mode.as_deref();
+        match case {
+            "evaluation" | "not_available" | "unknown" => assert_eq!(mode, Some(case)),
+            _ => assert_eq!(mode, None, "{case}: an unreadable mode is no mode"),
+        }
+        // The VM ends as it began.
+        assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+        let written = serde_json::to_value(&summary).unwrap();
+        assert_eq!(written["t_drv_2"]["verdict"], "not_run_under_enforcement");
+        assert_eq!(written["t_drv_2"]["rounds"][0]["outcome"], "not_enforcing");
+    }
+}
+
+#[test]
+fn each_round_is_gated_on_its_own_restore() {
+    // The first round finds the policy in evaluation mode, the others in enforcement.
+    let mut policies = vec![policy_with("evaluation", json!([]))];
+    for _ in 1..5 {
+        policies.push(policy_with("enforcement", json!([])));
+        policies.push(policy_with("enforcement", json!([])));
+    }
+    let bench = rounds_bench(policies, [0, 1, 2, 3, 4].map(loaded_guest));
+    let summary = run_rounds(&bench);
+    assert_eq!(round_steps(&summary, NAMES[0]), GATED_ROUND);
+    for name in &NAMES[1..] {
+        assert_eq!(round_steps(&summary, name), ENFORCING_ROUND, "{name}");
+    }
+    assert_eq!(bench.runner.count_from(PAYLOAD_QUEUES[0]), 0);
+    assert_eq!(tests_launches(&bench).len(), 4);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[0].outcome, Outcome::NotEnforcing);
+    assert!(run.rounds[1..].iter().all(|round| round.outcome == Outcome::Loaded));
+    // A release that loaded under enforcement passes the test; the round that did not run is
+    // named in a warning, so the pass is not read as covering all five.
+    assert_eq!(run.verdict, RoundsVerdict::Passed);
+    assert!(summary.passed(), "{:?}", summary.reason);
+    let message = t_drv_2(&summary).message.as_deref().unwrap();
+    assert!(message.starts_with("loaded under enforcement: 4 of 5 "), "{message}");
+    assert!(message.contains("WinDivert 2.2.2-A x64: not_enforcing"), "{message}");
+    assert!(
+        summary.warnings.iter().any(|warning| warning.starts_with(
+            "T-DRV-2: WinDivert 2.2.2-A x64 did not run under enforcement (not_enforcing)"
+        )),
+        "{:?}",
+        summary.warnings
+    );
+}
+
+#[test]
+fn every_release_blocked_under_enforcement_fails_the_test_with_each_block_recorded() {
+    let codes = [1275, 577, 4551, 4552, 4553];
+    let guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, codes[index]));
+    // Each policy-after lists one new 3077 event, and repeats an older one that policy-before
+    // listed too, which is not the round's.
+    let old = blocked_event(7);
+    let mut policies = Vec::new();
+    for index in 0..5 {
+        policies.push(policy_with("enforcement", json!([old])));
+        policies.push(policy_with("enforcement", json!([old, blocked_event(100 + index)])));
+    }
+    let bench = rounds_bench(policies, guests);
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    let run = rounds(&summary);
+    assert_eq!(run.verdict, RoundsVerdict::NoneLoaded);
+    for (index, round) in run.rounds.iter().enumerate() {
+        assert_eq!(round.outcome, Outcome::Blocked, "{}", round.variant);
+        assert_eq!(round.error_code, Some(codes[index]));
+        assert_eq!(round.driver_version, None);
+        assert_eq!(round.events_3077.len(), 1, "{:?}", round.events_3077);
+        assert_eq!(round.events_3077[0].record_id, Some(100 + index as u64));
+        assert!(round.message.starts_with(&format!("{}: blocked: ", RELEASES[index])));
+    }
+    let test = t_drv_2(&summary);
+    assert_eq!(test.result, TestResult::Failed);
+    let message = test.message.as_deref().unwrap();
+    assert!(
+        message.starts_with(
+            "no official WinDivert release loaded under enforcement: all 5 ran under it and \
+             none loaded: "
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("WinDivert 2.2.1-A x64: blocked (error 577, 1 event 3077)"),
+        "{message}"
+    );
+    // Which fallback follows is not the harness's to say.
+    assert!(
+        message.ends_with("the fallback decision of section 14 is for a person, not the harness"),
+        "{message}"
+    );
+    // A refusal is a result: no round is tried twice.
+    assert_eq!(tests_launches(&bench).len(), 5);
+    assert_eq!(bench.runner.count("restore"), 6);
+}
+
+#[test]
+fn rounds_that_neither_loaded_nor_all_ran_under_enforcement_are_incomplete() {
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    // The fifth round's guest left a document of another test.
+    guests[4].1 = loaded("WinDivert 2.2.2-A x64");
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[4].outcome, Outcome::Error);
+    assert!(run.rounds[4].message.contains("WinDivert 2.2.2-A x64"), "{}", run.rounds[4].message);
+    assert_eq!(run.verdict, RoundsVerdict::Incomplete);
+    let test = t_drv_2(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().starts_with("incomplete: "), "{:?}", test.message);
+}
+
+#[test]
+fn the_verdict_over_the_rounds() {
+    use Outcome::{Blocked, Error, Failed, Loaded, NotEnforcing, NotRun};
+    for (outcomes, verdict) in [
+        (vec![Loaded, Blocked, Blocked, Blocked, Blocked], RoundsVerdict::Passed),
+        (vec![NotEnforcing, NotRun, Error, Failed, Loaded], RoundsVerdict::Passed),
+        (vec![Blocked, Blocked, Blocked, Blocked, Blocked], RoundsVerdict::NoneLoaded),
+        (vec![Blocked, Failed, Blocked, Failed, Blocked], RoundsVerdict::NoneLoaded),
+        (vec![NotEnforcing; 5], RoundsVerdict::NotRunUnderEnforcement),
+        (
+            vec![NotEnforcing, Error, NotRun, NotEnforcing, Error],
+            RoundsVerdict::NotRunUnderEnforcement,
+        ),
+        (vec![Blocked, Blocked, Blocked, Blocked, NotEnforcing], RoundsVerdict::Incomplete),
+        (vec![Blocked, Error, Blocked, Blocked, Blocked], RoundsVerdict::Incomplete),
+        // Fewer rounds than releases never make a full set.
+        (vec![Blocked, Blocked, Blocked, Blocked], RoundsVerdict::Incomplete),
+        (vec![], RoundsVerdict::NotRunUnderEnforcement),
+    ] {
+        assert_eq!(rounds_verdict(&outcomes), verdict, "{outcomes:?}");
+    }
+    assert_eq!(RoundsVerdict::Passed.result(), TestResult::Passed);
+    assert_eq!(RoundsVerdict::NoneLoaded.result(), TestResult::Failed);
+    assert_eq!(RoundsVerdict::NotRunUnderEnforcement.result(), TestResult::Error);
+    assert_eq!(RoundsVerdict::Incomplete.result(), TestResult::Error);
+}
+
+#[test]
+fn a_round_that_loaded_but_did_not_clean_up_stays_loaded_with_a_warning() {
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    let release = RELEASES[2];
+    let message = format!("{release}: loaded: the service WinDivert was not removed");
+    let evidence = evidence(
+        release,
+        "enforcement",
+        json!({ "ok": true, "error": null }),
+        json!({ "major": 2, "minor": 2 }),
+        "failed",
+    );
+    guests[2] = (round_results("failed", &message), evidence);
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[2].outcome, Outcome::Loaded);
+    assert_eq!(run.verdict, RoundsVerdict::Passed);
+    assert_eq!(t_drv_2(&summary).result, TestResult::Passed);
+    assert!(
+        summary.warnings.iter().any(|warning| warning.starts_with(&format!(
+            "T-DRV-2: {release} loaded under enforcement, but its round reported failed: "
+        ))),
+        "{:?}",
+        summary.warnings
+    );
+}
+
+#[test]
+fn evidence_that_does_not_match_the_round_is_an_error() {
+    let mut guests = [0, 1, 2, 3, 4].map(loaded_guest);
+    // The round of 2.2.1-A holds the evidence of another release, and the round of 2.2.0-A
+    // a result that contradicts its evidence.
+    guests[1].1 = loaded(RELEASES[3]);
+    guests[2].1 = refused(RELEASES[2], 1275);
+    // The round of 2.2.0-B wrote no evidence at all.
+    guests[3].1 = String::from("not JSON");
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[0].outcome, Outcome::Loaded);
+    for round in &run.rounds[1..4] {
+        assert_eq!(round.outcome, Outcome::Error, "{}", round.message);
+    }
+    assert!(run.rounds[1].message.contains(RELEASES[3]), "{}", run.rounds[1].message);
+    assert!(run.rounds[2].message.contains("reported passed"), "{}", run.rounds[2].message);
+    assert!(run.rounds[3].message.contains("evidence.json"), "{}", run.rounds[3].message);
+    assert_eq!(run.rounds[4].outcome, Outcome::Loaded);
+}
+
+#[test]
+fn a_round_whose_results_cannot_be_taken_is_an_error_and_fails_the_run() {
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    // The guest of the second round says it did not run elevated: its block says nothing.
+    guests[1].0 = guests[1].0.replace("\"elevated\":true", "\"elevated\":false");
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[1].outcome, Outcome::Error);
+    assert!(run.rounds[1].message.contains("without elevation"), "{}", run.rounds[1].message);
+    assert_eq!(run.verdict, RoundsVerdict::Incomplete);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with("WinDivert-2.2.1-A: badwire-vmtests ran without elevation"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_round_whose_vm_stops_answering_does_not_stop_the_next() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    // The second round's badwire-vmtests: started, then the VM gives no answer.
+    let timeout = Answer::Error(RunError::TimedOut { after: Duration::from_secs(120) });
+    let done = Answer::Json(json!({ "alive": false, "exit_code": "0 \r\n" }));
+    bench.runner.set("poll", vec![done.clone(), timeout, done]);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[0].outcome, Outcome::Loaded);
+    assert_eq!(run.rounds[1].outcome, Outcome::Error);
+    assert!(run.rounds[1].message.contains("stopped answering"), "{}", run.rounds[1].message);
+    // Nothing is read from a VM that does not answer; the next round restores it.
+    assert_eq!(bench.runner.count_from(COLLECT_QUEUES[1]), 0);
+    assert!(!round_steps(&summary, NAMES[1]).contains(&"policy-after"));
+    assert!(run.rounds[2..].iter().all(|round| round.outcome == Outcome::Loaded));
+    assert_eq!(bench.runner.count("restore"), 6);
+    assert_eq!(run.verdict, RoundsVerdict::Passed);
+}
+
+#[test]
+fn a_restore_that_fails_ends_the_rounds_and_the_rest_are_not_run() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let restored = Answer::Json(json!({ "state_before": "Running", "turned_off": true,
+        "state": "Saved", "automatic_checkpoints": false }));
+    bench.runner.set(
+        "restore",
+        vec![
+            restored.clone(),
+            restored.clone(),
+            Answer::Throw("The checkpoint is gone."),
+            restored,
+        ],
+    );
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[0].outcome, Outcome::Loaded);
+    assert_eq!(run.rounds[1].outcome, Outcome::Loaded);
+    for round in &run.rounds[2..] {
+        assert_eq!(round.outcome, Outcome::NotRun, "{}", round.variant);
+        assert!(round.message.contains("The checkpoint is gone."), "{}", round.message);
+    }
+    assert_eq!(tests_launches(&bench).len(), 2);
+    // The run says why, and the VM is still restored once more.
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.contains("The checkpoint is gone."), "{reason}");
+    assert_eq!(step(&summary, "final-restore").result, StepResult::Ok);
+    assert_eq!(bench.runner.count("restore"), 4);
+}
+
+/// Only the setup checks and the archives' hashes ran, and the run says nothing was changed.
+fn assert_rounds_refused(bench: &Bench, summary: &Summary) {
+    assert!(!summary.passed());
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.ends_with("nothing was changed"), "{reason}");
+    for name in bench.runner.names() {
+        assert!(CHECK_SCRIPTS.contains(&name) || name == "archive", "{name} ran");
+    }
+    assert!(!bench.host.built.get(), "nothing is built without the archives");
+    assert_eq!(names(summary), ["check", "archive"]);
+    assert_eq!(step(summary, "archive").result, StepResult::Failed);
+    let test = t_drv_2(summary);
+    assert_eq!(test.result, TestResult::Error);
+    assert!(test.message.as_deref().unwrap().starts_with("not run: "), "{:?}", test.message);
+}
+
+#[test]
+fn a_t_drv_2_run_without_every_archive_is_refused_before_the_vm_is_touched() {
+    // An archive that xtask.toml does not name.
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let mut short = rounds_config();
+    short.windivert.as_mut().unwrap().variants.retain(|variant| variant.name != NAMES[3]);
+    let summary = run(&bench.runner, &bench.host, &short, &rounds_plan(), &bench.dir, false, None);
+    assert_rounds_refused(&bench, &summary);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("T-DRV-2 loads each of the five official WinDivert releases"),
+        "{reason}"
+    );
+    assert!(reason.contains("[windivert.variants.\"WinDivert-2.2.0-B\"]"), "{reason}");
+    assert!(reason.ends_with("; nothing was changed"), "{reason}");
+    assert!(rounds(&summary).rounds.iter().all(|round| round.outcome == Outcome::NotRun));
+
+    // An archive with another hash.
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    bench.runner.json(ARCHIVE_QUEUES[2], json!({ "exists": true, "sha256": "AB", "length": 9 }));
+    let summary = run_rounds(&bench);
+    assert_rounds_refused(&bench, &summary);
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.contains("WinDivert-2.2.0-A.zip"), "{reason}");
+    assert!(reason.contains("has the SHA-256 ab, not the pinned one"), "{reason}");
+
+    // An archive that is missing.
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    bench.runner.json(ARCHIVE_QUEUES[4], json!({ "exists": false, "sha256": "", "length": 0 }));
+    let summary = run_rounds(&bench);
+    assert_rounds_refused(&bench, &summary);
+    assert!(summary.reason.as_deref().unwrap().contains("WinDivert-2.2.0-C.zip"));
+
+    // No [windivert] table at all.
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let summary =
+        run(&bench.runner, &bench.host, &config(), &rounds_plan(), &bench.dir, false, None);
+    assert_rounds_refused(&bench, &summary);
+}
+
+#[test]
+fn t_drv_2_runs_only_in_a_run_of_its_own() {
+    // The plan of a run of T-DRV-2 alone, with or without the full suite.
+    assert!(rounds_plan().t_drv_2_alone());
+    let mut with_suite = rounds_plan();
+    with_suite.suite = Some(Suite::Full);
+    assert!(with_suite.t_drv_2_alone());
+    let mut prefix = rounds_plan();
+    prefix.filter = Some(String::from("T-DRV"));
+    prefix.selection = catalog::select(None, Some("T-DRV")).unwrap();
+    assert!(!prefix.t_drv_2_alone());
+    assert!(!full_plan().t_drv_2_alone());
+
+    // In the full suite, T-DRV-2 is an error that says how to run it, and nothing loads for
+    // it: the guest gets no release, and the harness reads no round.
+    let bench = driver_bench();
+    collects(
+        &bench,
+        guest_document(
+            json!(true),
+            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "passed"), ("T-DRV-2", "error")],
+        ),
+    );
+    let summary =
+        run(&bench.runner, &bench.host, &driver_config(), &full_plan(), &bench.dir, false, None);
+    assert!(!summary.passed());
+    assert_eq!(summary.reason, None, "only the test fails");
+    let test = t_drv_2(&summary);
+    assert_eq!(test.result, TestResult::Error);
+    let message = test.message.as_deref().unwrap();
+    assert!(
+        message.starts_with(
+            "not run: T-DRV-2 runs only in a run of its own (cargo xtask vm-test --filter \
+             T-DRV-2)"
+        ),
+        "{message}"
+    );
+    assert_eq!(summary.t_drv_2, None);
+    assert!(summary.steps.iter().all(|step| step.variant.is_none()));
+    assert!(!tests_launch(&bench).contains("--release"));
+    assert_eq!(bench.runner.count("restore"), 2);
+}
+
+#[test]
+fn a_run_of_another_test_has_no_rounds() {
+    let bench = driver_bench();
+    let summary = run_t_drv_1(&bench);
+    assert_eq!(summary.t_drv_2, None);
+    let written = serde_json::to_value(&summary).unwrap();
+    assert!(written.as_object().unwrap().contains_key("t_drv_2"));
+    assert_eq!(written["t_drv_2"], Value::Null);
+    assert!(written["steps"].as_array().unwrap().iter().all(|step| step.get("variant").is_none()));
+}
+
+#[test]
+fn the_archives_of_t_drv_2_are_named_after_the_known_releases() {
+    let config = rounds_config();
+    let archives = round_archives(&config).unwrap();
+    let names: Vec<&str> = archives.iter().map(|archive| archive.name.as_str()).collect();
+    assert_eq!(names, NAMES);
+    let releases: Vec<&str> = archives.iter().map(|archive| archive.release.as_str()).collect();
+    assert_eq!(releases, RELEASES);
+    // The release badwire ships comes from [windivert], the others from their variants.
+    assert_eq!(archives[0].sha256, PIN);
+    assert!(archives[0].archive.ends_with("WinDivert-2.2.2-A.zip"));
+    assert_eq!(archives[3].sha256, PINS[3]);
+    // A variant whose name is no known release is not one of the rounds.
+    let mut config = rounds_config();
+    config.windivert.as_mut().unwrap().variants[0].name = String::from("WinDivert-2.2.1-Z");
+    let problem = round_archives(&config).unwrap_err();
+    assert!(problem.contains("[windivert.variants.\"WinDivert-2.2.1-A\"]"), "{problem}");
+}
+
+#[test]
+fn every_call_of_a_t_drv_2_run_has_a_time_limit_and_the_run_step_has_one_rounds_limit() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    let _ = run_rounds(&bench);
+    assert!(bench.runner.calls.borrow().iter().all(|script| !script.timeout.is_zero()));
+    // badwire-vmtests runs one round at a time: T-DRV-2's limit and the minute for itself.
+    assert_eq!(tests_timeout(&rounds_plan()), Duration::from_secs((10 + 1) * 60));
+}

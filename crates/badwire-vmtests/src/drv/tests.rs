@@ -11,7 +11,8 @@ use std::io;
 use std::path::PathBuf;
 
 use badwire_divert::windivert::{
-    FolderError, Sha256Digest, WINDIVERT_2_2_0_A, WINDIVERT_2_2_0_B, WINDIVERT_2_2_1_A,
+    FolderError, Sha256Digest, WINDIVERT_2_2_0_A, WINDIVERT_2_2_0_B, WINDIVERT_2_2_0_C,
+    WINDIVERT_2_2_1_A,
 };
 use badwire_doctor::error::RegistryError;
 use badwire_doctor::host::service::STATES;
@@ -58,6 +59,24 @@ fn doctor_output(driver: Option<(Option<u64>, Option<u64>)>, events: Status) -> 
     ])
     .json()
     .unwrap()
+}
+
+/// What `CiTool.exe -lp -json` prints: the vulnerable driver blocklist, the audit policy of the
+/// Windows Driver Policy enforced and authorized as `audit` says, and its enforce policy as
+/// `enforce` says; `None` leaves that policy out of the list.
+fn citool_lists(enforce: Option<bool>, audit: Option<bool>) -> Tool {
+    let mut policies = vec![json!({ "PolicyID": "{d2bda982-ccf6-4344-ac5b-0b44427b6816}",
+        "FriendlyName": "Microsoft Windows Driver Policy", "IsEnforced": true,
+        "IsAuthorized": true })];
+    if let Some(on) = audit {
+        policies.push(json!({ "PolicyID": "{784C4414-79F4-4C32-A6A5-F0FB42A51D0D}",
+            "IsEnforced": on, "IsAuthorized": on }));
+    }
+    if let Some(on) = enforce {
+        policies.push(json!({ "PolicyID": "{8F9CB695-5D48-48D6-A329-7202B44607E3}",
+            "IsEnforced": on, "IsAuthorized": on }));
+    }
+    Tool { exit_code: Some(0), output: json!({ "Policies": policies }).to_string() }
 }
 
 /// What the fake's open with NO_INSTALL does while no driver is loaded.
@@ -144,6 +163,9 @@ struct State {
     doctor_save_fails: bool,
     /// What was written as the report of doctor.
     doctor_saved: Option<String>,
+    /// What `CiTool.exe -lp -json` gives: by default a list in which the enforce policy of the
+    /// Windows Driver Policy is in force.
+    citool: Result<Tool, String>,
     /// The saves that fail, by their number, counted from 0.
     save_fails: Box<dyn Fn(usize) -> bool>,
     save_calls: usize,
@@ -197,6 +219,7 @@ impl State {
             doctor_events: Status::Ok,
             doctor_save_fails: false,
             doctor_saved: None,
+            citool: Ok(citool_lists(Some(true), Some(true))),
             save_fails: Box::new(|_| false),
             save_calls: 0,
             saves: Vec::new(),
@@ -316,7 +339,7 @@ impl Fake {
 
     fn run_with(&self, folder: Option<&Path>, badwire: Option<&Path>) -> Evidence {
         let mut machine = self;
-        run_steps(&mut machine, folder, badwire, false)
+        run_steps(&mut machine, folder, badwire, Mode::Normal)
     }
 
     /// A variant run, as `--variant` asks for it: no `badwire.exe` is given.
@@ -326,7 +349,13 @@ impl Fake {
 
     fn run_variant_with(&self, folder: Option<&Path>, badwire: Option<&Path>) -> Evidence {
         let mut machine = self;
-        run_steps(&mut machine, folder, badwire, true)
+        run_steps(&mut machine, folder, badwire, Mode::Variant)
+    }
+
+    /// A round of T-DRV-2 that asks for `release`, as `--release` gives it: no `badwire.exe`.
+    fn run_enforcing(&self, release: &'static DriverPins) -> Evidence {
+        let mut machine = self;
+        run_steps(&mut machine, Some(Path::new(FOLDER)), None, Mode::Enforcement(release))
     }
 
     /// A machine whose two files are those of `release`.
@@ -540,6 +569,12 @@ impl<'m> Machine for &'m Fake {
         }
         state.doctor_saved = Some(text.to_owned());
         Ok(())
+    }
+
+    fn citool(&mut self) -> Result<Tool, String> {
+        let mut state = self.0.borrow_mut();
+        state.log.push(String::from("citool"));
+        state.citool.clone()
     }
 
     fn save(&mut self, evidence: &Evidence) -> Result<(), String> {
@@ -2383,7 +2418,7 @@ fn the_evidence_is_written_as_json_and_written_over() {
     write_evidence(&path, &passed).unwrap();
     let long = std::fs::read_to_string(&path).unwrap();
     // A shorter document replaces a longer one whole.
-    let short = Evidence::new(None, None, false);
+    let short = Evidence::new(None, None, Mode::Normal);
     write_evidence(&path, &short).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.len() < long.len());
@@ -2541,4 +2576,271 @@ fn every_message_of_a_variant_run_starts_with_what_it_is() {
         "variant run of no verified release: could not create C:\\r\\T-DRV-1: denied; the driver \
          was not loaded"
     );
+}
+
+// T-DRV-2: one round, for the one release `--release` asks for, under the enforcing policy.
+
+/// The log of a clean round of T-DRV-2: the variant run's, with the read of the policy just
+/// before the verification.
+const CLEAN_ENFORCING_LOG: [&str; 30] = [
+    "save",
+    // 1. Before: the service, and no look for `badwire.exe`.
+    "sc query WinDivert",
+    "key",
+    "save",
+    // 2. The files and the signers, then the gate, then the verification.
+    "digest WinDivert.dll",
+    "authenticode WinDivert.dll",
+    "digest WinDivert64.sys",
+    "authenticode WinDivert64.sys",
+    "save",
+    "signers",
+    "save",
+    "citool",
+    "save",
+    "verify",
+    "save",
+    // 3. Load, the open that must be refused with the look that follows it, and the open.
+    "load",
+    "save",
+    "no-install",
+    "sc query WinDivert",
+    "key",
+    "save",
+    "open",
+    "save",
+    // 4. The version and the close: no doctor.
+    "major",
+    "minor",
+    "save",
+    "close",
+    "save",
+    // 5. Afterwards (shortened here: the removal is the clean run's).
+    "sc query WinDivert",
+    "sc stop WinDivert",
+];
+
+#[test]
+fn a_round_of_t_drv_2_loads_only_after_the_policy_reads_enforcement() {
+    let fake = Fake::holding(WINDIVERT_2_2_1_A);
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_1_A);
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert!(evidence.reasons.is_empty() && evidence.warnings.is_empty() && evidence.complete);
+    let log = fake.log();
+    assert_eq!(log[..CLEAN_ENFORCING_LOG.len()], CLEAN_ENFORCING_LOG, "{log:?}");
+    // The policy was read once, and before anything that loads.
+    assert_eq!(fake.count("citool"), 1);
+    // The files must be those of the release asked for, and of no other.
+    assert_eq!(fake.policy(), PinPolicy::Pinned(std::slice::from_ref(&WINDIVERT_2_2_1_A)));
+    assert_eq!(evidence.verification.as_ref().unwrap().release, Some("WinDivert 2.2.1-A x64"));
+    assert_eq!(evidence.files[1].pinned_sha256, WINDIVERT_2_2_1_A.sys.to_string());
+    // No doctor, and not a variant run of T-DRV-1.
+    assert_eq!((fake.count("doctor"), fake.count("write-doctor")), (0, 0));
+    assert!(evidence.doctor.is_none() && evidence.badwire.is_none() && !evidence.variant);
+    assert!(evidence.doctor_note.contains("T-DRV-2"), "{}", evidence.doctor_note);
+    assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+
+    let state = fake.0.borrow();
+    let last = state.saves.last().unwrap();
+    assert_eq!(last["test"], "T-DRV-2");
+    assert_eq!(last["release_asked"], "WinDivert 2.2.1-A x64");
+    assert_eq!(last["enforcement"]["mode"], "enforcement");
+    assert_eq!(last["enforcement"]["command"], "CiTool.exe -lp -json");
+    assert_eq!(last["enforcement"]["exit_code"], 0);
+    assert_eq!(last["enforcement"]["problem"], Value::Null);
+    assert_eq!(last["outcome"], "loaded");
+    assert_eq!(crate::drv2::outcome(last), crate::drv2::Outcome::Loaded);
+    // The first save already names the test, so a round that dies early is not read as T-DRV-1.
+    assert_eq!(state.saves[0]["test"], "T-DRV-2");
+    assert_eq!(state.saves[0]["outcome"], Value::Null);
+    drop(state);
+
+    let told = report(&evidence, 2.0, vec![String::from("T-DRV-2/evidence.json")]);
+    assert_eq!((told.id.as_str(), told.result), ("T-DRV-2", TestResult::Passed));
+    let message = told.message.unwrap();
+    assert!(message.starts_with("WinDivert 2.2.1-A x64: loaded: "), "{message}");
+    assert!(message.contains("in enforcement mode"), "{message}");
+    assert!(message.contains("reports version 2.2"), "{message}");
+}
+
+#[test]
+fn outside_enforcement_a_round_of_t_drv_2_verifies_loads_and_opens_nothing() {
+    let not_json = Tool { exit_code: Some(0), output: String::from("CiTool: access denied") };
+    let failed = Tool { exit_code: Some(1), output: String::new() };
+    let unknown = Tool {
+        exit_code: Some(0),
+        output: json!({ "Policies": [{ "PolicyID": "{8F9CB695-5D48-48D6-A329-7202B44607E3}",
+            "IsEnforced": "maybe", "IsAuthorized": true }] })
+        .to_string(),
+    };
+    let cases: [(Result<Tool, String>, Option<&str>, &str); 6] = [
+        // Evaluation: the audit policy is in force, the enforce policy is not listed.
+        (Ok(citool_lists(None, Some(true))), Some("evaluation"), "in evaluation mode"),
+        // Listed and not in force: neither policy applies.
+        (Ok(citool_lists(Some(false), Some(false))), Some("none"), "in mode none"),
+        (Ok(unknown), Some("unknown"), "in mode unknown"),
+        // A mode that cannot be read is not enforcement.
+        (Ok(not_json), None, "could not be read: the output of CiTool.exe is not JSON"),
+        (Ok(failed), None, "could not be read: CiTool.exe exited with 1"),
+        (
+            Err(String::from("CiTool.exe was not found")),
+            None,
+            "could not be read: CiTool.exe was not found",
+        ),
+    ];
+    for (citool, mode, said) in cases {
+        let fake = Fake::with(|state| {
+            state.files = WINDIVERT_2_2_0_C;
+            state.citool = citool;
+        });
+        let evidence = fake.run_enforcing(&WINDIVERT_2_2_0_C);
+        assert_eq!(evidence.result, Some(TestResult::Error), "{said}");
+        assert_eq!(evidence.reasons.len(), 1, "{:?}", evidence.reasons);
+        let reason = &evidence.reasons[0];
+        assert!(reason.starts_with("not run under enforcement: "), "{reason}");
+        assert!(reason.contains(said), "{said}: {reason}");
+        assert!(reason.ends_with("the driver was not verified, loaded or opened"), "{reason}");
+        // Nothing past the gate: no verification, no load, no open, no doctor.
+        assert_eq!(fake.count("citool"), 1);
+        assert_eq!((fake.count("verify"), fake.count("doctor")), (0, 0));
+        assert!(fake.loaded_nothing(), "{:?}", fake.log());
+        // The look afterwards still runs; it finds no service and removes nothing.
+        assert!(fake.removed_nothing());
+        assert_eq!(evidence.cleanup.as_ref().unwrap().outcome, Outcome::Gone);
+        assert!(evidence.verification.is_none() && evidence.open.is_none());
+
+        let state = fake.0.borrow();
+        let last = state.saves.last().unwrap();
+        assert_eq!(last["enforcement"]["mode"], json!(mode), "{said}");
+        assert_eq!(last["outcome"], "not_enforcing", "{said}");
+        assert_eq!(crate::drv2::outcome(last), crate::drv2::Outcome::NotEnforcing);
+        drop(state);
+        let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+        assert!(
+            message
+                .starts_with("WinDivert 2.2.0-C x64: not_enforcing: not run under enforcement: "),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_blocked_open_under_enforcement_is_blocked_with_its_code_and_the_service_is_deleted() {
+    for code in crate::drv2::BLOCK_CODES {
+        let fake = Fake::with(|state| {
+            state.files = WINDIVERT_2_2_0_A;
+            state.open_error = Some(Win32Error::new(code));
+        });
+        let evidence = fake.run_enforcing(&WINDIVERT_2_2_0_A);
+        assert_eq!(evidence.result, Some(TestResult::Failed), "{code}");
+        assert!(
+            evidence.reasons[0].starts_with("WinDivertOpen failed: "),
+            "{:?}",
+            evidence.reasons
+        );
+        // A refusal is recorded once, and not tried again.
+        assert_eq!((fake.count("open"), fake.count("load")), (1, 1));
+        let cleanup = evidence.cleanup.as_ref().unwrap();
+        assert_eq!(cleanup.outcome, Outcome::Gone);
+        assert!(cleanup.delete_sent);
+        let state = fake.0.borrow();
+        let last = state.saves.last().unwrap();
+        assert_eq!(last["open"]["error"]["code"], code);
+        assert_eq!(last["outcome"], "blocked");
+        drop(state);
+        let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+        assert!(
+            message.starts_with("WinDivert 2.2.0-A x64: blocked: WinDivertOpen failed: "),
+            "{message}"
+        );
+        assert!(message.contains(&code.to_string()), "{message}");
+    }
+}
+
+#[test]
+fn other_ends_under_enforcement_are_failed_or_error_and_never_loaded() {
+    // Another error of the open: failed, not blocked.
+    let fake = Fake::with(|state| state.open_error = Some(Win32Error::new(2)));
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "failed");
+    // Access denied says that the process was not elevated: no result about the driver.
+    let fake = Fake::with(|state| state.open_error = Some(Win32Error::new(5)));
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "error");
+    // A driver that reports another version than 2.2 fails the round itself, as in a variant
+    // run, since no doctor report is taken.
+    let fake = Fake::with(|state| state.minor = Ok(1));
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert!(evidence.reasons[0].starts_with("the driver reports version 2.1, not 2.2"));
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "failed");
+    // A driver that loaded and whose service could not be removed was still loaded: the
+    // round fails, and says so.
+    let fake = Fake::with(|state| state.stop_refused = true);
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "loaded");
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.starts_with("WinDivert 2.2.2-A x64: loaded: the service"), "{message}");
+}
+
+#[test]
+fn files_of_another_release_than_the_one_asked_for_are_not_loaded() {
+    // The archive of 2.2.0-B under the name of 2.2.1-A: the round verifies against 2.2.1-A's
+    // pins only, so the files are refused, although they are those of a known release.
+    let fake = Fake::holding(WINDIVERT_2_2_0_B);
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_1_A);
+    assert_eq!(evidence.result, Some(TestResult::Failed));
+    assert!(fake.loaded_nothing());
+    let verification = evidence.verification.as_ref().unwrap();
+    assert!(!verification.passed && verification.release.is_none());
+    assert_eq!(verification.failed_check.as_deref(), Some("SHA-256 pin"));
+    // The files are shown against the pins of the release that was asked for.
+    assert_eq!(evidence.files[0].pinned_sha256, WINDIVERT_2_2_1_A.dll.to_string());
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "failed");
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(
+        message.starts_with("WinDivert 2.2.1-A x64: failed: the driver was not loaded: "),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_round_of_t_drv_2_keeps_the_rules_of_the_service() {
+    // A service that is already there: nothing is read, loaded or removed, the policy
+    // included, and the round says nothing of the driver.
+    let fake = Fake::with(|state| state.service = Some(1));
+    let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
+    assert_eq!(evidence.result, Some(TestResult::Error));
+    assert!(fake.touched_no_file() && fake.removed_nothing());
+    assert_eq!(fake.count("citool"), 0);
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "error");
+    let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
+    assert!(message.starts_with("WinDivert 2.2.2-A x64: error: a service"), "{message}");
+}
+
+#[test]
+fn t_drv_1_never_reads_the_policy() {
+    let fake = Fake::clean();
+    let evidence = fake.run();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert_eq!(fake.count("citool"), 0);
+    assert!(evidence.enforcement.is_none() && evidence.outcome.is_none());
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["test"], "T-DRV-1");
+    let fake = Fake::holding(WINDIVERT_2_2_0_C);
+    let evidence = fake.run_variant();
+    assert_eq!(evidence.result, Some(TestResult::Passed), "{:?}", evidence.reasons);
+    assert_eq!(fake.count("citool"), 0);
+    assert_eq!(fake.0.borrow().saves.last().unwrap()["release_asked"], Value::Null);
+}
+
+#[test]
+fn a_round_of_t_drv_2_fits_its_time_limit() {
+    // The round runs CiTool.exe in place of doctor, whose limit is longer, so the worst case
+    // of T-DRV-1 bounds it too, and the catalog gives T-DRV-2 the same room.
+    assert!(badwire_doctor::checks::CITOOL_TIMEOUT <= DOCTOR_TIMEOUT);
+    let limit = crate::catalog::find(crate::drv2::ID).unwrap().time_limit;
+    assert!(limit >= WORST_CASE_OUTSIDE_THE_DRIVER + Duration::from_secs(120), "{limit:?}");
 }

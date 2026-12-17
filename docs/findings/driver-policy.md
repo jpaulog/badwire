@@ -30,6 +30,12 @@ test VM through a variant run of T-DRV-1; their evaluation rows are filled. `run
 has still not run, nothing has run on the host, and no enforcement row is filled. This file
 still holds no go or no-go, so task M0-01 is not done.
 
+Update of 17 December 2026 (branch `m0-t-drv-2-harness`): T-DRV-2 is now a test of the
+harness, `cargo xtask vm-test --filter T-DRV-2` ("T-DRV-2 in the harness" below). It has run
+only against the harness's fake runner in the tier 1 tests: no VM was touched, no driver was
+loaded, and no machine in enforcement exists yet. No enforcement row is filled, and this file
+still holds no go or no-go.
+
 ## What was built
 
 `spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task
@@ -391,6 +397,69 @@ counters with the rest of the disk (inferred, see above). So the VM cannot reach
 while the suite runs on it. Route 2 needs a second VM that is left alone, or at least 10.5 days
 in which nothing restores this one. The spec's plan for T-DRV-2 does not account for this
 (conflict 9).
+
+### T-DRV-2 in the harness (17 December 2026, fake runner only)
+
+What was built, on the branch `m0-t-drv-2-harness` (spec section 12, "T-DRV-2"; the
+harness side is the thirteenth part of `vm-harness.md`):
+
+- **A run of its own.** `cargo xtask vm-test --filter T-DRV-2` selects T-DRV-2 alone. In a
+  run that selects other tests too (`--suite full`, `--filter T-DRV`), T-DRV-2 is not run
+  and is reported as an error that says it runs only alone; no driver is loaded for it.
+- **The same guards as T-DRV-1.** The setup check, the test-VM proof in the guest, and the
+  pinned archives: all five are hashed against their pins in `xtask.toml` (the one of
+  `[windivert]` for 2.2.2-A, a `[windivert.variants]` table named after the archive for the
+  other four) before the VM is touched, and a missing or different one refuses the run.
+  `DEFAULT_PINS` and what the product accepts are unchanged.
+- **One round per release, each from its own restore**, in the order of `KNOWN_RELEASES`
+  (2.2.2-A, 2.2.1-A, 2.2.0-A, 2.2.0-B, 2.2.0-C), and a final restore after the last: six
+  restores of the configured checkpoint in all. The VM name and the checkpoint come from the
+  configuration, as for every run.
+- **The enforcement gate, twice, before anything loads.** The host takes the policy report
+  (`policy-report.ps1`) on the freshly restored VM. Unless its `driver_policy.mode` is
+  `enforcement`, the round is `not_enforcing`: nothing is copied, loaded or opened. A report
+  that cannot be taken or read, or names no mode, counts as not enforcement. When the host
+  reads `enforcement`, the guest test reads `CiTool.exe -lp -json` itself, just before it
+  verifies the files, and stops the same way unless it too reads `enforcement`.
+- **The outcome of a round** (`drv2::outcome` in `badwire-vmtests`):
+  `loaded` (opened under enforcement, driver version 2.2), `blocked` (the open failed under
+  enforcement with 577, 1275, 4551, 4552 or 4553), `failed` (under enforcement, another
+  code, or another driver version), `not_enforcing`, `error` (the round could not show
+  anything: error 5, a VM that stopped answering, evidence that is not the round's) and
+  `not_run` (an earlier restore failed). A round that ran records each event 3077 that names
+  WinDivert and that the policy report after the round has and the one before did not.
+  A refusal by Windows is the round's result and is never retried.
+- **The verdict.** Passed when at least one release loaded under enforcement. Failed when all
+  five ran under enforcement and none loaded, with each block recorded. An error, never a pass
+  or a block, when no round ran under enforcement (`not_run_under_enforcement`) or when none
+  loaded and not every round ran under it (`incomplete`). `summary.json` holds the verdict and
+  every round under the key `t_drv_2`.
+
+What this has run against: **the fake runner only.** The tier 1 tests in
+`xtask/src/vm_test/tests/driver/t_drv_2.rs` and `crates/badwire-vmtests/src/drv/tests.rs`
+script the answers of the VM and of the guest machine. No VM was touched and no driver was
+loaded for this work.
+
+Unverified until an enforcing machine exists:
+
+- that `policy-report.ps1` and CiTool read `enforcement` on a machine that enforces (both have
+  read only `evaluation` so far; the mapping from `IsEnforced` and `IsAuthorized` is
+  Microsoft's check script, never seen to give `enforcement`);
+- which code a blocked load returns: 1275 is reported by WinDivert issue 414; 577 and 4551 to
+  4553 are read from Microsoft's documentation of Code Integrity, not seen in this project;
+- whether a 3077 event that names WinDivert appears within the settle wait after the round;
+- whether the guest test's cleanup after a blocked start (stop and delete of the registered
+  `WinDivert` service) works when the driver never ran;
+- whether a checkpoint taken in enforcement comes back enforcing after a restore ("What is
+  inferred" above): if it does not, every round reads `evaluation` and the run is
+  `not_run_under_enforcement`, which is what the gate is for.
+
+What the first run on an enforcing machine has to show, before any enforcement row is filled:
+the policy report before each round reads `enforcement` and the guest's CiTool reading agrees;
+each round's outcome is one of `loaded`, `blocked` or `failed` with its evidence (error code
+and 3077 events for a block, driver version for a load); the policy report after each round
+still reads `enforcement`; and every round started from its own restore (six `restore` steps
+in `summary.json`).
 
 ### Provenance of the downloaded archive
 
@@ -763,6 +832,35 @@ These are reported, not resolved:
    - A pass with the Windows Driver Policy in evaluation mode is **not** a "go". It shows that
      the driver loads on that build while the policy audits. T-DRV-2, the load with the policy
      enforcing, stays undecided, and so does the go or no-go of this file.
+11. **T-DRV-2's second branch is not the harness's to take** (17 December 2026). The catalog
+   row reads "A variant loads; or the block is recorded and the fallback decision is taken
+   before M1". The harness reads it this way: when every release ran under enforcement and
+   none loaded, T-DRV-2 is **failed**, with the block of each release recorded in
+   `summary.json`; the fallback decision (spec section 14, the fallbacks named for the
+   Windows Driver Policy) is then for a person. The other reading, that a recorded block with a decision taken makes the test pass, was not
+   chosen, because the harness cannot know that a decision was taken. Whether a failed
+   T-DRV-2 with a recorded decision satisfies M0's exit gate is the owner's to rule; it is
+   not settled here.
+12. **The setup check and an enforcing machine** (17 December 2026). An enforcing machine for
+   T-DRV-2 is most likely a second VM, or a checkpoint other than `clean`, both named through
+   `--config` ("What an enforcing test needs"). `cargo xtask vm-test` runs the setup check
+   first, and every blocking check applies to that machine too, though T-DRV-2 needs some of
+   them and not others:
+   - needed: the VM, Generation 2 and Secure Boot (the policy is about a Secure Boot
+     machine), the checkpoint, the credential, PowerShell Direct and elevation;
+   - not needed by T-DRV-2, yet blocking: the internal switch, the VM's adapter on it, the
+     host's and the VM's addresses, and OpenSSH Server in the VM. T-DRV-2 has no part across
+     the switch.
+   A machine brought to enforcement without these fails the check and is refused. The check
+   was not loosened. The plausible way through is to give that VM the same internal switch,
+   addresses and OpenSSH as the test VM before it starts its 250 hours, since adding them
+   later from a checkpoint in enforcement would mean changing that checkpoint. Processors,
+   memory and the Default Switch are warnings only and do not stop a run.
+13. **`--suite full` cannot pass any more** (17 December 2026). T-DRV-2 is in the full suite
+   (catalog), but it runs only in a run of its own, so in a full run it is an error that says
+   so, and the run fails. The alternative, leaving T-DRV-2 out of the full suite, would hide
+   it from a reader of a full run's `summary.json`. Milestone M9 asks for the full suite
+   green; how the two fit is the owner's call.
 
 ## Run part: steps
 

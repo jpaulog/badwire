@@ -68,6 +68,23 @@
 //! - The evidence holds `variant: true`, and the test's message starts with `variant run of`
 //!   and the release's name, so that nobody reads the result as that of the release badwire
 //!   ships. A variant run is not a result of the catalog's criterion for T-DRV-1.
+//!
+//! # T-DRV-2
+//!
+//! A round of T-DRV-2 ([`crate::drv2`]) runs the same steps for the one release that
+//! `--release` names, under the ID `T-DRV-2` and into `T-DRV-2/evidence.json`
+//! ([`Mode::Enforcement`]). As in a variant run, no doctor report is taken, `--badwire` is not
+//! asked for, and a version other than 2.2 fails the round itself. Two things more:
+//!
+//! - **The gate.** Right after the signers and before the verification, the mode of the
+//!   Windows Driver Policy is read from `CiTool.exe -lp -json` (`enforcement` in the evidence).
+//!   Unless it is `enforcement`, the round is an error that says it was not run under
+//!   enforcement, and nothing is verified, loaded or opened; step 5 still looks at the service
+//!   and finds none. A mode that cannot be read is not `enforcement`.
+//! - **The pins.** The files must be those of the release asked for, not of any known one.
+//!
+//! The evidence names the round's outcome ([`crate::drv2::outcome`]) under `outcome`, and its
+//! message starts with the release's name and that outcome.
 
 // Outside Windows the steps are compiled and tested, and nothing calls them.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -83,6 +100,7 @@ use badwire_divert::windivert::{
 };
 use serde::Serialize;
 
+use badwire_doctor::checks::policy_mode;
 use badwire_doctor::host::command::{OUTPUT_GRACE, run_system32};
 use badwire_doctor::host::registry::Presence;
 use badwire_doctor::host::service::{
@@ -90,6 +108,7 @@ use badwire_doctor::host::service::{
 };
 
 use crate::doctor::{self, Moment};
+use crate::drv2;
 use crate::guest::InTestVm;
 use crate::report::{TestReport, TestResult};
 
@@ -180,8 +199,56 @@ const VARIANT_DOCTOR_NOTE: &str = "doctor was not run: this is a variant run (--
      takes no doctor report before or after badwire-vmtests in such a run, and records both \
      steps as skipped in summary.json";
 
+/// Why a round of T-DRV-2 holds no doctor report, for whoever reads the evidence alone.
+const ENFORCEMENT_DOCTOR_NOTE: &str = "doctor was not run: this is a round of T-DRV-2, which \
+     loads one of the official WinDivert releases under the enforcing Windows Driver Policy, \
+     and `badwire doctor` checks the files of the shipped release only; the harness takes no \
+     doctor report in a T-DRV-2 run";
+
 /// What stands for the release in the message of a variant run in which none was verified.
 const NO_RELEASE: &str = "no verified release";
+
+/// The command a round of T-DRV-2 reads the mode of the Windows Driver Policy with.
+const CITOOL_COMMAND: &str = "CiTool.exe -lp -json";
+
+/// Which test the steps run as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// T-DRV-1 as the catalog describes it: the default pins and a doctor report.
+    Normal,
+    /// A variant run of T-DRV-1: the files of any known release, no doctor report.
+    Variant,
+    /// A round of T-DRV-2 for the release given: its files only, no doctor report, and nothing
+    /// verified or loaded unless the Windows Driver Policy is in enforcement mode.
+    Enforcement(&'static DriverPins),
+}
+
+impl Mode {
+    /// The catalog ID the steps run as, which names their folder and their evidence.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Normal | Self::Variant => ID,
+            Self::Enforcement(_) => drv2::ID,
+        }
+    }
+
+    /// The pins of the verification.
+    fn policy(self) -> PinPolicy<'static> {
+        match self {
+            Self::Normal => PinPolicy::default(),
+            Self::Variant => PinPolicy::Pinned(KNOWN_RELEASES),
+            Self::Enforcement(release) => PinPolicy::Pinned(std::slice::from_ref(release)),
+        }
+    }
+
+    /// The release the files are shown against when they are those of none the policy holds.
+    fn fallback(self) -> &'static DriverPins {
+        match self {
+            Self::Normal | Self::Variant => &WINDIVERT_2_2_2_A,
+            Self::Enforcement(release) => release,
+        }
+    }
+}
 
 /// What the registry says of the service's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -236,6 +303,9 @@ pub(crate) trait Machine {
     fn doctor(&mut self, program: &Path) -> Result<Tool, String>;
     /// Writes what doctor printed to `doctor-during.json`, beside the evidence.
     fn save_doctor(&mut self, text: &str) -> Result<(), String>;
+    /// Runs `CiTool.exe -lp -json` from `System32`, which only lists the Code Integrity
+    /// policies, and returns what it printed. Only a round of T-DRV-2 calls it.
+    fn citool(&mut self) -> Result<Tool, String>;
     /// Writes the evidence gathered so far.
     fn save(&mut self, evidence: &Evidence) -> Result<(), String>;
 }
@@ -450,6 +520,22 @@ pub(crate) struct DoctorEvidence {
     elapsed_ms: u64,
 }
 
+/// The gate of a round of T-DRV-2: the mode of the Windows Driver Policy, read just before the
+/// verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct EnforcementEvidence {
+    /// The mode `badwire-doctor` reads from the list: `enforcement`, `evaluation`, `none` or
+    /// `unknown`; `null` when it could not be read. Only `enforcement` lets the round go on.
+    mode: Option<&'static str>,
+    /// The command.
+    command: &'static str,
+    /// Its exit code.
+    exit_code: Option<i32>,
+    /// Why the mode could not be read.
+    problem: Option<String>,
+    elapsed_ms: u64,
+}
+
 /// How the removal of the service ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -483,11 +569,22 @@ pub(crate) struct Cleanup {
     waited_ms: u64,
 }
 
-/// `T-DRV-1/evidence.json`.
+/// `T-DRV-1/evidence.json`, and in a round of T-DRV-2 `T-DRV-2/evidence.json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Evidence {
     schema_version: u32,
+    /// `T-DRV-1`, or `T-DRV-2` in a round of T-DRV-2.
     test: &'static str,
+    /// In a round of T-DRV-2, the release `--release` asked for; otherwise `null`. A key added
+    /// after version 2 of this document, without raising the version.
+    release_asked: Option<&'static str>,
+    /// In a round of T-DRV-2, the mode of the Windows Driver Policy read just before the
+    /// verification; `null` otherwise, and in a round that ended before it. Added likewise.
+    enforcement: Option<EnforcementEvidence>,
+    /// In a round of T-DRV-2, what came of it once it is complete ([`drv2::outcome`]):
+    /// `loaded`, `blocked`, `failed`, `not_enforcing` or `error`; `null` otherwise, and while
+    /// the round runs. Added likewise.
+    outcome: Option<&'static str>,
     /// Whether this is a variant run (`--variant`): the files were verified against the five
     /// known releases and not against the default pins, and no doctor report was taken. Such
     /// a run is not a result of the catalog's criterion for T-DRV-1. A key added after
@@ -527,15 +624,25 @@ pub(crate) struct Evidence {
 }
 
 impl Evidence {
-    fn new(folder: Option<&Path>, badwire: Option<&Path>, variant: bool) -> Self {
+    fn new(folder: Option<&Path>, badwire: Option<&Path>, mode: Mode) -> Self {
         Self {
             schema_version: EVIDENCE_SCHEMA_VERSION,
-            test: ID,
-            variant,
+            test: mode.id(),
+            release_asked: match mode {
+                Mode::Enforcement(release) => Some(release.name),
+                Mode::Normal | Mode::Variant => None,
+            },
+            enforcement: None,
+            outcome: None,
+            variant: mode == Mode::Variant,
             windivert_folder: folder.map(|folder| folder.display().to_string()),
             badwire: badwire.map(|program| program.display().to_string()),
             doctor: None,
-            doctor_note: if variant { VARIANT_DOCTOR_NOTE } else { DOCTOR_NOTE },
+            doctor_note: match mode {
+                Mode::Normal => DOCTOR_NOTE,
+                Mode::Variant => VARIANT_DOCTOR_NOTE,
+                Mode::Enforcement(_) => ENFORCEMENT_DOCTOR_NOTE,
+            },
             before: None,
             files: Vec::new(),
             verification: None,
@@ -626,15 +733,17 @@ fn save<M: Machine>(machine: &mut M, evidence: &mut Evidence) -> Option<String> 
 /// `badwire`, whose `doctor` it runs while the handle is open, and returns the evidence, which
 /// holds the verdict.
 ///
-/// With `variant` it is a variant run (module documentation): the files are verified against
-/// [`KNOWN_RELEASES`], `badwire` is neither needed nor used, and no doctor report is taken.
+/// `mode` says which test that is (module documentation). In a variant run the files are
+/// verified against [`KNOWN_RELEASES`]; in a round of T-DRV-2 against the one release asked for,
+/// and only once the Windows Driver Policy was read to be in enforcement mode. In both,
+/// `badwire` is neither needed nor used, and no doctor report is taken.
 pub(crate) fn run_steps<M: Machine>(
     machine: &mut M,
     folder: Option<&Path>,
     badwire: Option<&Path>,
-    variant: bool,
+    mode: Mode,
 ) -> Evidence {
-    let mut evidence = Evidence::new(folder, badwire, variant);
+    let mut evidence = Evidence::new(folder, badwire, mode);
     let mut verdict = Verdict { result: TestResult::Passed, reasons: Vec::new() };
     // Without a place for the evidence, nothing is loaded.
     if let Some(problem) = save(machine, &mut evidence) {
@@ -645,15 +754,17 @@ pub(crate) fn run_steps<M: Machine>(
         evidence.complete = true;
         evidence.result = Some(verdict.result);
         evidence.reasons = verdict.reasons;
+        evidence.outcome = round_outcome(mode, &evidence);
         return evidence;
     }
 
     // 1. Before: the program whose doctor the test runs, then the service, which must not
     // exist. Without the program the test ends here: the service is not looked at, and since
-    // nothing was loaded, nothing is removed. A variant run runs no doctor, so it asks for no
-    // program and judges none: `Some(None)` is "go on, without doctor".
+    // nothing was loaded, nothing is removed. A variant run and a round of T-DRV-2 run no
+    // doctor, so they ask for no program and judge none: `Some(None)` is "go on, without
+    // doctor".
     let doctor_program = match badwire {
-        _ if variant => Some(None),
+        _ if mode != Mode::Normal => Some(None),
         None => {
             verdict.add(
                 TestResult::Error,
@@ -700,7 +811,7 @@ pub(crate) fn run_steps<M: Machine>(
                 ),
             ),
             Some(folder) => {
-                let run = Steps { folder, doctor_program, variant };
+                let run = Steps { folder, doctor_program, mode };
                 load_and_open(machine, &run, &mut evidence, &mut verdict);
             }
         }
@@ -712,12 +823,24 @@ pub(crate) fn run_steps<M: Machine>(
     evidence.complete = true;
     evidence.result = Some(verdict.result);
     evidence.reasons = verdict.reasons;
+    evidence.outcome = round_outcome(mode, &evidence);
     // The evidence is part of the result: a verdict that could not be written is an error.
     if let Some(problem) = save(machine, &mut evidence) {
         evidence.result = Some(verdict.result.worst(TestResult::Error));
         evidence.reasons.push(format!("the evidence could not be saved: {problem}"));
     }
     evidence
+}
+
+/// In a round of T-DRV-2, what came of it, read from `evidence` as the harness reads it
+/// ([`drv2::outcome`]); `None` for T-DRV-1.
+fn round_outcome(mode: Mode, evidence: &Evidence) -> Option<&'static str> {
+    if !matches!(mode, Mode::Enforcement(_)) {
+        return None;
+    }
+    // The evidence serializes to an object; anything else reads as an error.
+    let value = serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null);
+    Some(drv2::outcome(&value).name())
 }
 
 /// Whether `path` is an absolute path on a drive as Windows writes one: a drive letter, a
@@ -928,19 +1051,22 @@ fn exit_text(code: Option<i32>) -> String {
 struct Steps<'a> {
     /// The folder with the two WinDivert files.
     folder: &'a Path,
-    /// The program whose `doctor` runs while the handle is open; none in a variant run.
+    /// The program whose `doctor` runs while the handle is open; none in a variant run and in
+    /// a round of T-DRV-2.
     doctor_program: Option<&'a Path>,
-    /// Whether this is a variant run.
-    variant: bool,
+    /// Which test this is.
+    mode: Mode,
 }
 
 /// The release whose pins the evidence shows beside the two files, of which `dll` and `sys`
 /// are the digests where they could be read: the release `policy` says they are the files of,
-/// and otherwise the release badwire ships. With the default policy that is always the
-/// shipped release; in a variant run it is the known release the files are, so that the files
-/// of a variant that verifies are not shown as mismatches.
+/// and otherwise `fallback`, the release badwire ships or in a round of T-DRV-2 the one asked
+/// for. With the default policy that is always the shipped release; in a variant run it is the
+/// known release the files are, so that the files of a variant that verifies are not shown as
+/// mismatches.
 fn compared_release(
     policy: &PinPolicy<'static>,
+    fallback: &'static DriverPins,
     dll: Option<&FileDigest>,
     sys: Option<&FileDigest>,
 ) -> &'static DriverPins {
@@ -948,7 +1074,55 @@ fn compared_release(
         (Some(dll), Some(sys)) => policy.check(&dll.sha256, &sys.sha256).ok().flatten(),
         _ => None,
     };
-    named.unwrap_or(&WINDIVERT_2_2_2_A)
+    named.unwrap_or(fallback)
+}
+
+/// Reads the mode of the Windows Driver Policy for the gate of a round of T-DRV-2, as
+/// `badwire doctor` reads it: the list of `CiTool.exe -lp -json`, the policies found by their
+/// IDs. Whatever keeps the mode from being read leaves it `None`, which the gate takes as not
+/// `enforcement`.
+fn read_enforcement<M: Machine>(machine: &mut M) -> EnforcementEvidence {
+    let ran = machine.citool();
+    let mut gate = EnforcementEvidence {
+        mode: None,
+        command: CITOOL_COMMAND,
+        exit_code: None,
+        problem: None,
+        elapsed_ms: machine.elapsed_ms(),
+    };
+    match ran {
+        Err(problem) => gate.problem = Some(problem),
+        Ok(tool) => {
+            gate.exit_code = tool.exit_code;
+            if tool.exit_code == Some(0) {
+                match policy_mode(&tool.output) {
+                    Ok(read) => gate.mode = Some(read.mode.name()),
+                    Err(problem) => gate.problem = Some(problem.to_string()),
+                }
+            } else {
+                gate.problem =
+                    Some(format!("CiTool.exe exited with {}", exit_text(tool.exit_code)));
+            }
+        }
+    }
+    gate
+}
+
+/// Why the gate of a round of T-DRV-2 stops it, or `None` when the policy is in enforcement
+/// mode and the round may go on.
+fn not_enforcing(gate: &EnforcementEvidence) -> Option<String> {
+    let found = match (gate.mode, &gate.problem) {
+        (Some(drv2::ENFORCEMENT), _) => return None,
+        (Some("evaluation"), _) => String::from("is in evaluation mode"),
+        (Some(mode), _) => format!("is in mode {mode}"),
+        (None, Some(problem)) => format!("mode could not be read: {problem}"),
+        (None, None) => String::from("mode could not be read"),
+    };
+    Some(format!(
+        "not run under enforcement: the Windows Driver Policy {found} ({CITOOL_COMMAND}), not \
+         in enforcement mode; T-DRV-2 loads a driver only under enforcement, so the driver was \
+         not verified, loaded or opened"
+    ))
 }
 
 /// Steps 2 to 4: the files, the verification, and only after it the load, the open that must
@@ -960,9 +1134,9 @@ fn load_and_open<M: Machine>(
     verdict: &mut Verdict,
 ) {
     let folder = run.folder;
-    // The pins of the verification: the one release badwire ships, or in a variant run the
-    // five official releases the binding knows.
-    let policy = if run.variant { PinPolicy::Pinned(KNOWN_RELEASES) } else { PinPolicy::default() };
+    // The pins of the verification: the one release badwire ships, in a variant run the five
+    // official releases the binding knows, and in a round of T-DRV-2 the release asked for.
+    let policy = run.mode.policy();
 
     // 2. What the files are, recorded whatever the verification then says.
     let mut read = Vec::new();
@@ -977,8 +1151,12 @@ fn load_and_open<M: Machine>(
             .find(|(file, ..)| *file == wanted)
             .and_then(|(_, _, digest, _)| digest.as_ref().ok())
     };
-    let compared =
-        compared_release(&policy, digest_of(DriverFile::Dll), digest_of(DriverFile::Sys));
+    let compared = compared_release(
+        &policy,
+        run.mode.fallback(),
+        digest_of(DriverFile::Dll),
+        digest_of(DriverFile::Sys),
+    );
     for (file, path, digest, trust) in read {
         let pinned = match file {
             DriverFile::Dll => compared.dll,
@@ -1009,6 +1187,20 @@ fn load_and_open<M: Machine>(
         }
     });
     save(machine, evidence);
+
+    // The gate of a round of T-DRV-2: nothing is verified, loaded or opened unless the Windows
+    // Driver Policy is in enforcement mode now. It comes after the signers, which take
+    // seconds, and right before the verification, which takes none.
+    if matches!(run.mode, Mode::Enforcement(_)) {
+        let gate = read_enforcement(machine);
+        let stop = not_enforcing(&gate);
+        evidence.enforcement = Some(gate);
+        save(machine, evidence);
+        if let Some(reason) = stop {
+            verdict.add(TestResult::Error, reason);
+            return;
+        }
+    }
 
     let verified = machine.verify(folder, &policy);
     let elapsed_ms = machine.elapsed_ms();
@@ -1126,8 +1318,8 @@ fn load_and_open<M: Machine>(
             "the driver reports version {major}.{minor}, and the pinned files are WinDivert 2.2"
         ));
         // A normal run fails for this through the doctor report that follows. A variant run
-        // takes none, so the test says it itself.
-        if run.variant {
+        // and a round of T-DRV-2 take none, so the test says it itself.
+        if run.mode != Mode::Normal {
             verdict.add(
                 TestResult::Failed,
                 format!(
@@ -1492,6 +1684,13 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
     let minor = number(version.and_then(|v| v.minor));
     let message = if result != TestResult::Passed {
         evidence.reasons.join("; ")
+    } else if evidence.release_asked.is_some() {
+        format!(
+            "the Windows Driver Policy was in enforcement mode, the files verified as those of \
+             that release, the open with NO_INSTALL was refused with 1060 and installed \
+             nothing, the driver loaded and reports version {major}.{minor}, the handle closed, \
+             and the service was stopped and is gone; `badwire doctor` was not run"
+        )
     } else if evidence.variant {
         format!(
             "the files verified as those of that release, the open with NO_INSTALL was refused \
@@ -1509,13 +1708,28 @@ fn report(evidence: &Evidence, duration_s: f64, artefacts: Vec<String>) -> TestR
     };
     // Whatever a variant run found, its message starts with what it is and which release it
     // loaded, so that it is not read as the result of the release badwire ships.
-    let message = if evidence.variant {
+    // A round of T-DRV-2 starts with the release it asked for and what came of it.
+    let message = if let Some(release) = evidence.release_asked {
+        enforcement_message(release, evidence.outcome.unwrap_or("error"), &message)
+    } else if evidence.variant {
         let release = evidence.verification.as_ref().and_then(|verification| verification.release);
         variant_message(release, &message)
     } else {
         message
     };
-    TestReport { id: ID.to_owned(), result, duration_s, message: Some(message), artefacts }
+    TestReport {
+        id: evidence.test.to_owned(),
+        result,
+        duration_s,
+        message: Some(message),
+        artefacts,
+    }
+}
+
+/// The message of a round of T-DRV-2: `message` after the release that was asked for and the
+/// round's outcome, as in `WinDivert 2.2.1-A x64: blocked: ...`.
+fn enforcement_message(release: &str, outcome: &str, message: &str) -> String {
+    format!("{release}: {outcome}: {message}")
 }
 
 /// The message of a variant run: `message` after `variant run of`, the name of the release
@@ -1552,7 +1766,8 @@ pub fn t_drv_1(
     let _: &InTestVm = vm;
     #[cfg(all(windows, not(test)))]
     {
-        real::run(windivert, badwire, variant, out)
+        let mode = if variant { Mode::Variant } else { Mode::Normal };
+        real::run(mode, windivert, badwire, out)
     }
     #[cfg(not(all(windows, not(test))))]
     {
@@ -1563,6 +1778,49 @@ pub fn t_drv_1(
             duration_s: 0.0,
             message: Some(String::from(
                 "T-DRV-1 loads the WinDivert driver: that part is built only into the library \
+                 for Windows, and never into the library's own tests",
+            )),
+            artefacts: Vec::new(),
+        }
+    }
+}
+
+/// Runs one round of T-DRV-2 ([`crate::drv2`]) for `release`, with its unpacked x64 WinDivert
+/// files in `windivert`, writing its evidence to `out/T-DRV-2/evidence.json`.
+///
+/// The round reads the mode of the Windows Driver Policy just before the verification, and
+/// verifies, loads and opens nothing unless it is `enforcement`; the files must be those of
+/// `release`. No doctor report is taken. The report's message starts with the release's name
+/// and the round's outcome, and its ID is `T-DRV-2`.
+///
+/// `vm` is the proof that this process runs inside the test VM, as for [`t_drv_1`]. A missing
+/// `windivert` is an error, and nothing is loaded.
+///
+/// Outside Windows, and in the tests of this library, the part that loads the driver does not
+/// exist and the report is an error.
+pub fn t_drv_2(
+    vm: &InTestVm,
+    windivert: Option<&Path>,
+    release: &'static DriverPins,
+    out: &Path,
+) -> TestReport {
+    // The proof is the point of the parameter; the key it names goes into nothing.
+    let _: &InTestVm = vm;
+    #[cfg(all(windows, not(test)))]
+    {
+        real::run(Mode::Enforcement(release), windivert, None, out)
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        let _ = (windivert, out);
+        TestReport {
+            id: drv2::ID.to_owned(),
+            result: TestResult::Error,
+            duration_s: 0.0,
+            message: Some(enforcement_message(
+                release.name,
+                drv2::Outcome::Error.name(),
+                "T-DRV-2 loads the WinDivert driver: that part is built only into the library \
                  for Windows, and never into the library's own tests",
             )),
             artefacts: Vec::new(),
