@@ -7,7 +7,9 @@
 //! ([`report`]), how the output of `badwire-probe` is judged ([`checks`]), how the binary tells
 //! whether it runs inside the test VM, without
 //! which it refuses every test that loads a driver ([`guest`]), how a selected test is run by
-//! its ID ([`dispatch`]), when a report of `badwire doctor` is clean ([`doctor`]), and the tests themselves ([`smoke`], [`drv`]). Everything here builds
+//! its ID ([`dispatch`]), when a report of `badwire doctor` is clean ([`doctor`]), the tests
+//! themselves ([`smoke`], [`drv`]), and what a round of T-DRV-2 found, which the binary and the
+//! harness read alike ([`drv2`]). Everything here builds
 //! and is tested on every OS; only the binary refuses to run outside Windows, and the part of
 //! [`drv`] that loads the WinDivert driver exists only in the Windows library, outside its
 //! tests.
@@ -19,6 +21,7 @@ pub mod checks;
 pub mod dispatch;
 pub mod doctor;
 pub mod drv;
+pub mod drv2;
 pub mod guest;
 pub mod report;
 pub mod smoke;

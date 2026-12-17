@@ -3104,3 +3104,130 @@ In the spec, section 12 (Variant runs) now says three things the code already di
 verdict in `summary.json` is the entry of `results.json` except for the check of the
 release; the error for evidence that is no variant run's names no verified release; and the
 message shows at most 80 characters of a release name from the evidence.
+
+## Thirteenth part: T-DRV-2 in rounds (branch `m0-t-drv-2-harness`, 17 December 2026)
+
+T-DRV-2 was only planned in the catalog. It is now built: `cargo xtask vm-test --filter
+T-DRV-2` loads each of the five official WinDivert releases, each from its own restore, and
+only when the Windows Driver Policy reads `enforcement` (spec section 12, "T-DRV-2";
+`driver-policy.md`, "T-DRV-2 in the harness"). **It has run against the fake runner, and
+twice on the test VM in evaluation mode, where every round stopped at the gate.** No driver
+was loaded for this part, and the branch past the gate has never run on a VM.
+
+### What changed in the harness
+
+- **`xtask/src/vm_test/rounds.rs`** (new): the run of T-DRV-2. After `check`, `archive` (all
+  five archives hashed against their pins) and `build`, one round per release in the order of
+  `KNOWN_RELEASES`: `restore`, `start`, `wait`, `clock`, `policy-before` (the gate), then only
+  under enforcement `copy`, `payload`, `run`, `policy-after` and `collect`. A `final-restore`
+  and `final-start` end the run. The verdict over the rounds and each round's record go to
+  `summary.json` under `t_drv_2`.
+- **`xtask/src/vm_test.rs`**: a step has an optional `variant`, the archive name of its round
+  (left out of `summary.json` when unset, so other runs' steps are unchanged); the summary has
+  the optional `t_drv_2`. The hash of an archive (`hash_archive`), the copy of a payload
+  (`payload_from`) and the policy report (now returning what it read) were split out of their
+  T-DRV-1 callers so that a round reuses them; their messages are unchanged. Files of a round
+  go to `T-DRV-2/<archive name>/` and the guest's to its `vm/`. A problem with a round's
+  results fails the run and is named with the round.
+- **`xtask/src/vm_test/tests.rs`**: the fake runner finds a script's files by the queue its
+  route names, so that the five rounds' answers can differ.
+- **`badwire-vmtests`**: `drv2.rs` (new) reads a round's outcome from the evidence, the same
+  function the host uses; `drv.rs` gains the enforcement mode, which reads `CiTool.exe -lp
+  -json` after the signers and before the files are verified and stops unless it reads
+  `enforcement`; `--release <archive name>` selects the release, and only with T-DRV-2 alone;
+  dispatch still asks for the proof of the test VM before T-DRV-2 runs.
+
+### Decisions where the spec was silent
+
+Each is stated in section 12 (T-DRV-2, Selection, Policy evidence, the watchdog bullet and
+`summary.json`) as of the fourth review's fixes; the alternative is what was not done.
+
+- T-DRV-2 runs only alone; selected with other tests it is reported as an error, not refused
+  as a usage error. A refusal would have stopped every `--suite full` run before it started.
+- The host gate (`policy-report.ps1`) decides whether a round copies anything; the guest test
+  reads CiTool again before it verifies the files. One gate would have been simpler; two mean
+  a reading in the guest at the moment of the load, recorded in the evidence.
+- No `doctor`, `firewall` or `service` step in a round: doctor checks the shipped release
+  only, and T-DRV-2 has no part across the switch.
+- No watchdog step: a round whose VM stops answering is an error, and the next restore is the
+  recovery. A failed restore or start ends the rounds; the rest are `not_run`.
+- A round that is not under enforcement is not collected: nothing ran in the guest.
+- A round that loaded keeps `loaded` with a warning whatever other result `badwire-vmtests`
+  reported for it (a cleanup that failed, say).
+- A `loaded` or `blocked` round counts only when `policy-after` still reads `enforcement`;
+  otherwise it is an `error`, which neither passes the test nor counts towards a block of
+  every release. The first version only warned. A failed `policy-before` stops the round at
+  its gate, so in a round neither report is "evidence only", as it is in other runs.
+- `loaded` needs driver version 2.2, as every official release reports; a handle without it is
+  an `error`, never "not loaded"; error 5 on the open is an `error` (the test could not try),
+  not a block. Evidence that contradicts itself is an `error` and a fault of the run (the full
+  rule is below and in section 12, T-DRV-2).
+- Only five `blocked` rounds make T-DRV-2 failed (`all_blocked`); any other mix without a load
+  is `incomplete`. The first version counted `failed` like a block (`driver-policy.md`,
+  conflict 13).
+- The verdict counts a round whose `policy-before` read enforcement and that then ended in
+  an error as one that may have loaded: the rounds are `incomplete`, and only rounds stopped
+  by a gate, or never started, can make them `not_run_under_enforcement`. Counting by outcome
+  alone would have said "no driver was loaded" after a VM that stopped answering mid-load.
+- Results or evidence of a round that cannot be read, are not the round's, or contradict
+  themselves (by the full rule below) fail the run, even when another release loaded. A
+  `failed` round whose `policy-after` does not read enforcement keeps `failed`, with a
+  warning; a `loaded` or `blocked` round needs a passed verification of its release on
+  record. The alternative, a warning beside a
+  pass, would let a harness fault hide behind another round's load.
+- Events 3077 are told apart by record ID, and by time for an event that has none; an event
+  with neither is not counted, and when either report cannot list the events the round's
+  `events_3077` is null (unknown), not "all new".
+- A round whose host folder cannot be made is an `error` and fails the run; its VM is not
+  restored, so it does not count as a round that got past its restore, and a run in which no
+  round did says `not run:` (that no round's folder could be made, when that is why).
+- The guest tests assert, for each way the fake guest can end a round, whether the evidence
+  it writes reads as a contradiction: never, except for a handle that opened without version
+  2.2 (unread, or 2.1), which contradicts itself by design.
+- Evidence that contradicts itself is a fault of the run: a verification, a load or an open
+  with no reading of the policy or past a gate that stopped the round; a load or an open under
+  enforcement without a verification that passed; a handle without version 2.2. The round's
+  error code and driver version stay in its entry.
+- A `blocked` round whose test reported `error` keeps `blocked`, with a warning, as a
+  `loaded` round does when its test reported `failed` or `error`; `skipped`, or `passed`
+  without a load, is a fault.
+- The round's outcome in `summary.json` is the harness's and wins over the evidence's own
+  `outcome`, which can say `loaded` or `blocked` where the harness says `error`.
+- The archive of 2.2.2-A, the release badwire ships, comes from `[windivert]` only, whose
+  file stem must name that release; a `[windivert.variants]` table of that name is refused,
+  before the VM is touched, even beside a correct `[windivert]`. The other four come from `[windivert.variants]` tables named after their
+  archives. A run missing one is refused before the VM is touched.
+
+### Unverified until the VM runs
+
+Everything in this part but the branch that stops at the gate. Two runs of T-DRV-2 were made
+on the test VM, which is in evaluation mode (17 December 2026: commit `bd5118d`, run folder
+`2026-12-17T01-13-43Z`, and commit `f40e71f`, run folder `2026-12-17T01-22-56Z`). In both,
+`policy-before` read `evaluation` in all five rounds, no round copied, loaded or opened
+anything, six restores are in `summary.json`, the verdict was `not_run_under_enforcement`
+and the runs took 117 and 108 seconds; the command's exit code, as seen on the console, was
+1, which the run folder does not record (`driver-policy.md`, "T-DRV-2 in the harness"). Still unverified: how long a run of six
+restores takes when the rounds go on past the gate (every call has
+its own limit, and the `run` step of a round has T-DRV-2's 10 minutes plus one; the run as a
+whole has no limit of its own);
+that `policy-before` on a freshly restored VM is a reading the guest's CiTool agrees with;
+that a blocked start leaves a service the guest test can stop and delete; and every item
+listed in `driver-policy.md` under "T-DRV-2 in the harness".
+
+### For the owner after this part
+
+- `--suite full` can no longer pass (conflict 14 of `driver-policy.md`).
+- Only five blocks fail T-DRV-2; `failed` and every other end make it `incomplete`
+  (conflict 13), a conservative choice the owner may widen.
+- A round has no `doctor-before` gate (`driver-policy.md`, "T-DRV-2 in the harness"): a
+  departure from the AGENTS.md bullet on driver runs, for human review.
+- The setup check blocks an enforcing machine that has no internal switch, addresses or
+  OpenSSH, though T-DRV-2 needs none of them (conflict 12). The check was not changed.
+- A failed T-DRV-2, every release blocked, is the harness's last word; the fallback decision
+  is a person's (conflict 11).
+- `AGENTS.md` was not edited. It lists the keys of `summary.json` without `t_drv_2` and the
+  step key `variant`, and says that every driver run takes a doctor report and ends with a
+  second restore, which a T-DRV-2 run does not and does differently.
+- Public items of `badwire-vmtests` changed: `dispatch::Context` has the field `release`,
+  and there are the new function `drv::t_drv_2` and module `drv2`. The evidence file gains
+  `release_asked`, `enforcement` and `outcome` (section 12).

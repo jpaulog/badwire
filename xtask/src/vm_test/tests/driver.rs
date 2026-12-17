@@ -13,6 +13,8 @@ use badwire_vmtests::catalog::Selection;
 use super::*;
 use crate::config::{VariantConfig, WindivertConfig};
 
+mod t_drv_2;
+
 const PIN: &str = "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15";
 const X64: &str = "C:\\badwire-test\\windivert\\unpacked\\WinDivert-2.2.2-A\\x64";
 const BADWIRE: &str = "C:\\badwire-test\\bin\\badwire.exe";
@@ -286,7 +288,8 @@ fn a_driver_run_checks_the_archive_reports_the_policy_and_restores_at_the_end() 
     assert_eq!(last["result"], "ok");
 }
 
-/// The full suite as the catalog holds it: T-SMOKE-1, T-DRV-1 and the tests not built yet.
+/// The full suite as the catalog holds it: T-SMOKE-1, T-DRV-1, T-DRV-2 and the tests not built
+/// yet.
 fn full_plan() -> Plan {
     Plan {
         suite: Some(Suite::Full),
@@ -298,21 +301,27 @@ fn full_plan() -> Plan {
 
 #[test]
 fn the_full_suite_is_a_driver_run_and_reports_the_tests_not_built_as_skipped() {
-    // The catalog's own first driver test, as far as the harness goes: the fake guest answers
-    // for it, and nothing is loaded anywhere.
+    // The catalog's own driver tests, as far as the harness goes: the fake guest answers for
+    // them, and nothing is loaded anywhere.
     let plan = full_plan();
     assert!(plan.loads_driver());
     assert_eq!(
         plan.selection.run.iter().map(|entry| entry.id).collect::<Vec<_>>(),
-        ["T-SMOKE-1", "T-DRV-1"]
+        ["T-SMOKE-1", "T-DRV-1", "T-DRV-2"]
     );
     let bench = driver_bench();
     collects(
         &bench,
-        guest_document(json!(true), &[("T-SMOKE-1", "passed"), ("T-DRV-1", "passed")]),
+        guest_document(
+            json!(true),
+            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "passed"), ("T-DRV-2", "error")],
+        ),
     );
     let summary = run(&bench.runner, &bench.host, &driver_config(), &plan, &bench.dir, false, None);
-    assert!(summary.passed(), "{:?}", summary.reason);
+    // T-DRV-2 runs only in a run of its own, so the full suite cannot pass with it: it is an
+    // error that says so (`t_drv_2`), and the run's own reason stays empty.
+    assert!(!summary.passed());
+    assert_eq!(summary.reason, None);
     assert_eq!(summary.tests.len(), catalog::CATALOG.len() - 1);
     assert_eq!(
         (summary.tests[0].id.as_str(), summary.tests[0].result),
@@ -322,7 +331,11 @@ fn the_full_suite_is_a_driver_run_and_reports_the_tests_not_built_as_skipped() {
         (summary.tests[1].id.as_str(), summary.tests[1].result),
         ("T-DRV-1", TestResult::Passed)
     );
-    assert!(summary.tests[2..].iter().all(|test| test.result == TestResult::Skipped));
+    assert_eq!(
+        (summary.tests[2].id.as_str(), summary.tests[2].result),
+        ("T-DRV-2", TestResult::Error)
+    );
+    assert!(summary.tests[3..].iter().all(|test| test.result == TestResult::Skipped));
     let launch = tests_launch(&bench);
     assert!(launch.contains("--suite full --out C:\\badwire-test\\results"), "{launch}");
     assert!(
@@ -364,14 +377,19 @@ fn the_full_suite_is_a_driver_run_and_reports_the_tests_not_built_as_skipped() {
 
 #[test]
 fn a_failure_reported_for_a_test_that_is_not_built_fails_the_run() {
-    // The guest reports a failure for T-DRV-2, which the host reports as skipped: it is no
+    // The guest reports a failure for T-FILT-1, which the host reports as skipped: it is no
     // verdict, and it must still fail the run.
     let bench = driver_bench();
     collects(
         &bench,
         guest_document(
             json!(true),
-            &[("T-SMOKE-1", "passed"), ("T-DRV-1", "passed"), ("T-DRV-2", "failed")],
+            &[
+                ("T-SMOKE-1", "passed"),
+                ("T-DRV-1", "passed"),
+                ("T-DRV-2", "error"),
+                ("T-FILT-1", "failed"),
+            ],
         ),
     );
     let summary =
@@ -385,7 +403,7 @@ fn a_failure_reported_for_a_test_that_is_not_built_fails_the_run() {
         "{reason}"
     );
     assert!(
-        reason.contains("T-DRV-2 failed (not implemented yet, so reported skipped)"),
+        reason.contains("T-FILT-1 failed (not implemented yet, so reported skipped)"),
         "{reason}"
     );
     // The VM is restored at the end all the same.
@@ -407,9 +425,9 @@ fn the_tests_may_run_for_the_sum_of_their_limits_and_no_longer_than_their_suite(
     // a run with only --filter had.
     assert_eq!(tests_timeout(&plan(None, Some("T-DRV-1"))), minutes(10 + 1));
     assert_eq!(tests_timeout(&plan(None, Some("T-SMOKE-1"))), minutes(15 + 1));
-    // The full suite: the two built tests, not the 4 hours of the suite. Tests that are not
+    // The full suite: the three built tests, not the 4 hours of the suite. Tests that are not
     // built do not run and add nothing.
-    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 10 + 1));
+    assert_eq!(tests_timeout(&plan(Some(Suite::Full), None)), minutes(15 + 10 + 10 + 1));
     assert_eq!(tests_timeout(&driver_plan()), minutes(5 + 1));
     // A suite's limit still caps a sum that is longer.
     let mut long = driver_plan();

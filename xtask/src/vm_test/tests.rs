@@ -74,7 +74,8 @@ impl FakeRunner {
         self.calls.borrow().iter().filter(|script| self.queue_of(script) == queue).count()
     }
 
-    /// Writes `text` to `path` when the script `name` runs, as the copy of `collect` would.
+    /// Writes `text` to `path` when the script `name` runs, as the copy of `collect` would. A
+    /// `name` that is a route's queue writes when a script that route sends there runs.
     fn writes(&self, name: &'static str, path: PathBuf, text: String) {
         self.writes_bytes(name, path, text.into_bytes());
     }
@@ -96,7 +97,8 @@ impl FakeRunner {
 impl Runner for FakeRunner {
     fn run(&self, script: &Script) -> Result<String, RunError> {
         self.calls.borrow_mut().push(script.clone());
-        if let Some(files) = self.files.borrow().get(script.name) {
+        // A routed script writes the files of its route's queue.
+        if let Some(files) = self.files.borrow().get(self.queue_of(script)) {
             for (path, text) in files {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent).unwrap();
@@ -565,6 +567,7 @@ fn the_summary_has_the_documented_keys_and_latest_points_at_the_run() {
         "warnings",
         "steps",
         "tests",
+        "t_drv_2",
         "artefacts",
     ];
     expected.sort_unstable();

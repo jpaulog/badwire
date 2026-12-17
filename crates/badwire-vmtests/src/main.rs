@@ -4,6 +4,7 @@
 //! ```text
 //! badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
 //!                 [--vm-id <guid>] [--windivert <dir>] [--badwire <path>] [--variant]
+//!                 [--release <archive>]
 //! badwire-vmtests --list [--suite smoke|full|soak] [--filter <id>]
 //! ```
 //!
@@ -16,6 +17,11 @@
 //! `--windivert` may be those of any of the five official WinDivert 2.2.x x64 releases, no
 //! doctor report is taken and `--badwire` is not needed. It is a usage error unless T-DRV-1 is
 //! the one test selected, so that no other test runs under it.
+//!
+//! `--release` names the one official release a round of T-DRV-2 loads, by its archive name,
+//! such as `WinDivert-2.2.1-A` ([`badwire_vmtests::drv2`]); the files in `--windivert` must be
+//! that release's. It is a usage error unless T-DRV-2 is the one test selected, or if the name
+//! is none of the five known releases. T-DRV-2 without it reports an error and loads nothing.
 //!
 //! It writes `results.json` and `junit.xml` to `--out`, and each test's files to a folder named
 //! after its ID. `results.json` also says whether it ran elevated. Before any test it reads
@@ -31,17 +37,19 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use badwire_divert::windivert::DriverPins;
 use badwire_doctor::host::elevation;
 use badwire_vmtests::catalog::{self, Selection, Suite};
 use badwire_vmtests::guest::{self, VmId};
 use badwire_vmtests::report::{
     self, GuestReport, JUNIT_FILE, RESULTS_FILE, RESULTS_SCHEMA_VERSION,
 };
-use badwire_vmtests::{dispatch, drv};
+use badwire_vmtests::{dispatch, drv, drv2};
 
 const USAGE: &str = "\
 usage: badwire-vmtests [--suite smoke|full|soak] [--filter <id>] --out <dir> [--probe <path>]
                        [--vm-id <guid>] [--windivert <dir>] [--badwire <path>] [--variant]
+                       [--release <archive>]
        badwire-vmtests --list [--suite smoke|full|soak] [--filter <id>]";
 
 /// The parsed command line.
@@ -55,6 +63,8 @@ struct Args {
     windivert: Option<PathBuf>,
     badwire: Option<PathBuf>,
     variant: bool,
+    /// `--release`: the known release a round of T-DRV-2 loads.
+    release: Option<&'static DriverPins>,
     list: bool,
 }
 
@@ -82,6 +92,16 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--windivert" => parsed.windivert = Some(PathBuf::from(value("--windivert")?)),
             "--badwire" => parsed.badwire = Some(PathBuf::from(value("--badwire")?)),
             "--variant" => parsed.variant = true,
+            "--release" => {
+                let name = value("--release")?;
+                parsed.release = Some(drv2::known_release(&name).ok_or_else(|| {
+                    format!(
+                        "--release {name:?} is not the archive name of an official WinDivert \
+                         release: use one of WinDivert-2.2.2-A, WinDivert-2.2.1-A, \
+                         WinDivert-2.2.0-A, WinDivert-2.2.0-B or WinDivert-2.2.0-C"
+                    )
+                })?);
+            }
             "--list" => parsed.list = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -96,18 +116,30 @@ fn parse(args: &[String]) -> Result<Args, String> {
 /// T-DRV-1 alone. Any other selection, a suite or a prefix that takes in more tests, would run
 /// those tests too, or report T-DRV-1's variant result among a suite's.
 fn variant_problem(selection: &Selection) -> Option<String> {
+    alone_problem("--variant", drv::ID, selection)
+}
+
+/// Why `--release` cannot be used with `selection`, if it cannot: it names the release of one
+/// round of T-DRV-2, which runs alone, and no other test may run under it.
+fn release_problem(selection: &Selection) -> Option<String> {
+    alone_problem("--release", drv2::ID, selection)
+}
+
+/// Why `flag` cannot be used with `selection`, unless it selects the test `id` and nothing else.
+fn alone_problem(flag: &str, id: &str, selection: &Selection) -> Option<String> {
     let ids = |entries: &[&catalog::Entry]| -> Vec<&'static str> {
         entries.iter().map(|entry| entry.id).collect()
     };
-    if ids(&selection.run) == [drv::ID] && selection.not_implemented.is_empty() {
+    if ids(&selection.run) == [id] && selection.not_implemented.is_empty() {
         return None;
     }
     let mut selected = ids(&selection.run);
     selected.extend(ids(&selection.not_implemented));
     Some(format!(
-        "--variant is for a run of {} alone (--filter {}, without --suite); this run selects {}",
-        drv::ID,
-        drv::ID,
+        "{flag} is for a run of {id} alone (--filter {id}{}); this run selects {}",
+        // A round of T-DRV-2 may come from `--suite full --filter T-DRV-2`, which selects it
+        // alone too; a variant run never has a suite.
+        if flag == "--variant" { ", without --suite" } else { "" },
         selected.join(", ")
     ))
 }
@@ -130,6 +162,12 @@ fn main() -> ExitCode {
     };
     if args.variant
         && let Some(problem) = variant_problem(&selection)
+    {
+        eprintln!("badwire-vmtests: {problem}\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    if args.release.is_some()
+        && let Some(problem) = release_problem(&selection)
     {
         eprintln!("badwire-vmtests: {problem}\n{USAGE}");
         return ExitCode::from(2);
@@ -189,6 +227,7 @@ fn main() -> ExitCode {
         windivert: args.windivert.as_deref(),
         badwire: args.badwire.as_deref(),
         variant,
+        release: args.release,
     };
     let mut tests = Vec::new();
     for entry in selection.run.iter().chain(&selection.not_implemented) {
@@ -299,6 +338,49 @@ mod tests {
         }
         let problem = variant_problem(&select(None, Some("T-DRV"))).unwrap();
         assert!(problem.ends_with("this run selects T-DRV-1, T-DRV-2"), "{problem}");
+    }
+
+    #[test]
+    fn a_release_is_a_known_archive_name_and_selects_t_drv_2_alone() {
+        assert_eq!(args(&["--out", "r"]).unwrap().release, None);
+        let parsed = args(&["--filter", "T-DRV-2", "--release", "WinDivert-2.2.0-B", "--out", "r"]);
+        let release = parsed.unwrap().release.unwrap();
+        assert_eq!(release.name, "WinDivert 2.2.0-B x64");
+        for unknown in ["WinDivert-2.2.3-A", "windivert-2.2.2-a", "WinDivert 2.2.2-A x64", "x"] {
+            let error = args(&["--release", unknown, "--out", "r"]).unwrap_err();
+            assert!(error.starts_with(&format!("--release {unknown:?} is not")), "{error}");
+        }
+        assert_eq!(
+            args(&["--out", "r", "--release"]),
+            Err(String::from("--release needs a value"))
+        );
+        let select = |suite, filter| catalog::select(suite, filter).unwrap();
+        assert_eq!(release_problem(&select(None, Some("T-DRV-2"))), None);
+        assert_eq!(release_problem(&select(None, Some("t-drv-2"))), None);
+        // A suite that selects T-DRV-2 alone is a round too, so the message does not forbid one.
+        assert_eq!(release_problem(&select(Some(Suite::Full), Some("T-DRV-2"))), None);
+        let problem = release_problem(&select(None, Some("T-DRV"))).unwrap();
+        assert!(
+            problem.starts_with("--release is for a run of T-DRV-2 alone (--filter T-DRV-2); ")
+        );
+        for (suite, filter) in [
+            (Some(Suite::Full), None),
+            (Some(Suite::Full), Some("T-DRV")),
+            (None, Some("T-DRV-1")),
+            (None, Some("T-DRV")),
+            (None, Some("T-SMOKE-1")),
+        ] {
+            let problem = release_problem(&select(suite, filter)).unwrap();
+            assert!(
+                problem.starts_with("--release is for a run of T-DRV-2 alone"),
+                "{suite:?} {filter:?}: {problem}"
+            );
+        }
+        // A variant run is of T-DRV-1 alone, a round of T-DRV-2 alone: no selection takes both.
+        let both = select(None, Some("T-DRV"));
+        assert!(variant_problem(&both).is_some() && release_problem(&both).is_some());
+        let two = select(None, Some("T-DRV-2"));
+        assert!(variant_problem(&two).is_some());
     }
 
     #[test]
