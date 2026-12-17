@@ -52,10 +52,12 @@ pub enum Outcome {
     /// Under enforcement, Windows refused the open with one of [`BLOCK_CODES`].
     Blocked,
     /// Under enforcement, the test's open of the release returned no handle and was not refused
-    /// with one of [`BLOCK_CODES`]: it failed with another error, or the round stopped before it
-    /// (files that did not verify, a library that did not load, an open with
-    /// `WINDIVERT_FLAG_NO_INSTALL` that was not refused, which means that some WinDivert driver
-    /// was already loaded). Not a refusal by Windows, so never part of a no-go verdict.
+    /// with one of [`BLOCK_CODES`]: it failed with another error, or the test failed the round
+    /// before it, for example because the files did not verify, the library did not load, or
+    /// the open with `WINDIVERT_FLAG_NO_INSTALL` was not refused with 1060 as it must be (it
+    /// opened, which means that some WinDivert driver was already loaded; it failed with
+    /// another code; it left a service or its registry key; or its handle did not close). Not
+    /// a refusal by Windows, so never part of a no-go verdict.
     Failed,
     /// The Windows Driver Policy was not in enforcement mode, or its mode could not be read:
     /// the driver was not loaded. Neither a pass nor a block.
@@ -121,7 +123,10 @@ pub fn known_release(archive: &str) -> Option<&'static DriverPins> {
 }
 
 /// What a T-DRV-2 evidence document, `T-DRV-2/evidence.json`, says came of its round. Read by
-/// the test itself for its message and by the harness for the verdict, so both say the same:
+/// the test itself for its message and its `outcome`, and by the harness as the start of the
+/// round's outcome in `summary.json`. The two can differ: the harness's outcome is the one that
+/// counts, and it is `error` where the evidence says `loaded` or `blocked` but `policy-after`
+/// did not read enforcement, or the round's results or evidence are a fault of the run:
 ///
 /// - `enforcement` is missing: the round ended before its gate, [`Outcome::Error`];
 /// - `enforcement.mode` is not `enforcement`, or is null because it could not be read:
@@ -179,23 +184,45 @@ pub fn outcome(evidence: &Value) -> Outcome {
     }
 }
 
-/// Why T-DRV-2 evidence contradicts itself, if it does: it records a verification or an open
-/// past a gate that stopped the round, or a handle that opened without the driver reporting
-/// version 2.2. [`outcome`] makes both an [`Outcome::Error`]; the harness also makes them a
+/// Why T-DRV-2 evidence contradicts itself, if it does: it records a verification, a load or an
+/// open with no reading of the policy or past a gate that stopped the round, a load or an open
+/// under enforcement without a verification that passed, or a handle that opened without the
+/// driver reporting version 2.2. [`outcome`] makes both an [`Outcome::Error`]; the harness also makes them a
 /// fault of the run, since they are neither a finding about the release nor a round that
 /// merely broke.
 pub fn contradiction(evidence: &Value) -> Option<&'static str> {
-    if evidence["test"].as_str() != Some(ID) || !evidence["enforcement"].is_object() {
+    // What the test records only after the gate, and only after a verification that passed.
+    const PAST_THE_GATE: [&str; 5] = ["verification", "load", "no_install", "open", "version"];
+    const PAST_THE_VERIFICATION: [&str; 4] = ["load", "no_install", "open", "version"];
+    let recorded = |keys: &[&str]| keys.iter().any(|key| !evidence[*key].is_null());
+    if evidence["test"].as_str() != Some(ID) {
         return None;
     }
-    if evidence["enforcement"]["mode"].as_str() != Some(ENFORCEMENT) {
-        if !evidence["open"].is_null() || !evidence["verification"].is_null() {
+    if !evidence["enforcement"].is_object() {
+        if recorded(&PAST_THE_GATE) {
             return Some(
-                "it records a verification or an open past a gate that stopped the round, \
-                 before which nothing is verified or opened",
+                "it has no reading of the policy at all, yet records a verification, a load or \
+                 an open, which come only after the gate",
             );
         }
         return None;
+    }
+    if evidence["enforcement"]["mode"].as_str() != Some(ENFORCEMENT) {
+        if recorded(&PAST_THE_GATE) {
+            return Some(
+                "it records a verification, a load or an open past a gate that stopped the \
+                 round, before which nothing is verified, loaded or opened",
+            );
+        }
+        return None;
+    }
+    if evidence["verification"]["passed"].as_bool() != Some(true)
+        && recorded(&PAST_THE_VERIFICATION)
+    {
+        return Some(
+            "it records a load or an open without a verification that passed, which the test \
+             makes first",
+        );
     }
     let version = &evidence["version"];
     if evidence["open"]["ok"].as_bool() == Some(true)
@@ -230,10 +257,16 @@ mod tests {
 
     use super::*;
 
-    /// Evidence of a round that passed the gate, whose open did `open` and read `version`.
+    /// Evidence of a round whose gate read `mode`, whose open did `open` and read `version`.
+    /// A round that opened verified its files first, as the test does.
     fn evidence(mode: Value, open: Value, version: Value, result: &str) -> Value {
+        let verification = if open.is_null() {
+            Value::Null
+        } else {
+            json!({ "passed": true, "release": "WinDivert 2.2.2-A x64" })
+        };
         json!({ "schema_version": 2, "test": ID, "enforcement": { "mode": mode },
-            "open": open, "version": version, "result": result })
+            "verification": verification, "open": open, "version": version, "result": result })
     }
 
     fn opened() -> Value {
@@ -306,6 +339,31 @@ mod tests {
         let mut verified = gated.clone();
         verified["verification"] = json!({ "passed": false });
         assert!(contradiction(&verified).is_some());
+        // No reading of the gate at all, and still something past it.
+        let mut no_reading = gated.clone();
+        no_reading["enforcement"] = Value::Null;
+        assert_eq!(contradiction(&no_reading), None, "a round that ended before its gate");
+        no_reading["open"] = opened();
+        assert!(contradiction(&no_reading).unwrap().contains("no reading"));
+        no_reading.as_object_mut().unwrap().remove("enforcement");
+        assert!(contradiction(&no_reading).is_some());
+        let mut loaded_library = gated.clone();
+        loaded_library["enforcement"] = Value::Null;
+        loaded_library["load"] = json!({ "ok": true });
+        assert!(contradiction(&loaded_library).is_some());
+        // Under enforcement, nothing past the verification without one that passed.
+        let mut unverified = evidence(json!("enforcement"), refused(2), Value::Null, "failed");
+        unverified["verification"] = Value::Null;
+        assert_eq!(outcome(&unverified), Outcome::Failed);
+        assert!(contradiction(&unverified).unwrap().contains("verification"));
+        unverified["verification"] = json!({ "passed": false, "release": null });
+        assert!(contradiction(&unverified).is_some());
+        unverified["verification"] = json!({ "passed": true, "release": "WinDivert 2.2.2-A x64" });
+        assert_eq!(contradiction(&unverified), None);
+        // Files that did not verify, and nothing after: no contradiction.
+        let mut refused_files = evidence(json!("enforcement"), Value::Null, Value::Null, "failed");
+        refused_files["verification"] = json!({ "passed": false, "release": null });
+        assert_eq!(contradiction(&refused_files), None);
         // A handle without version 2.2.
         for version in [Value::Null, json!({ "major": 2 }), json!({ "major": 2, "minor": 1 })] {
             let other = evidence(json!("enforcement"), opened(), version.clone(), "failed");

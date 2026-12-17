@@ -153,6 +153,9 @@ pub(crate) struct RoundReport {
     /// entry.
     #[serde(skip)]
     pub(crate) duration_s: f64,
+    /// Whether the round got past its restore and start. Not part of the round's entry.
+    #[serde(skip)]
+    pub(crate) started: bool,
 }
 
 impl RoundReport {
@@ -170,6 +173,7 @@ impl RoundReport {
             message: String::new(),
             artefacts: Vec::new(),
             duration_s: 0.0,
+            started: false,
         }
     }
 
@@ -443,6 +447,7 @@ impl Run<'_> {
         }
         self.restore_and_start().map_err(Halt::into_reason)?;
         self.restored = true;
+        round.started = true;
         self.round_in_guest(plan, built, archive, &mut round);
         for file in
             ["policy-before.json", "policy-before.txt", "policy-after.json", "policy-after.txt"]
@@ -589,6 +594,9 @@ impl Run<'_> {
             );
         }
         let outcome = drv2::outcome(&evidence);
+        // What the evidence records stays in the round's entry, whatever becomes of the round.
+        round.error_code = drv2::open_error(&evidence);
+        round.driver_version = drv2::driver_version(&evidence);
         // Evidence that contradicts itself is a fault of the run, as evidence that is not the
         // round's is, even beside a release that loaded.
         if let Some(why) = drv2::contradiction(&evidence) {
@@ -627,8 +635,6 @@ impl Run<'_> {
             );
         }
         round.outcome = outcome;
-        round.error_code = drv2::open_error(&evidence);
-        round.driver_version = drv2::driver_version(&evidence);
         round.message = said.clone();
         // A load or a block shows something of the enforcing policy only if the policy still
         // enforced after the round: otherwise the round is an error, which neither passes the
@@ -668,6 +674,14 @@ impl Run<'_> {
                 found.result.name()
             ));
         }
+        // A refusal fails the test's round; any other result beside a block is said too.
+        if outcome == Outcome::Blocked && found.result != TestResult::Failed {
+            self.warnings.push(format!(
+                "T-DRV-2: {} was blocked under enforcement, but its round reported {}: {said}",
+                archive.release,
+                found.result.name()
+            ));
+        }
     }
 
     /// Ends the round as an error because what it collected cannot be read, is not this round's
@@ -689,8 +703,9 @@ impl Run<'_> {
     pub(super) fn rounds_result(&mut self, reason: Option<&str>) -> (TestReport, DriverPolicyRun) {
         // A run refused before its first round, or stopped in it, still lists every release.
         let mut rounds = std::mem::take(&mut self.rounds);
-        // A round started when it got past its restore; one that did not is `not_run`.
-        let started = rounds.iter().any(|round| round.outcome != Outcome::NotRun);
+        // A round started when it got past its restore: one that is `not_run`, or whose folder
+        // could not be made, never did.
+        let started = rounds.iter().any(|round| round.started);
         for name in drv2::archives().into_iter().skip(rounds.len()) {
             let mut round = RoundReport::new(&name, &drv2::release_name(&name));
             round.outcome = Outcome::NotRun;

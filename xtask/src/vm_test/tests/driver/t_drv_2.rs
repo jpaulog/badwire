@@ -653,6 +653,32 @@ fn a_round_whose_folder_cannot_be_made_fails_the_run() {
 }
 
 #[test]
+fn a_first_round_without_a_folder_and_a_second_without_a_restore_say_not_run() {
+    let bench = rounds_bench(
+        enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
+        [0, 1, 2, 3, 4].map(loaded_guest),
+    );
+    fs::create_dir_all(bench.dir.join("T-DRV-2")).unwrap();
+    fs::write(round_dir(&bench, NAMES[0]), "in the way").unwrap();
+    bench.runner.set("restore", vec![Answer::Throw("The checkpoint is gone.")]);
+    let summary = run_rounds(&bench);
+    assert!(!summary.passed());
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[0].outcome, Outcome::Error);
+    assert!(run.rounds[0].message.contains("could not be created"), "{}", run.rounds[0].message);
+    assert!(run.rounds[1..].iter().all(|round| round.outcome == Outcome::NotRun));
+    // The first round has no steps: it was never restored.
+    assert!(round_steps(&summary, NAMES[0]).is_empty());
+    assert_eq!(bench.runner.count("policy"), 0);
+    // No round got past its restore, so the test was not run.
+    let message = t_drv_2(&summary).message.as_deref().unwrap();
+    assert!(message.starts_with("not run: "), "{message}");
+    let reason = summary.reason.as_deref().unwrap();
+    assert!(reason.contains(&format!("{}: ", NAMES[0])), "{reason}");
+    assert!(reason.contains("The checkpoint is gone."), "{reason}");
+}
+
+#[test]
 fn a_last_round_whose_vm_stops_answering_is_still_followed_by_the_final_restore() {
     let bench = rounds_bench(
         enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),
@@ -838,7 +864,7 @@ fn evidence_that_does_not_match_the_round_is_an_error() {
     assert!(run.rounds[2].message.contains("reported passed"), "{}", run.rounds[2].message);
     assert!(run.rounds[3].message.contains("evidence.json"), "{}", run.rounds[3].message);
     assert!(
-        run.rounds[4].message.contains("no verification that passed"),
+        run.rounds[4].message.contains("verification that passed"),
         "{}",
         run.rounds[4].message
     );
@@ -875,8 +901,31 @@ fn evidence_past_a_stopped_gate_or_an_unversioned_handle_fails_the_run_beside_a_
         Value::Null,
         "failed",
     );
+    let base = |mode: Value| {
+        json!({ "schema_version": 2, "test": "T-DRV-2", "release_asked": RELEASES[1],
+            "enforcement": { "mode": mode }, "variant": false, "complete": true,
+            "verification": null, "load": null, "no_install": null, "open": null,
+            "version": null, "result": "error" })
+    };
+    // A verification alone, past a gate that stopped the round.
+    let mut verified_past_the_gate = base(json!("evaluation"));
+    verified_past_the_gate["verification"] = json!({ "passed": true, "release": RELEASES[1] });
+    // No gate reading at all, and still an open.
+    let mut no_reading = base(Value::Null);
+    no_reading["enforcement"] = Value::Null;
+    no_reading["open"] = json!({ "ok": true, "error": null });
+    let mut no_key = no_reading.clone();
+    no_key.as_object_mut().unwrap().remove("enforcement");
+    // Under enforcement, an open refused with another code but no verification that passed.
+    let mut unverified_open = base(json!("enforcement"));
+    unverified_open["open"] = json!({ "ok": false, "error": { "code": 2 } });
+    unverified_open["result"] = json!("failed");
     for (case, contradicting, said) in [
         ("an open past the gate", past_the_gate, "past a gate"),
+        ("a verification past the gate", verified_past_the_gate.to_string(), "past a gate"),
+        ("enforcement null", no_reading.to_string(), "no reading"),
+        ("enforcement missing", no_key.to_string(), "no reading"),
+        ("an open without a verification", unverified_open.to_string(), "verification"),
         ("version 2.1", other_version, "version"),
         ("no version", no_version, "version"),
     ] {
@@ -893,6 +942,13 @@ fn evidence_past_a_stopped_gate_or_an_unversioned_handle_fails_the_run_beside_a_
         assert!(!summary.passed(), "{case}");
         let reason = summary.reason.as_deref().unwrap();
         assert!(reason.contains(&format!("{}: ", NAMES[1])), "{case}: {reason}");
+        // What the round recorded stays in summary.json.
+        if case == "version 2.1" {
+            assert_eq!(run.rounds[1].driver_version.as_deref(), Some("2.1"));
+        }
+        if case == "an open without a verification" {
+            assert_eq!(run.rounds[1].error_code, Some(2));
+        }
     }
 }
 
@@ -925,6 +981,59 @@ fn a_failed_round_whose_policy_after_is_not_enforcement_stays_failed_with_a_warn
     // The other rounds' policy-after read enforcement: no warning for them.
     assert_eq!(
         summary.warnings.iter().filter(|warning| warning.contains("policy-after read")).count(),
+        1
+    );
+
+    // The same round with a policy-after that could not be taken.
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    guests[2] = (
+        round_results("failed", &format!("{}: failed: WinDivertOpen failed: 2", RELEASES[2])),
+        refused(RELEASES[2], 2),
+    );
+    let mut policies = Vec::new();
+    for index in 0..5 {
+        policies.push(policy_with("enforcement", json!([])));
+        policies.push(if index == 2 {
+            Answer::Throw("The policy report could not run.")
+        } else {
+            policy_with("enforcement", json!([]))
+        });
+    }
+    let bench = rounds_bench(policies, guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[2].outcome, Outcome::Failed);
+    assert_eq!(run.rounds[2].policy_mode_after, None);
+    assert!(
+        summary.warnings.iter().any(|warning| warning.starts_with(
+            "T-DRV-2: WinDivert 2.2.0-A x64: policy-after could not read the mode of the Windows \
+             Driver Policy, not enforcement"
+        )),
+        "{:?}",
+        summary.warnings
+    );
+}
+
+#[test]
+fn a_blocked_round_whose_test_reported_an_error_stays_blocked_with_a_warning() {
+    let mut guests = [0, 1, 2, 3, 4].map(|index| blocked_guest(index, 1275));
+    guests[3].0 = round_results("error", "WinDivert 2.2.0-B x64: blocked: the cleanup broke");
+    let bench = rounds_bench(enforcing([0, 1, 2, 3, 4].map(|_| json!([]))), guests);
+    let summary = run_rounds(&bench);
+    let run = rounds(&summary);
+    assert_eq!(run.rounds[3].outcome, Outcome::Blocked);
+    assert_eq!(run.verdict, RoundsVerdict::AllBlocked);
+    assert!(
+        summary.warnings.iter().any(|warning| warning.starts_with(
+            "T-DRV-2: WinDivert 2.2.0-B x64 was blocked under enforcement, but its round \
+             reported error: "
+        )),
+        "{:?}",
+        summary.warnings
+    );
+    // A blocked round that reported failed, as a refusal does, has no such warning.
+    assert_eq!(
+        summary.warnings.iter().filter(|warning| warning.contains("was blocked under")).count(),
         1
     );
 }
@@ -1177,19 +1286,19 @@ fn the_archives_of_t_drv_2_are_named_after_the_known_releases() {
     config.windivert.as_mut().unwrap().variants[0].name = String::from("WinDivert-2.2.1-Z");
     let problem = round_archives(&config).unwrap_err();
     assert!(problem.contains("[windivert.variants.\"WinDivert-2.2.1-A\"]"), "{problem}");
-    // The release badwire ships comes from [windivert] only: a variant table of its name does
-    // not stand in for it.
+    // The release badwire ships comes from [windivert] only: a [windivert] whose archive is
+    // named after another release is refused, with no variant table of the shipped name.
     let mut config = rounds_config();
     let windivert = config.windivert.as_mut().unwrap();
     windivert.archive = PathBuf::from("spikes/driver-probe/variants/WinDivert-2.2.1-A.zip");
-    windivert.variants.push(VariantConfig {
-        name: String::from(NAMES[0]),
-        archive: PathBuf::from("spikes/driver-probe/variants/WinDivert-2.2.2-A.zip"),
-        sha256: PIN.to_owned(),
-    });
     let problem = round_archives(&config).unwrap_err();
-    assert!(problem.contains("[windivert]"), "{problem}");
-    assert!(problem.contains("WinDivert-2.2.2-A"), "{problem}");
+    assert!(
+        problem
+            .contains("the release badwire ships, WinDivert-2.2.2-A, comes from [windivert] only"),
+        "{problem}"
+    );
+    assert!(problem.contains("WinDivert-2.2.1-A.zip"), "{problem}");
+    assert!(!problem.contains("remove that table"), "{problem}");
     // Nor may one sit beside a correct [windivert]: such a table is refused, not skipped.
     let mut config = rounds_config();
     config.windivert.as_mut().unwrap().variants.push(VariantConfig {
@@ -1199,6 +1308,7 @@ fn the_archives_of_t_drv_2_are_named_after_the_known_releases() {
     });
     let problem = round_archives(&config).unwrap_err();
     assert!(problem.contains("[windivert.variants.\"WinDivert-2.2.2-A\"]"), "{problem}");
+    assert!(problem.contains("remove that table"), "{problem}");
     // And a run with it is refused before the VM is touched.
     let bench = rounds_bench(
         enforcing([0, 1, 2, 3, 4].map(|_| json!([]))),

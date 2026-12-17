@@ -470,7 +470,8 @@ a clean setup check (15 ok, 2 warnings):
   copied into the VM, and no driver was verified, loaded or opened.
 - `final-restore` and `final-start` followed, so `summary.json` holds six restores.
 - Every round's outcome is `not_enforcing`, the verdict is `not_run_under_enforcement`, the
-  test's result is `error`, and the run exited with 1 after 117 seconds.
+  test's result is `error`, and the run took 117 seconds. The command's exit code, as seen on
+  the console, was 1; the run folder does not record an exit code.
 
 A second run at the branch's last code commit (`f40e71f`, run folder `2026-12-17T01-22-56Z`)
 gave the same result in 108 seconds: `evaluation` in every round, nothing copied or loaded,

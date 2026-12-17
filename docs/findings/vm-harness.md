@@ -3139,8 +3139,8 @@ was loaded for this part, and the branch past the gate has never run on a VM.
 
 ### Decisions where the spec was silent
 
-Each is stated in section 12 (T-DRV-2, Selection, Policy evidence and `summary.json`) as of
-the second review's fixes; the alternative is what was not done.
+Each is stated in section 12 (T-DRV-2, Selection, Policy evidence, the watchdog bullet and
+`summary.json`) as of the fourth review's fixes; the alternative is what was not done.
 
 - T-DRV-2 runs only alone; selected with other tests it is reported as an error, not refused
   as a usage error. A refusal would have stopped every `--suite full` run before it started.
@@ -3178,7 +3178,17 @@ the second review's fixes; the alternative is what was not done.
 - Events 3077 are told apart by record ID, and by time for an event that has none; an event
   with neither is not counted, and when either report cannot list the events the round's
   `events_3077` is null (unknown), not "all new".
-- A round whose host folder cannot be made is an `error` and fails the run.
+- A round whose host folder cannot be made is an `error` and fails the run; its VM is not
+  restored, so it does not count as a round that got past its restore, and a run in which no
+  round did says `not run:`.
+- Evidence that contradicts itself is a fault of the run: a verification, a load or an open
+  with no reading of the policy or past a gate that stopped the round; a load or an open under
+  enforcement without a verification that passed; a handle without version 2.2. The round's
+  error code and driver version stay in its entry.
+- A `blocked` round whose test reported another result than `failed` keeps `blocked`, with a
+  warning, as a `loaded` round does for a result other than `passed`.
+- The round's outcome in `summary.json` is the harness's and wins over the evidence's own
+  `outcome`, which can say `loaded` or `blocked` where the harness says `error`.
 - The archive of 2.2.2-A, the release badwire ships, comes from `[windivert]` only, whose
   file stem must name that release; a `[windivert.variants]` table of that name is refused,
   before the VM is touched, even beside a correct `[windivert]`. The other four come from `[windivert.variants]` tables named after their
@@ -3191,8 +3201,8 @@ on the test VM, which is in evaluation mode (17 December 2026: commit `bd5118d`,
 `2026-12-17T01-13-43Z`, and commit `f40e71f`, run folder `2026-12-17T01-22-56Z`). In both,
 `policy-before` read `evaluation` in all five rounds, no round copied, loaded or opened
 anything, six restores are in `summary.json`, the verdict was `not_run_under_enforcement`
-and the run exited with 1, after 117 and 108 seconds (`driver-policy.md`, "T-DRV-2 in the
-harness"). Still unverified: how long a run of six
+and the runs took 117 and 108 seconds; the command's exit code, as seen on the console, was
+1, which the run folder does not record (`driver-policy.md`, "T-DRV-2 in the harness"). Still unverified: how long a run of six
 restores takes when the rounds go on past the gate (every call has
 its own limit, and the `run` step of a round has T-DRV-2's 10 minutes plus one; the run as a
 whole has no limit of its own);

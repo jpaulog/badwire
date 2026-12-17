@@ -2650,6 +2650,8 @@ fn a_round_of_t_drv_2_loads_only_after_the_policy_reads_enforcement() {
     assert_eq!(last["enforcement"]["problem"], Value::Null);
     assert_eq!(last["outcome"], "loaded");
     assert_eq!(crate::drv2::outcome(last), crate::drv2::Outcome::Loaded);
+    // The evidence the guest writes never reads as contradicting itself to the harness.
+    assert_eq!(crate::drv2::contradiction(last), None);
     // What the harness asks of a loaded round's evidence before it takes the load.
     assert_eq!(last["verification"]["passed"], true);
     assert_eq!(last["verification"]["release"], crate::drv2::release_name("WinDivert-2.2.1-A"));
@@ -2717,6 +2719,7 @@ fn outside_enforcement_a_round_of_t_drv_2_verifies_loads_and_opens_nothing() {
         assert_eq!(last["enforcement"]["mode"], json!(mode), "{said}");
         assert_eq!(last["outcome"], "not_enforcing", "{said}");
         assert_eq!(crate::drv2::outcome(last), crate::drv2::Outcome::NotEnforcing);
+        assert_eq!(crate::drv2::contradiction(last), None, "{said}");
         drop(state);
         let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
         assert!(
@@ -2750,6 +2753,7 @@ fn a_blocked_open_under_enforcement_is_blocked_with_its_code_and_the_service_is_
         let last = state.saves.last().unwrap();
         assert_eq!(last["open"]["error"]["code"], code);
         assert_eq!(last["outcome"], "blocked");
+        assert_eq!(crate::drv2::contradiction(last), None, "{code}");
         // What the harness asks of a blocked round's evidence before it takes the block.
         assert_eq!(last["verification"]["passed"], true);
         assert_eq!(last["verification"]["release"], crate::drv2::release_name("WinDivert-2.2.0-A"));
@@ -2770,6 +2774,7 @@ fn other_ends_under_enforcement_are_failed_or_error_and_never_loaded() {
     let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
     assert_eq!(evidence.result, Some(TestResult::Failed));
     assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "failed");
+    assert_eq!(crate::drv2::contradiction(fake.0.borrow().saves.last().unwrap()), None);
     // Access denied says that the process was not elevated: no result about the driver.
     let fake = Fake::with(|state| state.open_error = Some(Win32Error::new(5)));
     let evidence = fake.run_enforcing(&WINDIVERT_2_2_2_A);
@@ -2783,6 +2788,7 @@ fn other_ends_under_enforcement_are_failed_or_error_and_never_loaded() {
     assert_eq!(evidence.result, Some(TestResult::Failed));
     assert!(evidence.reasons[0].starts_with("the driver reports version 2.1, not 2.2"));
     assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "error");
+    assert!(crate::drv2::contradiction(fake.0.borrow().saves.last().unwrap()).is_some());
     // A driver that loaded and whose service could not be removed was still loaded: the
     // round fails, and says so.
     let fake = Fake::with(|state| state.stop_refused = true);
@@ -2807,6 +2813,7 @@ fn files_of_another_release_than_the_one_asked_for_are_not_loaded() {
     // The files are shown against the pins of the release that was asked for.
     assert_eq!(evidence.files[0].pinned_sha256, WINDIVERT_2_2_1_A.dll.to_string());
     assert_eq!(fake.0.borrow().saves.last().unwrap()["outcome"], "failed");
+    assert_eq!(crate::drv2::contradiction(fake.0.borrow().saves.last().unwrap()), None);
     let message = report(&evidence, 1.0, Vec::new()).message.unwrap();
     assert!(
         message.starts_with("WinDivert 2.2.1-A x64: failed: the driver was not loaded: "),
