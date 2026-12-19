@@ -76,7 +76,7 @@ pub struct EngineConfig {
     /// The lag, `now` minus a packet's capture time at ingest, above which
     /// the engine counts as behind. It counts as caught up again when the
     /// lag falls below half of it (specification, section 10). Default
-    /// 20 ms. With zero, any lag puts the engine behind and nothing brings
+    /// 20 ms. With zero, any lag above zero puts the engine behind and nothing brings
     /// it back, since no lag is below zero; zero suits tests only.
     // TODO(interface-questions Q29): decided; the default is confirmed
     // against M1's performance baseline.
@@ -322,6 +322,14 @@ struct Work {
     place: usize,
     direction: Direction,
     captured: Nanos,
+    /// When the packet reached the module at `place` on its own course
+    /// (`Ctx::arrived`): its capture time, at most the time of the ingest,
+    /// until a hold moves it. A hold that held the packet moves it to the
+    /// deadline the packet resumed at, and a hold that was already over
+    /// moves it to the end of that hold. A module that passes the packet
+    /// on moves no time, and a duplicate starts from the arrival of the
+    /// packet it copies.
+    arrived: Nanos,
 }
 
 /// Where a packet that leaves for the wire during one call goes: to the
@@ -350,17 +358,6 @@ impl Wire<'_> {
         match self {
             Wire::Due => now,
             Wire::Out(_, at) => (*at).min(now),
-        }
-    }
-
-    /// The time a packet reached the module it is at (`Ctx::arrived`): the
-    /// time it was captured at, or during a poll the deadline it resumed
-    /// at. A module that passes a packet on moves no time, so this is the
-    /// same at every module one call takes the packet through.
-    fn arrived(&self, now: Nanos, captured: Nanos) -> Nanos {
-        match self {
-            Wire::Due => captured.min(now),
-            Wire::Out(..) => self.time(now),
         }
     }
 }
@@ -526,7 +523,7 @@ impl Engine {
         }
         match fate {
             Fate::Chain => {
-                let work = Work { packet: pkt, place: 0, direction, captured };
+                let work = Work { packet: pkt, place: 0, direction, captured, arrived: captured };
                 self.run(slot, instance, work, now, &mut Wire::Due);
                 self.settle_timers();
             }
@@ -583,8 +580,7 @@ impl Engine {
     /// Runs one packet through the chain until it leaves it, is dropped or
     /// is held. Duplicates it makes on the way are queued in `work`.
     fn run_one(&mut self, slot: usize, instance: u64, work: Work, now: Nanos, wire: &mut Wire<'_>) {
-        let Work { mut packet, mut place, direction, captured } = work;
-        let arrived = wire.arrived(now, captured);
+        let Work { mut packet, mut place, direction, captured, mut arrived } = work;
         loop {
             let Some(rule) = self.table.get_mut(slot, instance) else {
                 // The rule is gone. No command runs inside a call, so this
@@ -614,12 +610,22 @@ impl Engine {
                 Verdict::Pass | Verdict::Queued => module_counts.passed.add_packet(len),
                 Verdict::HoldUntil(at) if at <= wire.time(now) => {
                     module_counts.passed.add_packet(len);
+                    // The hold is over, and it ended at `at`: the next
+                    // module's hold counts from there, as it would had the
+                    // engine seen the packet in time to hold it. `at` is
+                    // at most `now`, so the arrival stays at most `now`.
+                    arrived = arrived.max(at);
                 }
                 Verdict::HoldUntil(at) => {
+                    // A hold that is over by `now` can only come from a
+                    // packet that resumes in a late poll. It puts the
+                    // packet in its place among the others, the packet
+                    // leaves in this same poll, and so the cap does not
+                    // refuse it: its time has come (section 10).
                     let total = self
                         .held_bytes
                         .checked_add(cost(&packet))
-                        .filter(|&total| total <= self.cfg.held_cap_bytes);
+                        .filter(|&total| total <= self.cfg.held_cap_bytes || at <= now);
                     let Some(total) = total else {
                         // The cap: the packet is tail-dropped (section 10).
                         module_counts.dropped.add_packet(len);
@@ -672,6 +678,7 @@ impl Engine {
                                 place: next,
                                 direction,
                                 captured,
+                                arrived,
                             });
                         }
                     }
@@ -841,6 +848,8 @@ impl Engine {
             place: held.place.saturating_add(1),
             direction: held.direction,
             captured: held.captured,
+            // The packet goes on from the deadline it resumed at.
+            arrived: held.at.min(now),
         };
         self.run(held.slot, held.instance, work, now, &mut Wire::Out(out, held.at));
     }
@@ -1097,6 +1106,13 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn held_len(&self) -> usize {
         self.held.len()
+    }
+
+    /// The bytes the engine counts against the held-packet cap, and the
+    /// bytes the packets it holds really take: the two are always equal.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> (u64, u64) {
+        (self.held_bytes, self.held.iter().map(|held| cost(&held.packet)).sum())
     }
 
     /// How many entries the timer heap holds, stale ones included, and how

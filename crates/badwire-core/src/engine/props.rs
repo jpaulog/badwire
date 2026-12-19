@@ -29,6 +29,9 @@ fn act() -> impl Strategy<Value = Act> {
         // Times around the host's clock, which starts at 1_000_000: some
         // holds are already over, most are not.
         (999_000_u64..1_050_000).prop_map(Act::HoldUntil),
+        // A hold counted from the packet's arrival: its capture time, or
+        // the end of the hold before it.
+        (0_u64..5_000).prop_map(Act::HoldFromArrival),
         (any::<u8>(), 0_u64..5_000)
             .prop_map(|(drop_below, max_hold)| Act::Random { drop_below, max_hold }),
         (0_u64..3_000, any::<bool>()).prop_map(|(after, rearm)| Act::Wake { after, rearm }),
@@ -302,6 +305,9 @@ impl Host {
         }
         let accounted = self.left.len() + self.rig.engine.inside();
         prop_assert_eq!(u64::try_from(accounted).unwrap(), self.ingested, "packets lost or made");
+        // The count the held-packet cap is compared with is exact.
+        let (counted, taken) = self.rig.engine.held_bytes();
+        prop_assert_eq!(counted, taken, "held bytes counted and taken");
 
         let mut stats = Stats::default();
         self.rig.engine.snapshot(Nanos::ZERO, &mut stats);

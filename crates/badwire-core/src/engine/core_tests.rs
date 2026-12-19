@@ -278,6 +278,15 @@ fn emit_sends_forged_copies_at_once_and_runs_duplicates_on() {
     let _ = rig.outbox.drain_packets();
     assert_eq!(rig.stats().modules(0)[1].up.matched.packets, 2);
     assert_eq!(rig.poll(100), (vec![1, 1], vec![]));
+    // Section 8: the duplicate counts at each later module and as `passed`
+    // for the rule, not as `matched`; the forged copy counts nowhere.
+    let stats = rig.stats();
+    let (rule, modules) = (&stats.rules()[0], stats.modules(0));
+    assert_eq!((rule.up.matched, rule.up.passed), (count(1, LEN), count(2, 2 * LEN)));
+    assert_eq!((rule.up.dropped, rule.up.held), (Count::default(), count(2, 2 * LEN)));
+    assert_eq!((modules[0].up.matched, modules[0].up.passed), (count(1, LEN), count(1, LEN)));
+    assert_eq!((modules[1].up.held, modules[1].up.passed), (count(2, 2 * LEN), count(2, 2 * LEN)));
+    assert_eq!(rule.held_packets, 0);
 }
 
 #[test]
@@ -291,6 +300,14 @@ fn replace_drops_the_packet_and_sends_the_forged_ones() {
     assert_eq!(rig.outbox.spent().len(), 1);
     let rest = rig.stats().modules(0)[1].up.matched;
     assert_eq!(rest, Count::default(), "not run through the rest of the chain");
+    // Section 8: the packet a module replaces counts as `dropped`, for the
+    // module and for the rule; the forged packets count nowhere.
+    let stats = rig.stats();
+    let (rule, first) = (&stats.rules()[0], &stats.modules(0)[0]);
+    assert_eq!((rule.up.matched, rule.up.dropped), (count(1, LEN), count(1, LEN)));
+    assert_eq!(rule.up.passed, Count::default());
+    assert_eq!((first.up.matched, first.up.dropped), (count(1, LEN), count(1, LEN)));
+    assert_eq!(first.up.passed, Count::default());
 }
 
 #[test]
@@ -325,6 +342,21 @@ fn held_packets_leave_by_deadline_and_equal_deadlines_in_arrival_order() {
     send_to(&mut rig, 80, 9, 250); // No rule's port: due at 250, between the two.
     assert_eq!(rig.next_deadline(), Some(200));
     assert_eq!(rig.poll(1_000), (vec![2, 4, 9, 1, 3], vec![]));
+}
+
+#[test]
+fn at_equal_deadlines_the_sequence_number_decides_not_the_order_of_the_holds() {
+    // Packet 1 is held until 100 and then, by its next module, until 200.
+    // Packet 2, ingested after it, is held until 200 at once, so its hold
+    // begins before packet 1's second one. At 200 packet 1 still goes
+    // first: it has the lower sequence number (section 2, Packet path).
+    let mut rig = Rig::new();
+    rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &[Act::Hold(100), Act::HoldUntil(200)]);
+    rig.add(Rule { predicate: port(54), ..rule(2, 0) }, &[Act::HoldUntil(200)]);
+    send_to(&mut rig, 53, 1, 0);
+    send_to(&mut rig, 54, 2, 0);
+    assert_eq!(rig.poll(100), (vec![], vec![]));
+    assert_eq!(rig.poll(200), (vec![1, 2], vec![]));
 }
 
 #[test]
@@ -420,6 +452,57 @@ fn holds_counted_from_arrival_add_up_however_late_the_poll() {
         .map(|entry| (tag(entry.packet()), deadline_of(entry.packet())))
         .collect();
     assert_eq!(sent, [(2, 140), (1, 150), (3, 160)]);
+}
+
+#[test]
+fn holds_counted_from_arrival_add_up_however_late_the_ingest() {
+    // Captured at 0, held for 30 and then for 90: due at 120, whether the
+    // engine sees the packet while the first hold would still run (20), at
+    // its end (30), or after it (50, 100, 119). A hold that is already
+    // over moves the packet's arrival to its end.
+    for seen in [0, 20, 30, 50, 100, 119] {
+        let mut rig = Rig::new();
+        rig.add(rule(1, 0), &[Act::HoldFromArrival(30), Act::HoldFromArrival(90)]);
+        rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 0), seen);
+        assert_eq!(rig.poll(119), (vec![], vec![]), "seen at {seen}");
+        assert_eq!(rig.poll(120), (vec![1], vec![]), "seen at {seen}");
+    }
+    // Seen after both holds ended: it leaves at once, and neither held it.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::HoldFromArrival(30), Act::HoldFromArrival(90)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 0), 200);
+    assert_eq!(rig.poll(200), (vec![1], vec![]));
+    assert_eq!(rig.stats().rules()[0].up.held, Count::default());
+}
+
+#[test]
+fn a_duplicate_made_after_a_hold_that_was_over_arrives_when_its_original_did() {
+    // The first hold ended at 30, before the engine saw the packet at 50.
+    // The packet and the duplicate made after it both count the next hold
+    // from 30.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::HoldFromArrival(30), Act::Emit, Act::HoldFromArrival(90)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 0), 50);
+    rig.engine.poll(Nanos::new(50), &mut rig.outbox);
+    let _ = rig.outbox.drain_packets();
+    assert_eq!(rig.next_deadline(), Some(120));
+    assert_eq!(rig.poll(120), (vec![1, 1], vec![]));
+}
+
+#[test]
+fn a_duplicate_made_in_a_late_poll_arrives_when_its_original_resumed() {
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::HoldFromArrival(30), Act::Emit, Act::HoldFromArrival(90)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 0), 0);
+    rig.engine.poll(Nanos::new(1_000), &mut rig.outbox);
+    let sent: Vec<(bool, u64)> = rig
+        .outbox
+        .drain_packets()
+        .map(|entry| (entry.packet().is_forged(), deadline_of(entry.packet())))
+        .collect();
+    // The forged copy left when the packet resumed, before the second hold
+    // stamped anything; the packet and its duplicate were due at 120.
+    assert_eq!(sent, [(true, 30), (false, 120), (false, 120)]);
 }
 
 #[test]
@@ -697,6 +780,37 @@ fn another_rule_added_or_removed_changes_no_decision_of_this_one() {
     assert_eq!(run(false), run(true));
 }
 
+#[test]
+fn where_a_rule_sits_in_the_table_changes_no_decision_of_its_own() {
+    // The same rule and packets, once in an empty table and once after
+    // other rules were added and removed, so that the rule sits in another
+    // slot and is another instance. Only the run seed, the rule's identity,
+    // its seed offset and the module's place may enter a stream.
+    let random = Act::Random { drop_below: 100, max_hold: 1_000 };
+    let run = |before: u64| -> Vec<Option<u64>> {
+        let mut rig = Rig::new();
+        for id in 0..before {
+            rig.add(Rule { predicate: port(99), ..rule(100 + id, 5) }, &[random]);
+        }
+        for id in (0..before).step_by(2) {
+            assert!(rig.apply(Command::RuleRemove(RuleId(100 + id)), 0).is_ok());
+        }
+        rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &[random, random]);
+        for index in 0..100_u8 {
+            send_to(&mut rig, 53, index, u64::from(index));
+        }
+        rig.engine.poll(Nanos::MAX, &mut rig.outbox);
+        let mut fates = vec![None; 100];
+        for entry in rig.outbox.drain_packets() {
+            fates[usize::from(tag(entry.packet()))] = Some(deadline_of(entry.packet()));
+        }
+        fates
+    };
+    let alone = run(0);
+    assert!(alone.iter().any(Option::is_none) && alone.iter().any(Option::is_some));
+    assert_eq!(alone, run(7));
+}
+
 // --- 5. Held packets under control changes ------------------------------
 
 /// A rig with one rule that holds every packet for a long time.
@@ -857,6 +971,46 @@ fn a_cap_of_zero_holds_nothing() {
     assert_eq!(rig.health().held_cap_dropped, 1);
 }
 
+/// One packet in a buffer of 2,048 bytes under a cap of 2,048: held for
+/// 100, then a duplicate is made of it, and both are held until 150. The
+/// duplicate's buffer does not fit under the cap beside the packet's.
+fn a_duplicate_over_the_cap() -> Rig {
+    let cfg = EngineConfig { held_cap_bytes: 2_048, ..EngineConfig::default() };
+    let mut rig = Rig::with(cfg, 1);
+    rig.add(rule(1, 0), &[Act::Hold(100), Act::Emit, Act::HoldUntil(150)]);
+    rig.ingest(in_buffer(1, 2_048, 0), 0);
+    rig
+}
+
+#[test]
+fn the_cap_refuses_a_hold_that_is_still_to_run_after_a_resume() {
+    let mut rig = a_duplicate_over_the_cap();
+    // On time: at 100 the hold until 150 has 50 to run. The packet fits,
+    // its duplicate does not. (The first tag sent is the forged copy.)
+    assert_eq!(rig.poll(100), (vec![1], vec![1]));
+    assert_eq!(rig.health().held_cap_dropped, 1);
+    assert_eq!(rig.poll(150), (vec![1], vec![]));
+}
+
+#[test]
+fn the_cap_refuses_no_hold_that_is_over_by_the_time_of_a_late_poll() {
+    let mut rig = a_duplicate_over_the_cap();
+    // One poll at 200, late for both holds. The hold until 150 only puts
+    // the packet and its duplicate in their place in this poll; both leave
+    // in it, so neither is dropped for want of room (section 10).
+    assert_eq!(rig.poll(200), (vec![1, 1, 1], vec![]));
+    let stats = rig.stats();
+    assert_eq!(*stats.health(), Health::default());
+    assert_eq!(stats.rules()[0].up.dropped, Count::default());
+    assert_eq!(stats.rules()[0].held_packets, 0);
+    // The room is given back exactly: one packet that fills the cap fits
+    // again, and a second does not.
+    rig.ingest(in_buffer(2, 2_048, 200), 200);
+    rig.ingest(in_buffer(3, 2_048, 200), 200);
+    assert_eq!(rig.poll(200), (vec![], vec![3]));
+    assert_eq!(rig.health().held_cap_dropped, 1);
+}
+
 fn overloaded(policy: OverloadPolicy) -> Rig {
     let cfg =
         EngineConfig { overload_lag: Nanos::new(100), overload: policy, ..EngineConfig::default() };
@@ -896,6 +1050,50 @@ fn behind_under_overload_drop_a_claimed_packet_is_dropped_and_others_pass() {
     assert_eq!(*stats.health(), Health { overload_dropped: 1, ..Health::default() });
     let rule = &stats.rules()[0];
     assert_eq!((rule.up.matched.packets, rule.up.dropped.packets), (1, 1));
+}
+
+#[test]
+fn an_overload_lag_of_zero_puts_the_engine_behind_at_the_first_lag_and_for_good() {
+    for (policy, sent, spent) in
+        [(OverloadPolicy::Bypass, vec![2, 3], vec![]), (OverloadPolicy::Drop, vec![], vec![2, 3])]
+    {
+        let cfg =
+            EngineConfig { overload_lag: Nanos::ZERO, overload: policy, ..EngineConfig::default() };
+        let mut rig = Rig::with(cfg, 1);
+        rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &[Act::Hold(1_000)]);
+        late(&mut rig, 53, 1, 0); // No lag at all: not behind, held.
+        late(&mut rig, 53, 2, 1); // Any lag: behind.
+        late(&mut rig, 53, 3, 0); // Nothing is below half of zero: still behind.
+        assert_eq!(rig.poll(1_000), (sent, spent), "{policy:?}");
+        assert_eq!(rig.stats().rules()[0].held_packets, 1);
+    }
+}
+
+#[test]
+fn half_of_an_odd_overload_lag_loses_no_half_nanosecond() {
+    let cfg = EngineConfig { overload_lag: Nanos::new(101), ..EngineConfig::default() };
+    let mut rig = Rig::with(cfg, 1);
+    rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &[Act::Hold(1_000)]);
+    late(&mut rig, 53, 1, 101); // Not above 101: held.
+    late(&mut rig, 53, 2, 102); // Behind.
+    late(&mut rig, 53, 3, 51); // Not below 50.5: still behind.
+    late(&mut rig, 53, 4, 50); // Below 50.5: caught up, held.
+    assert_eq!(rig.poll(1_000), (vec![2, 3], vec![]));
+    assert_eq!(rig.stats().rules()[0].held_packets, 2);
+}
+
+#[test]
+fn a_capture_time_after_now_is_the_time_of_the_ingest_in_the_release_order() {
+    // Packet 1 says it was captured at 5,000 but is ingested at 1,000;
+    // packet 2 is captured and ingested at 1,001. A command lets held
+    // packets go in capture order: packet 1 counts as captured at 1,000 and
+    // goes first.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::Hold(10_000)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 5_000), 1_000);
+    rig.ingest(packet(&udp4(5_000, 53, 2), Direction::Outbound, 1_001), 1_001);
+    assert!(rig.apply(Command::Pause, 1_002).is_ok());
+    assert_eq!(rig.poll(1_002), (vec![1, 2], vec![]));
 }
 
 #[test]

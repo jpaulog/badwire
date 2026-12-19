@@ -213,7 +213,8 @@ Tests, written first:
   seed: the loss rate within 4 standard errors at 1%, 5% and 30%; the correlation of successive
   loss decisions; every delayed packet released at its deadline and never before.
 - Chain tests: `delay` then `loss` runs `loss` after the hold; `delay` then `delay` releases at
-  the capture time plus both times, with a poll on time and with one poll late for both.
+  the capture time plus both times, with a poll on time, with one poll late for both, and with
+  an ingest that comes after the first delay has ended.
 - Golden traces in crates/badwire-divert/tests: a pcap in, a rule and a seed, and the pcap that
   comes out through SimBackend, compared with a committed snapshot; one for each module and one
   for an empty chain (the tier 1 form of T-PASS-1). Section 12 defines a golden trace as "pcap

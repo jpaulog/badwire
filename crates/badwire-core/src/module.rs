@@ -307,16 +307,19 @@ impl<'a> Ctx<'a> {
     /// The time the packet of this call reached the module on its own
     /// course, never after [`now`](Ctx::now):
     ///
-    /// - its capture time, while no module has held it;
-    /// - after a hold, the deadline it resumed at, however late the poll
-    ///   that resumes it.
+    /// - its capture time, until a module asks for a hold;
+    /// - after a hold, the time that hold ended: the deadline the packet
+    ///   resumed at, however late the poll that resumes it, or, for a hold
+    ///   that was already over when the module asked for it, the time it
+    ///   named.
     ///
     /// A module that holds a packet for a duration returns
     /// `HoldUntil(arrived + duration)`. A delay then runs from the capture
-    /// timestamp (specification, section 2, Time), the holds of a chain add
-    /// up, and neither depends on when the host called. A hold counted
-    /// from `now` instead would add the lateness of the call to every
-    /// delay.
+    /// timestamp (specification, section 2, Time) and the holds of a chain
+    /// add up. The packet leaves at the same time however late the host
+    /// called, unless that time has passed by then, and then it leaves at
+    /// once. A hold counted from `now` instead would add the lateness of
+    /// the call to every delay.
     ///
     /// In [`on_timer`](Module::on_timer), which is for no packet, this is
     /// `now`.

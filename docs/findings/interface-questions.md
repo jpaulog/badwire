@@ -1260,9 +1260,9 @@ This is a §10 matter.
 
 ## Questions from M1's engine core (task M1-02)
 
-Task M1-02 built the engine core behind the interfaces of task M1-01: the rule table, the chain, the scheduler of held packets, the ChaCha8 streams, what each control change does to held packets, the held-packet cap, the overload rule, the statistics and the factory of Q43. It met eight places where the spec is silent. None of the eight changes a public signature. A ninth, Q52, came out of the review of the task and adds two methods to `Ctx`. Each has a proposed answer and no decision: they are **open for the maintainer**. Where the answer is behaviour, §2, §8 or §10 says the same, and where it touches the fail-open rules of §10 the code takes the form that passes more traffic.
+Task M1-02 built the engine core behind the interfaces of task M1-01: the rule table, the chain, the scheduler of held packets, the ChaCha8 streams, what each control change does to held packets, the held-packet cap, the overload rule, the statistics and the factory of Q43. It met eight places where the spec is silent. None of the eight changes a public signature. Three more, Q52 to Q54, came out of the reviews of the task: Q52 adds two methods to `Ctx`, Q53 touches §10, and Q54 has no answer in the code. Each has a proposed answer and no decision: they are **open for the maintainer**. Where the answer is behaviour, §2, §8 or §10 says the same, and where it touches the fail-open rules of §10 the code takes the form that passes more traffic.
 
-The task changed the public interface in three ways, all for human review: `Ctx` gained `arrived` and `arrived_at` (Q52); `Reply` and `EngineError` are no longer `Copy` (its own commit, asked for in review, so that a variant that owns memory can join either type later), and `Engine` is no longer `Sync`, because it now holds `Box<dyn Module>` and §13 declares `Module: Send` only. Nothing in the workspace copied either type or needed `Engine: Sync`. Q44, Q45 and Q47 touch §10, as do the overload reading of Q37 and the open layer of Q34 above.
+The task changed the public interface in three ways, all for human review: `Ctx` gained `arrived` and `arrived_at` (Q52); `Reply` and `EngineError` are no longer `Copy` (its own commit, asked for in review, so that a variant that owns memory can join either type later), and `Engine` is no longer `Sync`, because it now holds `Box<dyn Module>` and §13 declares `Module: Send` only. Nothing in the workspace copied either type or needed `Engine: Sync`. Q44, Q45, Q47 and Q53 touch §10, as do the overload reading of Q37 and the open layer of Q34 above.
 
 | # | Question | Proposed answer | §10 |
 | --- | --- | --- | --- |
@@ -1274,7 +1274,9 @@ The task changed the public interface in three ways, all for human review: `Ctx`
 | Q49 | An `overload_lag` of zero | Any lag puts the engine behind and nothing brings it back; documented, not refused | No |
 | Q50 | How are the packets a module adds counted, and how are they numbered? | Duplicates run the rest of the chain and count as they go; forged packets count nowhere; both keep the number the module gave them until M2 | No |
 | Q51 | Which packets does the lag measurement see? | Every packet that is not "pass only", claimed or not, paused or not | No |
-| Q52 | From which time does a module count a hold? | From the packet's arrival at the module, which `Ctx` now gives: the capture time, or the deadline of the hold it resumed from | No |
+| Q52 | From which time does a module count a hold? | From the packet's arrival at the module, which `Ctx` now gives: the capture time, or the end of the hold before it | No |
+| Q53 | Does the cap refuse a hold whose time has already come? | No: a packet held again in a late `poll` until a time not after `now` leaves in that poll, whatever the cap | Yes |
+| Q54 | Does the order in which a module sees packets depend on when the host polls? | It does today. No answer taken: settle it with the host loop | No |
 
 ### Q44. What does `Verdict::Queued` do before the queues exist?
 
@@ -1338,7 +1340,9 @@ This is a §10 matter.
 
 **Proposed answer.** Take the rule as written and document it: zero suits tests only. Refusing it would need an error from `Engine::new`, which returns no `Result`. Under the default policy a stuck "behind" passes traffic. **Under `overload: drop` it drops every packet a rule claims, for good**, which is a §10 matter: the user chose both settings, but the maintainer may prefer that zero means "never behind", or that the host refuses zero. The code takes the rule as written.
 
-**What the code does.** As proposed: the documentation of `EngineConfig::overload_lag` and §10 say so, and the comparison is exact (`2 * lag < threshold`) so that an odd threshold loses no half nanosecond.
+**What the code does.** As proposed: the documentation of `EngineConfig::overload_lag` and §10 say so, and the comparison is exact (`2 * lag < threshold`) so that an odd threshold loses no half nanosecond. Tests: `an_overload_lag_of_zero_puts_the_engine_behind_at_the_first_lag_and_for_good`, under both policies, and `half_of_an_odd_overload_lag_loses_no_half_nanosecond`. A lag of exactly zero does not put the engine behind.
+
+**Also seen in review.** One `now` far ahead of the real time has the same effect at any threshold: time never runs backwards in the engine (§2), so every later packet measures a huge lag and the engine stays behind. Under the default policy that passes traffic; under `overload: drop` it drops every claimed packet. The Rust review proposes that a lag of zero always counts as caught up, or that a threshold of zero means "never behind". Neither is taken: both change §10's rule.
 
 ### Q50. How are the packets a module adds counted, and how are they numbered?
 
@@ -1351,7 +1355,7 @@ This is a §10 matter.
 - `Replace`: the original counts as `dropped` for the module and the rule, its buffer is spent, and the replacements are marked forged and go to the wire.
 - The extra packets keep the sequence number the module gave them. Q4 and Q28 decided that they come from the engine's reserve and are numbered by the engine from M2 on; the `TODO(interface-questions Q4, Q28)` stays at the verdict.
 
-**What the code does.** As proposed, with tests (`emit_*` and `replace_*` in the chain tests). §8 says how such packets are counted. The counter of §2 for an empty reserve ("a counter says so") arrives with the reserve.
+**What the code does.** As proposed, with tests (`emit_sends_forged_copies_at_once_and_runs_duplicates_on` and `replace_drops_the_packet_and_sends_the_forged_ones`, which check the counts of the rule and of each module). §8 says how such packets are counted. The counter of §2 for an empty reserve ("a counter says so") arrives with the reserve.
 
 ### Q51. Which packets does the lag measurement see?
 
@@ -1367,9 +1371,8 @@ This is a §10 matter.
 
 **Spec text.** §2, Time: "`now` is the time of the call. [...] A delay runs from the capture timestamp." §3: "Delay is measured from capture, not from when user mode ran." §2, Packet path, step 4, as Q46 left it: for a packet that resumes during a late `poll`, "the time that counts is the deadline it resumed at".
 
-**The problem.** After Q46 the engine and a module read different clocks. The engine compared a resumed packet's next hold with the deadline it resumed at; the module read only `ctx.now()`, the time of the call. Three things followed, and the follow-up review of the scheduler found the first two:
+**The problem.** After Q46 the engine and a module read different clocks. The engine compares a resumed packet's next hold with the deadline it resumed at; the module read only `ctx.now()`, the time of the call. The follow-up review of the scheduler found the consequences:
 
-- `HoldUntil(ctx.now())`, which Q46 says holds nothing, held the packet again in a late poll.
 - A module that returned `HoldUntil(ctx.now() + d)` added the lateness of the poll to its delay, so the output of a chain depended on when the host called.
 - A module had no time to count from that gave both "a delay runs from the capture timestamp" and two delays in a chain that add up. The capture time is right for the first hold and wrong after one: a second delay counted from it ends at the later of the two deadlines, not at their sum. `ctx.now()` is wrong for the first hold.
 
@@ -1379,13 +1382,59 @@ This is a §10 matter.
 2. Leave the split and document it. Every delay in a chain after a hold then depends on the host's timer.
 3. `Ctx` gives both times: `now`, the time of the call, and `arrived`, the time the packet reached the module on its own course.
 
-**Proposed answer.** The third. `ctx.arrived()` is the packet's capture time, at most `now`, while no module has held it, and after a hold the deadline it resumed at. A module that passes a packet on moves no time. A duplicate has the arrival of the packet it copies. In `on_timer`, which is for no packet, it is `now`. A module that holds for a duration returns `HoldUntil(ctx.arrived() + d)`. `ctx.now()` stays the time of the call and never runs backwards.
+**Proposed answer.** The third. `ctx.arrived()` is the packet's capture time, at most `now`, until a module asks for a hold. A hold moves it to the time the hold ended:
 
-The engine's comparison is unchanged: at ingest a hold is compared with `now`, so a hold counted from a capture time long past holds nothing (Q46), and a resumed packet's hold is compared with the deadline it resumed at.
+- a hold the engine kept moves it to the deadline the packet resumed at, however late the poll;
+- a hold that was already over when the module asked for it (Q46) moves it to the time the hold named. Without this, a packet the engine first sees after its first delay has ended would count its second delay from the capture time again, and the release time would depend on how late the host called `ingest`. The independent review of this question found that case.
 
-**Consequences.** Two methods are added to `Ctx`: `arrived`, and `arrived_at` for a module's own tests, which have no engine. No signature of `Module` or `Verdict` changes. The release time of a packet through any chain of holds counted from the arrival is the same whether the host polls on time or late, which the golden traces need. A module that counts from `ctx.now()` still adds the lateness; the documentation of `Ctx::now` says so. The capture time a module reads through `ctx.arrived()` is clamped to `now`; `meta().captured_at` stays as the backend gave it.
+A module that passes a packet on moves no time. A duplicate starts from the arrival of the packet it copies. In `on_timer`, which is for no packet, it is `now`. A module that holds for a duration returns `HoldUntil(ctx.arrived() + d)`. `ctx.now()` stays the time of the call and never runs backwards.
 
-**What the code does.** As proposed, with tests (`a_hold_counted_from_arrival_runs_from_the_capture_time`, `a_hold_from_a_capture_time_long_past_holds_nothing`, `holds_counted_from_arrival_add_up_when_the_host_polls_on_time`, `holds_counted_from_arrival_add_up_however_late_the_poll`, `the_clock_a_module_reads_is_the_time_of_the_call_in_a_late_poll_too`, `a_duplicate_arrives_when_its_original_did`, and in `module.rs` `a_context_outside_an_engine_arrives_at_its_own_time_unless_told`). §2, Packet path, step 4 says so. This is an addition to the Engine contract made after the task's own reviews: **for the maintainer**.
+The engine's comparison is unchanged: at ingest a hold is compared with `now`, so a hold counted from a capture time long past holds nothing (Q46), and a resumed packet's hold is compared with the deadline it resumed at. So `HoldUntil(ctx.now())` in a late poll still holds the packet again, until that same poll hands it out in its place; that is §2's text and not a fault.
+
+**Consequences.** Two methods are added to `Ctx`: `arrived`, and `arrived_at` for a module's own tests, which have no engine. No signature of `Module` or `Verdict` changes. Through any chain of holds counted from the arrival, a packet leaves at the same time whether the host calls on time or late, unless that time has passed by then, and then it leaves at once; the golden traces need this. A module that counts from `ctx.now()` still adds the lateness; the documentation of `Ctx::now` says so. The capture time a module reads through `ctx.arrived()` is clamped to `now`; `meta().captured_at` stays as the backend gave it.
+
+**Not decided here.** What `arrived` is for a packet a module releases from its queue. The queues arrive in M2 (Q10, Q44), and the answer is needed with them.
+
+**What the code does.** As proposed, with tests, each of which fails without the line it covers:
+
+- `a_hold_counted_from_arrival_runs_from_the_capture_time`, `a_hold_from_a_capture_time_long_past_holds_nothing`;
+- `holds_counted_from_arrival_add_up_when_the_host_polls_on_time`, `holds_counted_from_arrival_add_up_however_late_the_poll`, `holds_counted_from_arrival_add_up_however_late_the_ingest`;
+- `a_duplicate_arrives_when_its_original_did`, `a_duplicate_made_after_a_hold_that_was_over_arrives_when_its_original_did`, `a_duplicate_made_in_a_late_poll_arrives_when_its_original_resumed`;
+- `the_clock_a_module_reads_is_the_time_of_the_call_in_a_late_poll_too`, and in `module.rs` `a_context_outside_an_engine_arrives_at_its_own_time_unless_told`.
+
+The property tests do not use the arrival. §2, Packet path, step 4 says what is proposed. This is an addition to the Engine contract made after the task's own reviews: **for the maintainer**.
+
+### Q53. Does the held-packet cap refuse a hold whose time has already come?
+
+**Spec text.** §10: "Held-packet memory cap reached | New packets for the full queue are tail-dropped and counted."
+
+**The problem.** A packet that resumes from a hold during a late `poll` and is held again (Q46) went through the cap as any hold does. The room it took was given back when it resumed, so the cap refused it only when the packet had grown or a module had made duplicates of it. It was then dropped, although its new deadline had already passed and it would have left in that same poll. That drops traffic the user did not ask to lose, for a hold that takes no room beyond the call.
+
+**Alternatives.**
+
+1. Leave it: the cap is the cap. Simple, and it drops such a packet.
+2. Pass the packet at once when the cap refuses it. Nothing is dropped, but it leaves ahead of packets due before it.
+3. The cap does not refuse a hold that is not after `now`. The packet is held, takes its place among the others, and leaves in the same poll.
+
+**Proposed answer.** The third. Such a hold exists only inside one `poll`, and the bytes it counts are given back before the call returns, so the cap still bounds what is held from one call to the next. A hold that is still to run (after `now`) is refused at the cap as before, also for a packet that has just resumed.
+
+**Consequences.** Within one late `poll` the count of held bytes can pass the cap for the length of the call. The packets that do so were already in memory. This is §10: **for the maintainer**.
+
+**What the code does.** As proposed, with tests (`the_cap_refuses_no_hold_that_is_over_by_the_time_of_a_late_poll`, which also checks that the room is given back exactly, and `the_cap_refuses_a_hold_that_is_still_to_run_after_a_resume`). §10's row "Held-packet memory cap reached" says so.
+
+### Q54. Does the order in which a module sees packets depend on when the host polls?
+
+**Spec text.** §2: "The same seed and packet order give the same decisions."
+
+**The problem.** `ingest` does not first resume the held packets whose deadline has passed. Take a chain of two modules where the first holds packet A until 100 and passes packet B, ingested at 150. If the host polls at 100, the second module sees A and then B. If it polls only at 200, it sees B and then A, draws from its stream in the other order, and reads an arrival of 150 and then of 100. So a module that comes after a hold makes the same decisions only for the same sequence of calls with the same times. On a real host, when `poll` runs between two calls of `ingest` depends on the scheduler of the operating system. The independent Rust review of the task found this.
+
+**Alternatives.**
+
+1. Leave it, and say what a seed reproduces: the decisions of a run are those of its sequence of calls and times. The virtual clock and the golden traces give that sequence exactly. A run on live traffic is then reproduced in distribution, not packet for packet, which is already so for another reason: a packet's `now` is when the host ran, and packets arrive in batches.
+2. The engine catches up at the start of `ingest` and `apply`: it runs every hold and wake-up that is due before the new packet, into the queue of due packets. One look at two heaps for each packet. The order then no longer depends on when the host polled, only on the times it passed.
+3. The host's duty: its loop polls before it ingests whenever `next_deadline` is not after `now`. The engine stays as it is, and a host that forgets changes the order.
+
+**Proposed answer.** None is taken: the code does what the first describes, and no spec text was changed. The second and third both belong with the host loop, which this part of M1 does not build. **Open for the maintainer**, to settle before the host loop is written.
 
 ### Smaller choices of task M1-02
 
@@ -1395,6 +1444,7 @@ The engine's comparison is unchanged: at ingest a hold is compared with `now`, s
 | What a packet released early does | It skips the rest of its chain and leaves at once. It counts as `passed` for its module and its rule; discarded, as `dropped` for both. A packet whose rule no longer exists after the command (`StopAll`) is counted for no rule, since the rule's counters went with it | Q37 |
 | Equal times in one `poll` | Packets that had left their chain first, then held packets, then module wake-ups. §2, Packet path, step 4 says so | §2 |
 | Which timer entry is valid | Each module keeps the order number of the one entry that stands for its pending deadline. An entry left from a replaced request is stale even when the module later asks for the same time again, so a timer never runs twice in one poll. Test: `a_replaced_deadline_asked_for_again_runs_once` | Q12, Q48 |
+| When a duplicate runs | A duplicate that `Emit` makes runs the rest of the chain after the packet it copies has left the chain, been dropped or been held, and several duplicates run in the order the module gave them. This fixes the order of the draws of later modules and the order of the output | §2, Q50 |
 | `Reply` and `EngineError` | No longer `Copy`; still `Clone`, `Debug`, `PartialEq` and `Eq`. An interface change, for human review | Q15 |
 | A module sees the capture time as captured | The engine clamps a capture time after `now` for its own use only; `meta().captured_at` stays as the backend gave it. A module that runs a delay from the capture time (§2, Time) reads `ctx.arrived()`, which is clamped (Q52) | §2, Q52 |
 | A hold refused at the cap | `dropped` for the module and the rule and `held_cap_dropped`; `held` does not count it. The cap compares the sum of the buffer capacities of the held packets with `held_cap_bytes`; a hold that would take the sum above it is refused | Q38, §10 |
@@ -1418,5 +1468,6 @@ The engine's comparison is unchanged: at ingest a hold is compared with `now`, s
 - No rule ran on live traffic, and none may until the exemption list of Q41 exists. Nothing was run in the VM.
 - No cost was measured. The costs in the documentation of `Engine` are by construction.
 - The property `packets_are_conserved_and_never_leave_early` exempts from its deadline and order checks every packet ingested before a command that can end a hold, the removal of any rule included, since the test host does not track which rule claimed a packet. The unit tests of item 5 check the released packets exactly.
+- The property tests leave out `Emit` and `Replace`, which add packets, and a rule added inside a batch gets no test modules there, so it never holds. Duplicates, the engine's queue of them and rules added in a batch have unit tests only. After every step the properties do check that the bytes counted against the held-packet cap equal the bytes the held packets take.
+- `the_packet_path_does_not_grow_once_warm` polls on time at every step and uses no `Emit`, no late poll, no command and no overload.
 - The commit gate ran on Windows only; CI runs the Linux build.
-- A packet that resumes during a late `poll` and is held again goes through the held-packet cap as any hold does. The room it took was given back when it resumed, so the cap refuses it only if the packet grew or a module made duplicates of it. It would then be dropped although its new deadline had already passed. No test reaches this case, and whether such a packet should pass instead is not decided.
