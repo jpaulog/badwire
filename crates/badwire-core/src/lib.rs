@@ -9,8 +9,11 @@
 //! The crate is `no_std` and uses only `alloc`, so it cannot reach a clock,
 //! a thread, a socket or a file even by accident.
 //!
-//! What is here is the M0 draft of the engine's interfaces, with no
-//! behaviour beyond passing packets through:
+//! What is here are the engine's interfaces as M1 freezes them, and the
+//! engine core behind them: the rule table, the chain, the scheduler of
+//! held packets, the ChaCha8 stream of each module, the held-packet cap,
+//! the overload rule and the statistics, and the three modules of M1:
+//! `delay` with a constant time, random `loss` and `blackhole`.
 //!
 //! - [`Nanos`] is time on the engine clock.
 //! - [`Packet`] is one IP packet in a pooled buffer, with its
@@ -20,11 +23,14 @@
 //!   [`poll`](Engine::poll), [`apply`](Engine::apply) and
 //!   [`snapshot`](Engine::snapshot), with [`SideEvent`], [`Command`],
 //!   [`Reply`], [`Outbox`] and [`Stats`].
-//! - [`Module`] and [`Verdict`] are the impairment module interface.
+//! - [`Rule`] is what [`Command::RuleAdd`] carries: a [`Predicate`] that
+//!   picks packets and a chain of [`ModuleSettings`].
+//! - [`Module`] and [`Verdict`] are the impairment module interface, and
+//!   [`Ctx`] is what the engine lends a module for one call.
 //!
 //! The design choices behind these types are decided in
 //! `docs/findings/interface-questions.md`. A `TODO(interface-questions Qn)`
-//! marks a part of decision `Qn` that a later milestone builds.
+//! marks a part of decision `Qn` that a later task or milestone builds.
 //!
 //! Only the error enums and [`Value`] are `#[non_exhaustive]`. Every other
 //! enum must be matched completely, so that a new event or command fails to
@@ -35,20 +41,35 @@
 
 extern crate alloc;
 
+/// The IP version of a packet, for [`Predicate::ip_version`].
+///
+/// The type is `badwire-packet`'s, re-exported, so it is part of this
+/// crate's interface as much as a type defined here: a change to it in
+/// `badwire-packet` changes `badwire-core`'s interface.
+pub use badwire_packet::IpVersion;
+
 mod command;
 mod engine;
 mod event;
 mod module;
+mod modules;
 mod outbox;
 mod packet;
+mod rule;
+mod stats;
 mod time;
 
 pub use command::{Command, EngineError, Reply};
-pub use engine::{Engine, EngineConfig, OverloadPolicy, Stats};
+pub use engine::{Engine, EngineConfig, OverloadPolicy};
 pub use event::{Endpoint, Event, EventKind, FlowOperation, ProcessInfo, ProcessKey, SideEvent};
-pub use module::{Ctx, Module, ModuleStats, ParamError, Value, Verdict};
+pub use module::{Ctx, Module, ModuleEnv, ParamError, Value, Verdict};
 pub use outbox::{OutPacket, Outbox, Request};
 pub use packet::{
     Checksums, Direction, MAX_PACKET_LEN, Packet, PacketError, PacketMeta, SMALL_PACKET_LEN,
 };
+pub use rule::{
+    AddrRange, DelaySettings, LossSettings, ModuleSettings, PortRange, Predicate, PredicateError,
+    Rule, RuleId,
+};
+pub use stats::{Count, Counters, Health, ModuleStats, RuleStats, Stats};
 pub use time::Nanos;

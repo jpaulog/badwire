@@ -73,6 +73,9 @@ version = "0.0.0"
 name = "badwire-core"
 version = "0.0.0"
 dependencies = [
+ "badwire-packet",
+ "chacha20",
+ "proptest",
  "smallvec",
 ]
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the engine hands back to its host.
 
-use alloc::vec::{Drain, Vec};
+use alloc::vec::Vec;
 
 use crate::{Endpoint, Event, Packet};
 
@@ -83,6 +83,17 @@ pub enum Request {
 /// assert_eq!(sent.len(), 1);
 /// assert!(outbox.is_empty());
 /// ```
+///
+/// The four `drain_` methods return an iterator and do not say which
+/// collection is behind it, so the outbox can change how it stores its
+/// lists:
+///
+/// ```compile_fail
+/// use badwire_core::{OutPacket, Outbox};
+///
+/// let mut outbox = Outbox::new();
+/// let packets: std::vec::Drain<'_, OutPacket> = outbox.drain_packets();
+/// ```
 #[derive(Debug, Default)]
 pub struct Outbox {
     packets: Vec<OutPacket>,
@@ -112,13 +123,16 @@ impl Outbox {
     }
 
     /// Queues a packet for sending, after those already queued.
-    pub(crate) fn push_packet(&mut self, packet: Packet) {
+    pub(crate) fn push_packet(&mut self, mut packet: Packet) {
+        // No buffer leaves the engine with the "pass only" mark, whoever
+        // set it since ingest.
+        let _ = packet.take_pass_only();
         self.packets.push(OutPacket { packet });
     }
 
     /// Hands back a packet the engine no longer needs.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from M1 on, when the engine can drop"))]
-    pub(crate) fn push_spent(&mut self, packet: Packet) {
+    pub(crate) fn push_spent(&mut self, mut packet: Packet) {
+        let _ = packet.take_pass_only();
         self.spent.push(OutPacket { packet });
     }
 
@@ -160,23 +174,27 @@ impl Outbox {
     }
 
     /// Removes the packets to send and yields them in sending order.
-    pub fn drain_packets(&mut self) -> Drain<'_, OutPacket> {
+    ///
+    /// As for every `drain_` method: the list is empty once the iterator
+    /// is dropped, whether or not it was read to its end, and what was not
+    /// taken is dropped with it. The list keeps its allocation.
+    pub fn drain_packets(&mut self) -> impl Iterator<Item = OutPacket> {
         self.packets.drain(..)
     }
 
     /// Removes the spent packets and yields them, so the host can reuse
     /// their buffers.
-    pub fn drain_spent(&mut self) -> Drain<'_, OutPacket> {
+    pub fn drain_spent(&mut self) -> impl Iterator<Item = OutPacket> {
         self.spent.drain(..)
     }
 
     /// Removes the queued events and yields them in order.
-    pub fn drain_events(&mut self) -> Drain<'_, Event> {
+    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> {
         self.events.drain(..)
     }
 
     /// Removes the queued requests and yields them in order.
-    pub fn drain_requests(&mut self) -> Drain<'_, Request> {
+    pub fn drain_requests(&mut self) -> impl Iterator<Item = Request> {
         self.requests.drain(..)
     }
 
@@ -255,6 +273,44 @@ mod tests {
         outbox.push_request(request(1));
         assert!(!outbox.is_empty());
         assert_eq!(outbox.drain_requests().count(), 1);
+        assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn no_packet_leaves_the_engine_with_the_pass_only_mark() {
+        // The engine reads the mark at ingest only. A module that sets it
+        // on a packet it was lent, or on one it made, must not make the
+        // host's next packet in that buffer bypass the rules.
+        let mut outbox = Outbox::new();
+        let mut sent = packet(1);
+        sent.mark_pass_only();
+        let mut dropped = packet(2);
+        dropped.mark_pass_only();
+        outbox.push_packet(sent);
+        outbox.push_spent(dropped);
+
+        let mut sent = outbox.drain_packets().next().unwrap().into_packet();
+        let mut dropped = outbox.drain_spent().next().unwrap().into_packet();
+        assert!(!sent.take_pass_only());
+        assert!(!dropped.take_pass_only());
+        assert_eq!((sent.bytes(), dropped.bytes()), (&[1_u8][..], &[2_u8][..]));
+    }
+
+    #[test]
+    fn a_drain_that_is_dropped_early_still_empties_its_list() {
+        let mut outbox = Outbox::new();
+        for byte in 1..=3 {
+            outbox.push_packet(packet(byte));
+            outbox.push_spent(packet(byte));
+            outbox.push_event(event(u64::from(byte)));
+            outbox.push_request(request(u16::from(byte)));
+        }
+
+        assert_eq!(outbox.drain_packets().next().map(|e| e.into_packet()), Some(packet(1)));
+        assert!(outbox.packets().is_empty(), "the packets not taken are dropped");
+        drop(outbox.drain_spent());
+        let _ = outbox.drain_events().next();
+        let _ = outbox.drain_requests().nth(1);
         assert!(outbox.is_empty());
     }
 

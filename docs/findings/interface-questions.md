@@ -977,9 +977,9 @@ These parts of the decisions are not in the draft: the task builds no behaviour,
 
 Three points for M1's interface-freeze change. They are recorded here only; the draft is not changed:
 
-- **`'static` on the parts.** The associated types of `PacketBackend` (`Receiver`, `Sender`, `Control`) have no `'static` bound. A host that moves the parts to threads it spawns needs one. `SimBackend`'s parts are `'static`; the trait does not say so.
-- **`Outbox::drain_*`.** They return `alloc::vec::Drain`, which ties the frozen API to `Vec`. `impl Iterator<Item = ...> + '_` would not.
-- **How backend-level VM tests run.** §12's harness steps install the service and drive it through `badwire-client` (steps 3 and 4). M1 has no service: it has `badwire apply --standalone`, and `badwired` arrives in M3. This holds for T-PASS-1 as much as for T-SAFE-4 and T-SEND-1. M0-08 or M1 must define how a VM test runs against the backend or the standalone process.
+- **`'static` on the parts.** The associated types of `PacketBackend` (`Receiver`, `Sender`, `Control`) have no `'static` bound. A host that moves the parts to threads it spawns needs one. `SimBackend`'s parts are `'static`; the trait does not say so. **Still open:** task M1-01 may not touch `badwire-divert`.
+- **`Outbox::drain_*`.** They return `alloc::vec::Drain`, which ties the frozen API to `Vec`. `impl Iterator<Item = ...> + '_` would not. **Done in task M1-01:** the four methods return `impl Iterator`, and a `compile_fail` doc test shows that a caller cannot name the collection.
+- **How backend-level VM tests run.** §12's harness steps install the service and drive it through `badwire-client` (steps 3 and 4). M1 has no service: it has `badwire apply --standalone`, and `badwired` arrives in M3. This holds for T-PASS-1 as much as for T-SAFE-4 and T-SEND-1. M0-08 or M1 must define how a VM test runs against the backend or the standalone process. **Still open:** it is not part of task M1-01.
 
 ## Dependencies added
 
@@ -998,3 +998,589 @@ The decisions add no dependency. `Verdict::Replace` uses `smallvec`, which the f
 - **Open, not decided here:** §3 says exemptions "always exclude the control port and the protected ports", while §10 says `--allow-protected` "overrides this per rule" for a list that includes the control port. The decision of Q19 settles how a per-rule override works for the protected ports. Whether a rule may ever impair the tool's own control port is a §10 question for the maintainer; the safer answer is never.
 - The commit gate ran on Windows only. No code in this task is behind `cfg(windows)`, but the Linux build was not run locally; CI runs it.
 - `badwire-core` was built as `no_std` for the host target, not for a target that has no `std` at all.
+
+---
+
+## Questions from M1's interface freeze (task M1-01)
+
+Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met twelve places where the spec is silent or where a decision could not be applied as written. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Each now ends with a provisional decision, recorded on 19 December 2026 by Claude without being asked, so that the engine work could go on. The maintainer asked Claude to decide the 31 questions above, not these twelve. They are proposals the code is built on, and none takes effect until the maintainer approves the pull request. In Q36, the part about a rule's identity entering the derivation is Claude's addition to the proposal. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
+
+Everything in this section is an interface change under `AGENTS.md` ("Needs human review"). Q34, Q35, Q37, Q40 and Q41 touch §10: Q34 through the device-wide rule that needs `--all-traffic`, Q35 through the input limits, Q37 through the overload rule, Q40 through the last spare and Q41 through the protected ports.
+
+| # | Question | Proposed answer | In the code |
+| --- | --- | --- | --- |
+| Q32 | What names a rule to the engine? | A number the host chooses; the name is for people | Yes |
+| Q33 | In what order are rules of equal priority checked? | In the order they were added; a priority is an `i32` | Yes |
+| Q34 | How much of a target does the minimal predicate hold? | One optional value for each of seven keys | Yes |
+| Q35 | Where are the input limits on rules enforced? | By whatever decodes rules from a client, not by the engine | Yes: the engine has none |
+| Q36 | How does a module read random numbers? | `Ctx::random_u64`, from the stream of its module instance | Yes: ChaCha8 since task M1-02 |
+| Q37 | Who counts: the engine or each module? | The engine counts what a verdict shows; a module only what the engine cannot see | Yes, since task M1-02 |
+| Q38 | Two counters §8 requires and does not name | `held_cap_dropped` and `overload_dropped` | Yes, counted since task M1-02 |
+| Q39 | Q6 asks `badwire-packet` to make its layout public | Later, with the first module that needs a view (M2) | A private layout in `badwire-core` |
+| Q40 | Who removes the "pass only" mark, and which counter counts such a packet? | `Engine::ingest` removes it, and no packet leaves the engine with it; only `buffer_bypass` counts it | Yes |
+| Q41 | Where do the engine's exemption list and `--allow-protected` go? | `EngineConfig` and a field of `Rule`, with the standalone host | No |
+| Q42 | What range has `correlation`, and can settings be read back? | 0 to 1; no getters until something outside the crate reads them | Yes |
+| Q43 | How does a chain entry become a module, and how is the engine tested before the modules exist? | A private factory; a test-only module through a private hook | Yes: the factory since task M1-02, the three modules since task M1-03 |
+
+### Q32. What names a rule to the engine?
+
+**Spec text.** §5: each rule has a `name`. §7: `{"result":{"rule":"lossy","generation":12}}`, so the API names a rule by its name. §8: "Metrics exist per rule". Task M1-01 asks for "a rule's identity, name".
+
+**The problem.** A name is a string. Naming a rule by it in a statistics snapshot would copy a string for each rule, and `snapshot` must not allocate (Q27). A held packet also has to say which rule it belongs to. The spec does not say who chooses a rule's identity, or whether two rules may share a name.
+
+**Proposed answer.**
+- `RuleId(pub u64)` is the identity. The host chooses it; the engine only compares it. `rule.add` with an identity in use is refused (`EngineError::DuplicateRule`), and `rule.remove` of one that does not exist is refused (`EngineError::UnknownRule`). There is no silent replace: `rule.update` is its own command in M3.
+- `Rule::name` is a `String` the engine never reads. The host keeps names unique if the API needs that, and maps an identity back to a name for events, statistics and capture comments.
+- A host should not reuse the identity of a removed rule for a different rule during one run. The engine does not enforce this: a batch may remove a rule and add one with the same identity.
+
+**Alternatives.** The engine assigns identities and returns one in `Reply`: then the identity of a rule depends on what was added before it, and so would its random stream if the identity enters the derivation (Q36). The name as identity: allocation in snapshots, and string comparison in the engine.
+
+**What the code does.** As proposed. §2 (Commands) says so.
+
+**Decision: as proposed.**
+
+### Q33. In what order are rules of equal priority checked?
+
+**Spec text.** §5: "Rules are checked in descending `priority`. The first match claims the packet." The example has `priority: 100`.
+
+**The problem.** Two rules with the same priority that both match one packet: the spec does not say which claims it. The answer must not depend on a container's internal order (§2). The spec gives no type for a priority.
+
+**Proposed answer.** Rules of equal priority are checked in the order they were added, so the rules of a scenario file with no priorities are checked from top to bottom. A priority is an `i32`: every value is valid, negative ones included, and the default is 0.
+
+**Alternatives.** Ties by identity, lowest first: independent of the order of commands, and surprising for a scenario file whose rules were numbered in another order. Refuse equal priorities: then every rule needs an explicit priority.
+
+**What the code does.** As proposed. The engine keeps its rules in checking order, and `Stats::rules` lists them in it. §5 gains the sentence.
+
+**Decision: as proposed.**
+
+### Q34. How much of a target does the minimal predicate hold?
+
+**Spec text.** §5, Target scopes: "Keys of different kinds combine with AND. Lists inside one key combine with OR. `not:` negates any block." Task M1-01: "direction, IP version, protocol, local and remote address ranges and port ranges", and a predicate "that M3's schema can grow from without breaking".
+
+**The problem.** Four points the task and the spec leave open:
+1. One value for each key, or a list?
+2. What is the local end of a loopback packet?
+3. Does a constraint on ports match a packet that has no ports?
+4. Is an address range a prefix or any first and last address?
+
+**Proposed answer.**
+1. One optional value for each key: `direction`, `ip_version`, `protocol`, `local_addrs`, `remote_addrs`, `local_ports`, `remote_ports`. `None` means "any", and the set constraints combine with AND. M1's tests need no list: a rule for TCP and one for UDP do what `protocol: [tcp, udp]` does. `Predicate` has public fields and a `Default`, as Q30 decided for `EngineConfig`, so a field added in M3 breaks no caller that builds the value with `..Default::default()`, and lists, `not` and groups can be built as types around it.
+2. The local end is the source of an outbound packet and the destination of an inbound one. A loopback packet is captured once, as outbound, and until the flow table arrives (M4) the engine takes it as that: its source is its local end, and a predicate for the inbound direction does not match it. **This differs from §5 both ways.** In §5, `up` on a loopback flow means from the connection's initiator to its listener. Here, a predicate for the outbound direction also matches the listener's replies, which §5 calls `down` (broader), and a predicate for the inbound direction matches no loopback packet (narrower). The engine cannot know the initiator without the flow table. The user documentation of M1 must say so.
+3. No. A constraint on ports matches only a packet whose TCP or UDP header was parsed. A packet of another protocol and a later IP fragment do not match and pass unimpaired. A rule with a port therefore impairs only the first fragment of a fragmented datagram, which the user documentation must say until the flow table can follow fragments.
+4. Any first and last address of one family, both included. A prefix and a single address are such ranges, and a WinDivert filter can state one with two comparisons. An IPv4-mapped IPv6 address is an IPv6 address. `AddrRange::new` refuses two families and a reversed range; `PortRange::new` refuses a reversed range.
+
+The predicate is read from outside the crate through its public fields and the `first` and `last` of the two range types, because the capture filter is compiled from it (§3; `CaptureScope`, Q19, which is not part of this task). The engine's own matching is private and arrives in task M1-02.
+
+**What the code does.** As proposed. A predicate whose constraints contradict each other, an IPv4 range with `ip_version: V6` for example, is valid and matches nothing.
+
+**Decision: as proposed.** The loopback difference from §5 stays until the flow table arrives (M4), and the user documentation of M1 says so.
+
+**Added in task M1-02, which built the matching.**
+- The local and remote ends of a loopback reply are swapped against its request, since both are taken as outbound. A predicate with `remote_ports` naming a listener's port matches the requests sent to that listener and not its replies: in a reply that port is the local port. The documentation of `Predicate` says so.
+- `Predicate::default()` matches every packet, so a rule with it is device-wide, which §5 and §10 allow only with `--all-traffic`. The engine does not check this: it takes any predicate it is given, and the check belongs to whatever decodes a rule from a client.
+
+**Open for the maintainer: which layer refuses a device-wide rule without `--all-traffic`?** This is a §10 matter. The proposal is the layer that decodes a rule from a client (the CLI, the API, the scenario loader), as for the input limits of Q35, because only it knows whether the flag was given. The engine could check it too, with a field of `Rule` that says the user gave the flag: one more frozen field, and the engine cannot tell a deliberate device-wide predicate from a decoder that forgot a key. The code takes the first: the engine checks nothing.
+
+- §5's `interface` key (Target scopes, the Adapter row) is not in `Predicate`. The milestone table of §13 does not say in which milestone it arrives; the documentation of `Predicate` says so.
+
+### Q35. Where are the input limits on rules enforced?
+
+**Spec text.** §10, Input limits: "Maximum message size, scenario size, rule count, group members and Lua memory are all bounded and configurable."
+
+**The problem.** The engine could bound the number of rules, the length of a name and the length of a chain, or leave all three to its host.
+
+**Proposed answer.** The host bounds them, where it decodes a rule from a client, as `Command::Batch` already asks for nesting. The limits are configurable (§10), and the service configuration arrives in M3. The engine's only caller is the host.
+
+**What the code does.** The engine has no limit. A `Rule` value is always valid, because the types of its fields refuse what they cannot hold, so `rule.add` is refused only for its identity. The cost is stated. Since task M1-02 a call to `apply` with `k` commands, one alone or a batch, on an engine with `n` rules costs about `(n + k) log(n + k)`: the rules are found by identity in a sorted map, and the checking order is rebuilt once for the whole call, not once for each command. A call that ends holds also goes once through the `h` held packets and sorts the `r` it lets go, about `h + r log r`. A test applies a batch of several thousand commands and checks the resulting order.
+
+**Decision: as proposed.** The engine stays free of limits; the host bounds what it decodes.
+
+### Q36. How does a module read random numbers?
+
+**Spec text.** §2: "Randomness comes from per-rule, per-module ChaCha8 streams derived from the run seed." §4: "Each module instance has its own PRNG stream." §13: "`ctx` gives the time, this module's PRNG stream". Task M1-01: "Decide how a module reads random numbers so that no module can reach another's stream."
+
+**Proposed answer.**
+- The stream belongs to the module instance, as §4 says, whatever the module's `scope`: with `scope: flow` the flows of a rule share the module's stream, so that "the nth packet of each rule" (§6) gets the same decision in every run. The counters and the per-scope state belong to the scope instance (Q12). A `Ctx` therefore borrows its parts separately: the stream from the module instance, the counters from the scope instance, and from M2 a spare from the engine's reserve (Q4) and the queue (Q10).
+- `Ctx::random_u64` returns the next 64 bits of that stream. `Ctx` gives out numbers and never the stream or its type, so no generator crate is in the public interface, and a module has nothing through which to reach another stream.
+- `ModuleEnv` holds one part of each kind in one value, for a module's own tests, which have no engine. `Ctx::new(now, &mut env)` replaces `Ctx::new(now)`. With the old form a context made for each call would start its stream again each time, so a test could not draw a sequence. `Ctx::new` and `Ctx::requested_wake` stay public, as Q14 and Q30 decided; only the parameter is new. Because `Ctx` borrows the parts separately, `ModuleEnv` can gain a reserve and a queue in M2 with no change to `Ctx::new`, and the engine builds its contexts through a private constructor of its own.
+- One method only. A module derives what it needs from 64 bits. A helper for a fraction from 0 to 1 can be added in task M1-03 if `loss` wants one, as an addition.
+
+**Still open for task M1-02, which builds the streams.**
+- The generator in this task is a stand-in (SplitMix64) behind two private functions, marked with a `TODO`. M1-02 adds the ChaCha8 crate, as its prompt says. No test pins a value the stand-in produces. *Done in task M1-02: the stand-in is gone.*
+- Whether a rule's identity enters the derivation. §2 says "derived from the run seed"; the prompt of M1-02 says "from the run seed and the rule's seed offset". If only those two and the module's place in the chain enter, two rules with seed offset 0 and equal chains draw identical streams, and their losses fall on the same packet numbers. Proposed: the identity enters too. It is stable, because the host chooses it (Q32).
+
+**Decision: as proposed, and a rule's identity enters the derivation.** A stream is derived from the run seed, the rule's identity, the rule's seed offset and the module's place in the chain, so two rules with equal chains and seed offsets draw different streams, and a rule that is removed and added again under the same identity starts its streams again. Task M1-02 builds it on ChaCha8 and removes the stand-in.
+
+**Open for the maintainer: does a rule's identity enter the derivation?** The decision above took it in, and that part is Claude's addition, not the maintainer's. Two options:
+- **The identity enters** (the code). Two rules with equal chains and seed offsets draw different streams. A run reproduces an earlier one only if the host gives each rule the same identity again, so a host that numbers rules by the order they were added must add them in the same order, and the scenario runner and the API must keep identities stable across runs (§6). Since §2 now says that the identity is an input, this is a statement about the host.
+- **The identity does not enter.** A stream depends on the run seed, the seed offset and the place only, so a run reproduces whatever identities the host chooses. Two rules with equal chains and seed offset 0 then make the same decisions on the same packet numbers, unless the user gives them different seed offsets.
+
+**What task M1-02 built.** The derivation is in one private function, `Stream::for_module` in `module.rs`. The ChaCha8 key is four little-endian 64-bit words: the run seed, the rule's identity, the seed offset, and the tag `badwire\x01`. The stream number of ChaCha8 is the module's place in the chain. `ModuleEnv` keys its stream with the seed alone and another tag, so no module test can draw an engine's stream by accident. One test, `the_derivation_of_a_module_stream_is_pinned`, pins the first numbers of two streams, so a change to the derivation is seen. Removing the identity is a change to that function and to the pinned values. §2's randomness bullet states the four inputs and the reproducibility condition.
+
+### Q37. Who counts: the engine or each module?
+
+**Spec text.** §13 prints `fn stats(&self) -> ModuleStats` and says "`ctx` gives the time, this module's PRNG stream, per-scope state, counters and queue". Q14 decided that `ModuleStats` is "one fixed struct with the counters of §8, in packets and bytes for each direction". §8: "Every engine decision is counted". The prompt of M1-03 asks for "counters through `stats`".
+
+**The problem.** There are two ways for a counter to leave a module, `Module::stats` and the counters of `Ctx`, and nothing says which counter goes which way. A module also cannot keep `passed`, `dropped` and `held` exact. After `HoldUntil` it is not called again for the packet, so it never learns whether the engine released the packet at its time, released it early because the rule ended, dropped it at the memory cap or discarded it.
+
+**Proposed answer.** The engine counts what a verdict shows, and what later happens to a held packet: `matched`, `passed`, `dropped`, `held` and the gauge `held_packets`, for each rule and each module. The counters are then exact whatever a module does, as fail-open is (Q31). A module reports through `Module::stats` only what the engine cannot see: from M2 on, `reordered` and `resets_sent`, for example. In a snapshot the engine adds what `Module::stats` returns to its own counts, field by field, for the fields it does not count itself (see Consequences). `Ctx::stats` lets a module read the counters the engine keeps for its scope; it cannot change them.
+
+The meaning of each counter is in the documentation of `Counters`, and §8 gains it:
+- For a module: `matched` is the packets that reached it, `passed` those it let go on, at once or after holding them, `dropped` those it dropped or that the engine dropped while the module held or wanted to hold them, and `held` the holds that began.
+- For a rule: `matched` is the packets it claimed, `passed` those that left the chain for the wire, `dropped` those that were not sent, and `held` the sum over its modules.
+- While no module adds packets, `matched` equals `passed` plus `dropped` plus `held_packets`. Task M1-02's conservation test can use this.
+- `up` and `down` follow the direction the packet was captured in. A loopback packet counts as `up` until the flow table arrives.
+
+**Consequences.**
+- In M1 every field of `ModuleStats` is one the engine counts. `delay`, `loss` and `blackhole` therefore return `ModuleStats::default()` from `stats`. An earlier wording of M1-03's prompt asked for "counters through `stats`"; the prompt now says the same as this decision, and task M1-03 built the three modules so.
+- A packet that bypasses its chain because the engine is behind counts as `matched` and `passed` for its rule, and one dropped under `overload: drop` as `matched` and `dropped`, as the note on the overload bypass below says; §8 says so. Where the bypass comes in the order of the packet path is open there.
+- The engine ignores every field of what `Module::stats` returns that it counts itself. In M1 that is every field, so a snapshot takes nothing from `Module::stats` and the engine does not call it; a test gives a module that reports non-zero counters and checks that the snapshot shows the engine's counts only. The sentence above, "the engine adds what `Module::stats` returns to its own counts", applies only to fields that a later milestone adds and that only a module can count. The documentation of `Module::stats`, of `ModuleStats` and §8 say so.
+
+**Alternatives.** Each module counts its own verdicts and the engine counts only for rules: nothing in the engine per module, but the counters are wrong for every held packet that does not leave at its deadline, and every module repeats the same counting.
+
+**What the code does.** The types, and `Ctx::stats`. The engine of task M1-01 matched nothing, so every rule and module counter was zero; task M1-02 counts them. `ModuleStats` and `RuleStats` are `Clone` and not `Copy`, so that the histograms of §8 can join them later; `Count`, `Counters` and `Health` are `Copy`.
+
+**Decision: as proposed.**
+
+**Open for the maintainer: does the overload bypass come before or after rule matching?** This is a §10 matter. §10 says that above `overload_lag` "packets bypass the chain unmodified and `overload_bypass` counts them". Two readings:
+- **Before matching.** Every packet that arrives while the engine is behind skips matching and is counted. It is the cheapest path when the engine is late, but `overload_bypass` then also counts traffic that no rule wanted, which had no chain to bypass.
+- **After matching.** Matching still runs. A packet no rule claims passes as always and is not counted. A packet a rule claims bypasses that rule's chain: it passes unmodified at once, `overload_bypass` counts it, and it counts as `matched` and `passed` for the rule, so `matched = passed + dropped + held_packets` still holds; no module counter moves. Under `overload: drop` such a packet is dropped instead, `overload_dropped` counts it, and it counts as `matched` and `dropped` for the rule. `overload_bypass` then means "packets a rule should have impaired and did not".
+
+The code of task M1-02 takes the second reading, in one place (`Engine::overload_fate`), so the first is a small change. An earlier form of this decision took the first; it was withdrawn before task M1-02 built either.
+
+### Q38. Two counters §8 requires and does not name
+
+**Spec text.** §10: "Held-packet memory cap reached: New packets for the full queue are tail-dropped and counted", and "`overload: drop` is the alternative". §8 lists the health counters, and neither of these is among them. `AGENTS.md`: metrics use the exact spelling of the spec.
+
+**Proposed answer.** `held_cap_dropped` for packets tail-dropped at the cap; each is also counted as `dropped` for its rule and module. `overload_dropped` for packets dropped under `overload: drop`. Both are health counters: a value above zero is flagged in reports.
+
+**What the code does.** `Health` has the two fields, with `overload_bypass`, `unparsed_passed` and `buffer_bypass`. §8 gains the two names. `held_packets` is a field of `RuleStats` and of `ModuleStats`; §8 names it as a gauge. No gauge shows the bytes held against the cap: §8 names none, and it can be added.
+
+**Decision: as proposed.**
+
+### Q39. Q6 asks `badwire-packet` to make its layout public
+
+**Decision text.** Q6: "`badwire-core` depends on `badwire-packet`, `badwire-packet` makes its layout value public, and `Packet` stores it once."
+
+**The problem.** `badwire_packet::packet::Layout` is private, and task M1-01 may touch only `crates/badwire-core`. Nothing in M1 needs what Q6 wanted a public layout for, which is to build a view of the packet again without validating: `delay`, `loss` and `blackhole` read no header, and rule matching needs only the version, the protocol, the addresses and the ports.
+
+**Proposed answer.** Keep Q6 and move its second half to the first module that needs a view of the packet (M2: `corrupt`, `rewrite`). That task adds the public layout and the unvalidated constructor to `badwire-packet`, and `Packet` then stores that type.
+
+**What the code does.** `badwire-core` depends on `badwire-packet`. `Engine::ingest` parses each packet once with `IpPacket::parse` and stores a private summary in `Packet`: IP version, protocol, transport kind, fragmentation, and the offsets of the transport header and of the payload. Nothing outside the crate can read it, so replacing it in M2 breaks no caller. `set_bytes`, `set_len` and the next `ingest` forget it. A packet that does not parse passes unmodified and `unparsed_passed` counts it. The engine parses every packet it is given, also when it has no rule; with no rule a backend diverts nothing.
+
+One type of `badwire-packet` is public through `badwire-core`: `IpVersion`, re-exported for `Predicate::ip_version` (the smaller choices below). The re-export makes that enum part of `badwire-core`'s frozen interface, so a change to it in `badwire-packet` is an interface change of `badwire-core` and needs the same review.
+
+**Decision: as proposed.**
+
+### Q40. Who removes the "pass only" mark, and which counter counts such a packet?
+
+This is a §10 matter.
+
+**Spec text.** §3, Last spare: the capture thread "marks the packet 'pass only'. The engine never holds, queues or drops such a packet: it passes it unmodified at once, `buffer_bypass` counts it".
+
+**The problem.** A mark that stays on a buffer makes every later packet in that buffer bypass the rules, unseen. A mark that is removed too early, by `set_bytes` when the backend fills the spare for example, lets the engine hold the packet in the host's last spare, and capture then stalls. The spec also does not say what counts a pass-only packet that does not parse.
+
+**Proposed answer.** On the way in, only `Engine::ingest` removes the mark, and it always does. The host may set the mark before or after it fills the buffer. The engine reads the mark at `ingest` and nowhere else, and it hands no packet back with the mark on: `Outbox` clears it on every packet to send and every spent one. A module can call `mark_pass_only` on a packet it is lent, because the method is public for the host; that changes nothing. The engine looks at the mark before anything else: a marked packet is not parsed, is counted as `buffer_bypass` and by no other health counter, and is due at once. Task M1-02 keeps this check ahead of pause, overload and rule matching.
+
+**What the code does.** As proposed: `Packet::mark_pass_only` is public and nothing public reads or clears the mark. §3 gains the sentences. One path is left to the host: if it marks a packet and never ingests it, after a failed receive or at shutdown for example, the mark stays on the buffer, and the next packet in it bypasses the rules and is counted. That errs on the side of passing traffic. The capture loop of M1 must ingest every packet it marks, or drop the buffer.
+
+**Decision: as proposed.** This touches §10.
+
+### Q41. Where do the engine's exemption list and `--allow-protected` go?
+
+This is a §10 matter.
+
+**Spec text.** §10, Blast-radius limits: "the engine lets no rule impair a packet that matches the exemption list, whatever the backend delivered. The one exception is a rule given `--allow-protected`".
+
+**The problem.** The engine needs the list of exempted ports and, for each rule, whether it may override the list. Task M1-01 lists neither, and says the capture scope and the standalone host are not part of it. §13 puts "the protected-port exemptions of section 10" in M1.
+
+**Proposed answer.** Both arrive with the standalone host of M1, as additions: a field of `EngineConfig` for the list and a field of `Rule` for the override. `EngineConfig` and `Rule` have public fields and a `Default`, so neither addition breaks a caller that builds the value with `..Default::default()`.
+
+**What the code does.** Nothing but a `TODO(interface-questions Q41)` on `EngineConfig` and on `Rule`. The engine of task M1-01 impaired no packet; the engine of task M1-02 runs chains, and every test of it runs on the virtual clock. **Until the list exists, the engine has no second line of defence for the protected ports**, so no host may run rules from task M1-02 or M1-03 on live traffic before it does.
+
+**Decision: as proposed, and the warning is binding: tasks M1-02 and M1-03 run rules only on the virtual clock and against `SimBackend`, and no host runs them on live traffic before the exemption list exists.** This touches §10.
+
+### Q42. What range has `correlation`, and can settings be read back?
+
+**Spec text.** §4: "Every probability accepts `correlation`, with the meaning it has in Linux netem." "Probabilities `2.5%` or `0.025`." Task M1-01: module settings "as a typed enum that validates its values".
+
+**Proposed answer.**
+- A probability and a correlation are fractions from 0 to 1, both ends included, as `f64`. Anything else, a NaN included, is refused with `ParamError::OutOfRange`, the error `set_param` gives for the same value. netem states a correlation in percent, from 0 to 100.
+- `LossSettings::random(rate)` and `.with_correlation(correlation)` each check one value, so the caller knows which parameter was refused, as it does with `set_param(path, value)`. `ParamError` carries no path (Q14).
+- `DelaySettings::constant(time)` takes any time, zero and the largest included.
+- The settings have no getters. Nothing outside `badwire-core` reads a setting in M1: the modules are in the crate. `rule.get` and `rule.list` (M3) need them, and they are additions. The types have private fields, so a parameter added in M2 breaks no caller.
+- `ModuleSettings` is not `#[non_exhaustive]` (Q30): a new module must fail to compile wherever settings are matched.
+
+**What the code does.** As proposed. `LossSettings` is `Eq`, which a NaN would make unsound; the type cannot hold one. A negative zero is stored as zero.
+
+**Decision: as proposed.**
+
+### Q43. How does a chain entry become a module, and how is the engine tested before the modules exist?
+
+**Task text.** M1-02 tests "using a test-only module", may not add `delay`, `loss` or `blackhole`, and may change no public signature. M1-03 writes the three modules "each as a `Module` behind the settings of M1-01".
+
+**The problem.** `Rule::chain` is a `Vec<ModuleSettings>`, and `ModuleSettings` is a closed enum of the three modules. Nothing public turns an entry into a `Module`, and nothing public puts another `Module` into a chain. That is intended: a public way to add any `Module` to a rule would be one more frozen interface, and M1 has no user for it. But it leaves two things unsaid for M1-02.
+
+**Proposed answer.**
+- The engine builds a module from each entry when the rule is added, in a private factory. Task M1-02 writes the factory and task M1-03 the three modules behind it.
+- M1-02 puts its test-only module into a chain through a hook that is private to the crate and compiled for tests only, a way to add a rule with the module instances given, for example. Its unit and property tests therefore live inside `crates/badwire-core/src`, not in `tests/`. No public signature changes.
+- Until M1-03, the factory gives each of the three entries a private module that passes every packet, marked with a `TODO`, and a test says so. M1-03 replaces the three and that test. Refusing such a rule instead would need a new `EngineError`, which is a public change, and would be removed again one task later.
+- The private parts that Q36 and Q37 speak of do not exist yet, and M1-02 adds them, all `pub(crate)` or private: a constructor of `Ctx` from separately borrowed parts, the visibility of the stream type, and the place where the engine keeps each module instance's stream and each scope instance's counters.
+
+**What the code does.** Nothing: the engine of M1-01 keeps the chain as settings and builds no module.
+
+*Task M1-03:* the factory builds `delay`, `loss` and `blackhole` (`crate::modules`), the pass-through module is gone, and `the_factory_builds_the_module_each_entry_names` replaces the test that named it.
+
+**Decision: as proposed.**
+
+### Smaller choices of task M1-01
+
+| Point | What the code does | Belongs to |
+| --- | --- | --- |
+| Which commands advance the generation | `RuleAdd`, `RuleRemove` and `StopAll`, each by one; `StopAll` also when the engine has no rule, as the M0 draft did. `Pause`, `Resume` and `ReleaseHeld` do not: they change no rule. The count saturates | Q15 |
+| A batch that names one rule twice | Each command is validated against the rules as the earlier commands of the batch leave them. Remove and add again is valid; add twice is refused, and nothing is applied | Q15 |
+| The error of a refused batch | That of its first command that does not validate. It names the rule, not the position in the batch | Q15 |
+| A snapshot that allocates | `snapshot` reuses the buffers of the value it is given. It allocates only when the engine has more rules or modules than that value ever held, so each of the host's two values allocates when it is first filled. §2's comment on `snapshot` says so; it said "Allocates nothing" | Q27 |
+| The shape of `Stats` | Private fields. `health()`, `rules()` in checking order, and `modules(n)` for the rule at place `n` of `rules()`, over flat lists, so that filling it never frees a buffer. `RuleStats` holds counters only, so two entries compare by what they count | Q27 |
+| How a command's packets leave | `apply` takes no `Outbox`. What a command releases is due at once, what it discards is spent, and both leave through the next `poll`; `next_deadline` is then not in the future. Before the system suspends the host polls after `Pause`. §2 (Commands) says so; task M1-02 builds it | Q15, Q29, Q31 |
+| `Outbox::drain_*` | `impl Iterator`, as parked above | Q28 |
+| A layout after the packet changes | `set_bytes` and `set_len` forget it; `bytes_mut` keeps it, since the length is the same. The layout describes the packet as captured and serves rule matching, which runs before any module; whatever reads it after a module has run checks what it reads | Q6 |
+| `IpVersion` | `badwire-core` re-exports `badwire_packet::IpVersion` for `Predicate::ip_version`, which makes it part of `badwire-core`'s frozen interface (Q39) | Q6 |
+| Where `scope` and a module's own `direction` arrive | The milestone table of §13 does not say. The documentation of `Rule` says M2, with the first module that keeps state for each scope | Q14 |
+
+### Not verified in task M1-01
+
+- The commit gate ran on Windows only. No code of this task is behind `cfg(windows)`; CI runs the Linux build.
+- `badwire-core` was built as `no_std` for the host target, not for a target that has no `std` at all.
+- `MAX_PACKET_LEN` against the pinned WinDivert release (Q5) and the default of `overload_lag` against a baseline (Q29) need the driver; their `TODO`s stay.
+- Nothing measures the cost of parsing at `ingest`. Q6's figures are estimates until M1's baseline.
+- Whether every packet WinDivert delivers parses. If a large segment arrives with an IP length field that does not state its real length (§3, Large segments), `badwire-packet` refuses it, and it would pass unimpaired as `unparsed_passed`. Only the VM can show this; M1's VM tests should read that counter.
+- That a refilled snapshot allocates nothing is shown by the buffers staying where they are and as large as they were, not by counting allocations: a counting allocator needs `unsafe` code, which `badwire-core` forbids.
+- The generator behind `Ctx::random_u64` is not ChaCha8 until task M1-02 replaces it (Q36). `AGENTS.md` allows no other source of randomness, so the stand-in must not outlive that task.
+
+---
+
+## Questions from M1's engine core (task M1-02)
+
+Task M1-02 built the engine core behind the interfaces of task M1-01: the rule table, the chain, the scheduler of held packets, the ChaCha8 streams, what each control change does to held packets, the held-packet cap, the overload rule, the statistics and the factory of Q43. It met eight places where the spec is silent. None of the eight changes a public signature. Three more, Q52 to Q54, came out of the reviews of the task: Q52 adds two methods to `Ctx`, Q53 touches §10, and Q54 has no answer in the code. Each has a proposed answer and no decision: they are **open for the maintainer**. Where the answer is behaviour, §2, §8 or §10 says the same, and where it touches the fail-open rules of §10 the code takes the form that passes more traffic.
+
+The task changed the public interface in three ways, all for human review: `Ctx` gained `arrived` and `arrived_at` (Q52); `Reply` and `EngineError` are no longer `Copy` (its own commit, asked for in review, so that a variant that owns memory can join either type later), and `Engine` is no longer `Sync`, because it now holds `Box<dyn Module>` and §13 declares `Module: Send` only. Nothing in the workspace copied either type or needed `Engine: Sync`. Q44, Q45, Q47 and Q53 touch §10, as do the overload reading of Q37 and the open layer of Q34 above.
+
+| # | Question | Proposed answer | §10 |
+| --- | --- | --- | --- |
+| Q44 | What does `Verdict::Queued` do before the queues exist? | It passes, as `Pass` | Yes |
+| Q45 | While the engine is paused, are packets counted, and do module timers run? | No to both | Yes |
+| Q46 | What does a hold until a time that is not after `now` do? | It holds nothing: the packet continues at once | No |
+| Q47 | Several commands of one batch end the same held packet | The first decides; everything leaves in one capture order | Yes |
+| Q48 | A module asks for a wake-up at or before the time of the call that fires it | It runs at the next `poll` | No |
+| Q49 | An `overload_lag` of zero | Any lag puts the engine behind and nothing brings it back; documented, not refused | No |
+| Q50 | How are the packets a module adds counted, and how are they numbered? | Duplicates run the rest of the chain and count as they go; forged packets count nowhere; both keep the number the module gave them until M2 | No |
+| Q51 | Which packets does the lag measurement see? | Every packet that is not "pass only", claimed or not, paused or not | No |
+| Q52 | From which time does a module count a hold? | From the packet's arrival at the module, which `Ctx` now gives: the capture time, or the end of the hold before it | No |
+| Q53 | Does the cap refuse a hold whose time has already come? | No: a packet held again in a late `poll` until a time not after `now` leaves in that poll, whatever the cap | Yes |
+| Q54 | Does the order in which a module sees packets depend on when the host polls? | It does today. No answer taken: settle it with the host loop | No |
+
+### Q44. What does `Verdict::Queued` do before the queues exist?
+
+**Spec text.** §2, Packet path: "queued packets enter the queue the engine keeps for that module and scope". Q10 decided that the queue methods of `Ctx` arrive with the first queueing module in M2.
+
+**The problem.** In M1 a module can return `Queued`, but nothing can ever release the packet: `Ctx` has no method for it. Holding it would keep it until the rule ends.
+
+**Proposed answer.** Until the queues exist, `Queued` is taken as `Pass`: the packet continues at once and the module's `passed` counts it. No module of M1 returns it. This passes traffic that a stuck queue would keep.
+
+**What the code does.** As proposed, with a `TODO(interface-questions Q10)` at the verdict, and a test (`queued_passes_on_until_modules_can_release_from_a_queue`). The documentation of `Engine` and §2, Packet path, step 4 say so.
+
+### Q45. While the engine is paused, are packets counted, and do module timers run?
+
+**Spec text.** §2: "`Pause`: every packet passes unmodified, held packets are released at once in order, and rules, their state and their `ttl` stay."
+
+**The problem.** The spec does not say whether a packet that passes during a pause counts as `matched` for the rule that would have claimed it, nor whether the wake-ups modules asked for still run.
+
+**Proposed answer.** A paused engine does not match: a packet passes and counts for no rule and no module, and pausing adds no counter of its own, since the pause was asked for. The checks ahead of the pause still count: a "pass only" packet as `buffer_bypass`, one that does not parse as `unparsed_passed`. A module's wake-up does not run while paused, and `next_deadline` leaves it out, so a paused engine wakes the host only for packets; the wake-ups that came due run at the first `poll` after `Resume`. Counting paused packets as matched would make `matched` say a rule saw traffic it did not impair. Running timers while paused would let a module send forged packets, or (from M2) release queued ones, while the user asked it to stop.
+
+**What the code does.** As proposed, with tests (`no_timer_runs_while_paused` and the pause tests of item 5). §2's `Pause` bullet says both.
+
+### Q46. What does a hold until a time that is not after `now` do?
+
+**Spec text.** §2, Packet path: "Held packets enter a min-heap keyed by release time."
+
+**The problem.** A `delay` of zero, or a deadline computed from a capture time far in the past, asks for a hold that is already over.
+
+**Proposed answer.** It holds nothing: the packet continues at the next module at once, the module's `passed` counts it, and `held` does not. It takes no room under the cap and cannot be tail-dropped there.
+
+A packet that resumes from a hold during a late `poll` is on its own course at the deadline it resumed at. A later module's hold is compared with that deadline, not with `now`: a hold after it holds the packet again, even if it is not after `now`, and the poll hands the packet out in its place among the others. Comparing with `now` would send it at once, ahead of packets due before its new deadline.
+
+**What the code does.** As proposed, with tests (`a_hold_that_is_already_over_holds_nothing`, `a_packet_held_again_in_a_late_poll_leaves_in_its_place`). §2, Packet path, step 4 says so.
+
+### Q47. Several commands of one batch end the same held packet
+
+This is a §10 matter.
+
+**Spec text.** §2: a batch is "applied whole or not at all". §10: a rule's held packets are released "at once, in order"; "With `--discard` the packets are dropped instead".
+
+**The problem.** In one batch, `RuleRemove(1)` and then `StopAll { discard: true }` both end the holds of rule 1: one releases them, the other discards them. And if each command released its packets in its own capture order, the packets of one batch would leave in two runs, not one order.
+
+**Proposed answer.** The first command of the batch that ends a hold decides whether that packet is released or discarded. Every packet the batch lets go of leaves in one capture order, after the whole batch is applied. This follows the order the user wrote, and in the example passes the packets of rule 1.
+
+**What the code does.** As proposed. The engine records each command's decision for each rule and the decision for all held packets, keeps the first, and ends the holds once, at the end of `apply`. Tests: `in_a_batch_the_first_command_that_ends_a_hold_decides`, `a_batch_lets_go_of_the_packets_of_several_rules_in_one_capture_order`, and the property test of conservation across commands. §2 (Commands, `Batch`) says so.
+
+### Q48. A module asks for a wake-up at or before the time of the call that fires it
+
+**Spec text.** §13: "`ctx` gives the time ...". Q12 decided that a module asks for a deadline with `ctx.wake_at` and the engine keeps one pending deadline for each module and scope instance. The documentation of `Ctx::wake_at` (task M1-01) keeps the earliest of several requests in one call.
+
+**The problem.** A module whose `on_timer` asks again for `now`, or an earlier time, would be called again in the same `poll`, and again, without end.
+
+**Proposed answer.** The timers due at the start of a `poll` are collected first; a wake-up asked for during that `poll` for a time not after `now` runs at the next `poll`, and `next_deadline` reports it as due. Of a pending deadline and a new request the earlier is kept, as `Ctx::wake_at` already says; a module asks again from `on_timer` for a later one.
+
+**What the code does.** As proposed, with tests (`a_timer_that_asks_for_now_runs_at_the_next_poll_and_not_in_a_loop`, `a_module_has_one_pending_deadline_and_the_earliest_wins`, `stale_deadlines_do_not_pile_up`). §2, Packet path, step 4 says so.
+
+### Q49. An `overload_lag` of zero
+
+**Spec text.** §10: "Above `overload_lag` ... the engine returns to normal when the lag falls below half the threshold."
+
+**The problem.** With a threshold of zero, any lag above zero puts the engine behind, and no lag is below zero, so it never returns to normal.
+
+**Proposed answer.** Take the rule as written and document it: zero suits tests only. Refusing it would need an error from `Engine::new`, which returns no `Result`. Under the default policy a stuck "behind" passes traffic. **Under `overload: drop` it drops every packet a rule claims, for good**, which is a §10 matter: the user chose both settings, but the maintainer may prefer that zero means "never behind", or that the host refuses zero. The code takes the rule as written.
+
+**What the code does.** As proposed: the documentation of `EngineConfig::overload_lag` and §10 say so, and the comparison is exact (`2 * lag < threshold`) so that an odd threshold loses no half nanosecond. Tests: `an_overload_lag_of_zero_puts_the_engine_behind_at_the_first_lag_and_for_good`, under both policies, and `half_of_an_odd_overload_lag_loses_no_half_nanosecond`. A lag of exactly zero does not put the engine behind.
+
+**Also seen in review.** One `now` far ahead of the real time has the same effect at any threshold: time never runs backwards in the engine (§2), so every later packet measures a huge lag and the engine stays behind. Under the default policy that passes traffic; under `overload: drop` it drops every claimed packet. The Rust review proposes that a lag of zero always counts as caught up, or that a threshold of zero means "never behind". Neither is taken: both change §10's rule.
+
+### Q50. How are the packets a module adds counted, and how are they numbered?
+
+**Spec text.** §2, Packet path: "A packet a module lets go, after a hold, from its queue or as a duplicate, continues at the next module. A forged packet carries a 'forged' mark and goes straight to the wire." §8: "While no module adds packets of its own, `matched` equals `passed` plus `dropped` plus `held_packets`."
+
+**The problem.** No module of M1 emits, but the engine must do something with `Emit` and `Replace`.
+
+**Proposed answer.**
+- `Emit`: the original counts as `passed` for the module and continues. Each extra packet marked forged goes to the wire at once and is counted nowhere. Each other one is a duplicate: it continues at the next module, counts at each later module like any packet, and as `passed` or `dropped` for the rule at the end. It is not counted as `matched` for the rule, so the identity of §8 no longer holds, as §8 allows.
+- `Replace`: the original counts as `dropped` for the module and the rule, its buffer is spent, and the replacements are marked forged and go to the wire.
+- The extra packets keep the sequence number the module gave them. Q4 and Q28 decided that they come from the engine's reserve and are numbered by the engine from M2 on; the `TODO(interface-questions Q4, Q28)` stays at the verdict.
+
+**What the code does.** As proposed, with tests (`emit_sends_forged_copies_at_once_and_runs_duplicates_on` and `replace_drops_the_packet_and_sends_the_forged_ones`, which check the counts of the rule and of each module). §8 says how such packets are counted. The counter of §2 for an empty reserve ("a counter says so") arrives with the reserve.
+
+### Q51. Which packets does the lag measurement see?
+
+**Spec text.** §10: "The engine measures its lag at ingest as the current time minus the capture time."
+
+**The problem.** Whether the packets that no rule claims, that do not parse, or that arrive while paused move the measurement.
+
+**Proposed answer.** Every packet except a "pass only" one is measured, before it is parsed: the lag is a property of the capture path, not of the rules. A "pass only" packet is not measured, because Q40 puts its check ahead of everything. A capture time after `now` is a lag of zero.
+
+**What the code does.** As proposed, with tests (`a_capture_time_after_now_is_no_lag`, `the_pass_only_mark_comes_before_pause_overload_and_rules`, the overload tests of item 6). §10's row "Engine falls behind" says so, with the threshold of zero of Q49.
+
+### Q52. From which time does a module count a hold?
+
+**Spec text.** §2, Time: "`now` is the time of the call. [...] A delay runs from the capture timestamp." §3: "Delay is measured from capture, not from when user mode ran." §2, Packet path, step 4, as Q46 left it: for a packet that resumes during a late `poll`, "the time that counts is the deadline it resumed at".
+
+**The problem.** After Q46 the engine and a module read different clocks. The engine compares a resumed packet's next hold with the deadline it resumed at; the module read only `ctx.now()`, the time of the call. The follow-up review of the scheduler found the consequences:
+
+- A module that returned `HoldUntil(ctx.now() + d)` added the lateness of the poll to its delay, so the output of a chain depended on when the host called.
+- A module had no time to count from that gave both "a delay runs from the capture timestamp" and two delays in a chain that add up. The capture time is right for the first hold and wrong after one: a second delay counted from it ends at the later of the two deadlines, not at their sum. `ctx.now()` is wrong for the first hold.
+
+**Alternatives.**
+
+1. `ctx.now()` becomes the packet's own time during a late poll. One clock, and no new method. But a module would then see `now` run backwards from one call to the next (a packet ingested at 100, then a packet resumed at 90 in a poll at 200), and a delay still could not run from the capture time.
+2. Leave the split and document it. Every delay in a chain after a hold then depends on the host's timer.
+3. `Ctx` gives both times: `now`, the time of the call, and `arrived`, the time the packet reached the module on its own course.
+
+**Proposed answer.** The third. `ctx.arrived()` is the packet's capture time, at most `now`, until a module asks for a hold. A hold moves it to the time the hold ended:
+
+- a hold the engine kept moves it to the deadline the packet resumed at, however late the poll;
+- a hold that was already over when the module asked for it (Q46) moves it to the time the hold named. Without this, a packet the engine first sees after its first delay has ended would count its second delay from the capture time again, and the release time would depend on how late the host called `ingest`. The independent review of this question found that case.
+
+A module that passes a packet on moves no time. A duplicate starts from the arrival of the packet it copies. In `on_timer`, which is for no packet, it is `now`. A module that holds for a duration returns `HoldUntil(ctx.arrived() + d)`. `ctx.now()` stays the time of the call and never runs backwards.
+
+The engine's comparison is unchanged: at ingest a hold is compared with `now`, so a hold counted from a capture time long past holds nothing (Q46), and a resumed packet's hold is compared with the deadline it resumed at. So `HoldUntil(ctx.now())` in a late poll still holds the packet again, until that same poll hands it out in its place; that is §2's text and not a fault.
+
+**Consequences.** Two methods are added to `Ctx`: `arrived`, and `arrived_at` for a module's own tests, which have no engine. No signature of `Module` or `Verdict` changes. Through any chain of holds counted from the arrival, a packet leaves at the same time whether the host calls on time or late, unless that time has passed by then, and then it leaves at once; the golden traces need this. A module that counts from `ctx.now()` still adds the lateness; the documentation of `Ctx::now` says so. The capture time a module reads through `ctx.arrived()` is clamped to `now`; `meta().captured_at` stays as the backend gave it.
+
+**Not decided here.** What `arrived` is for a packet a module releases from its queue. The queues arrive in M2 (Q10, Q44), and the answer is needed with them.
+
+**What the code does.** As proposed, with tests, each of which fails without the line it covers:
+
+- `a_hold_counted_from_arrival_runs_from_the_capture_time`, `a_hold_from_a_capture_time_long_past_holds_nothing`;
+- `holds_counted_from_arrival_add_up_when_the_host_polls_on_time`, `holds_counted_from_arrival_add_up_however_late_the_poll`, `holds_counted_from_arrival_add_up_however_late_the_ingest`;
+- `a_duplicate_arrives_when_its_original_did`, `a_duplicate_made_after_a_hold_that_was_over_arrives_when_its_original_did`, `a_duplicate_made_in_a_late_poll_arrives_when_its_original_resumed`;
+- `the_clock_a_module_reads_is_the_time_of_the_call_in_a_late_poll_too`, and in `module.rs` `a_context_outside_an_engine_arrives_at_its_own_time_unless_told`.
+
+The property tests use it too: `props.rs` draws `Act::HoldFromArrival` among its acts, so the properties' deadline and order checks cover holds counted from the arrival. §2, Packet path, step 4 says what is proposed. This is an addition to the Engine contract made after the task's own reviews: **for the maintainer**.
+
+### Q53. Does the held-packet cap refuse a hold whose time has already come?
+
+**Spec text.** §10: "Held-packet memory cap reached | New packets for the full queue are tail-dropped and counted."
+
+**The problem.** A packet that resumes from a hold during a late `poll` and is held again (Q46) went through the cap as any hold does. The room it took was given back when it resumed, so the cap refused it only when the packet had grown or a module had made duplicates of it. It was then dropped, although its new deadline had already passed and it would have left in that same poll. That drops traffic the user did not ask to lose, for a hold that takes no room beyond the call.
+
+**Alternatives.**
+
+1. Leave it: the cap is the cap. Simple, and it drops such a packet.
+2. Pass the packet at once when the cap refuses it. Nothing is dropped, but it leaves ahead of packets due before it.
+3. The cap does not refuse a hold that is not after `now`. The packet is held, takes its place among the others, and leaves in the same poll.
+
+**Proposed answer.** The third. Such a hold exists only inside one `poll`, and the bytes it counts are given back before the call returns, so the cap still bounds what is held from one call to the next. A hold that is still to run (after `now`) is refused at the cap as before, also for a packet that has just resumed.
+
+**Consequences.** Within one late `poll` the count of held bytes can pass the cap for the length of the call. The packets that do so were already in memory. This is §10: **for the maintainer**.
+
+**What the code does.** As proposed, with tests (`the_cap_refuses_no_hold_that_is_over_by_the_time_of_a_late_poll`, which also checks that the room is given back exactly, and `the_cap_refuses_a_hold_that_is_still_to_run_after_a_resume`). §10's row "Held-packet memory cap reached" says so.
+
+### Q54. Does the order in which a module sees packets depend on when the host polls?
+
+**Spec text.** §2: "The same seed and packet order give the same decisions."
+
+**The problem.** `ingest` does not first resume the held packets whose deadline has passed. Take a chain of two modules where the first holds packet A until 100 and passes packet B, ingested at 150. If the host polls at 100, the second module sees A and then B. If it polls only at 200, it sees B and then A, draws from its stream in the other order, and reads an arrival of 150 and then of 100. So a module that comes after a hold makes the same decisions only for the same sequence of calls with the same times. On a real host, when `poll` runs between two calls of `ingest` depends on the scheduler of the operating system. The independent Rust review of the task found this.
+
+**Alternatives.**
+
+1. Leave it, and say what a seed reproduces: the decisions of a run are those of its sequence of calls and times. The virtual clock and the golden traces give that sequence exactly. A run on live traffic is then reproduced in distribution, not packet for packet, which is already so for another reason: a packet's `now` is when the host ran, and packets arrive in batches.
+2. The engine catches up at the start of `ingest` and `apply`: it runs every hold and wake-up that is due before the new packet, into the queue of due packets. One look at two heaps for each packet. The order then no longer depends on when the host polled, only on the times it passed.
+3. The host's duty: its loop polls before it ingests whenever `next_deadline` is not after `now`. The engine stays as it is, and a host that forgets changes the order.
+
+**Proposed answer.** None is taken: the code does what the first describes, and no spec text was changed. The second and third both belong with the host loop, which this part of M1 does not build. **Open for the maintainer**, to settle before the host loop is written.
+
+### Smaller choices of task M1-02
+
+| Point | What the code does | Belongs to |
+| --- | --- | --- |
+| The order of packets a command lets go | Capture time (clamped to the time of ingest), then sequence number, then the order the holds began, which separates duplicates that share a number. This is §10's "in order" | §10 |
+| What a packet released early does | It skips the rest of its chain and leaves at once. It counts as `passed` for its module and its rule; discarded, as `dropped` for both. A packet whose rule no longer exists after the command (`StopAll`) is counted for no rule, since the rule's counters went with it | Q37 |
+| Equal times in one `poll` | Packets that had left their chain first, then held packets, then module wake-ups. §2, Packet path, step 4 says so | §2 |
+| Which timer entry is valid | Each module keeps the order number of the one entry that stands for its pending deadline. An entry left from a replaced request is stale even when the module later asks for the same time again, so a timer never runs twice in one poll. Test: `a_replaced_deadline_asked_for_again_runs_once` | Q12, Q48 |
+| When a duplicate runs | A duplicate that `Emit` makes runs the rest of the chain after the packet it copies has left the chain, been dropped or been held, and several duplicates run in the order the module gave them. This fixes the order of the draws of later modules and the order of the output | §2, Q50 |
+| `Reply` and `EngineError` | No longer `Copy`; still `Clone`, `Debug`, `PartialEq` and `Eq`. An interface change, for human review | Q15 |
+| A module sees the capture time as captured | The engine clamps a capture time after `now` for its own use only; `meta().captured_at` stays as the backend gave it. A module that runs a delay from the capture time (§2, Time) reads `ctx.arrived()`, which is clamped (Q52) | §2, Q52 |
+| A hold refused at the cap | `dropped` for the module and the rule and `held_cap_dropped`; `held` does not count it. The cap compares the sum of the buffer capacities of the held packets with `held_cap_bytes`; a hold that would take the sum above it is refused | Q38, §10 |
+| How the rules are kept | A sorted map from identity to a slot, a list of slots in checking order rebuilt once for each call to `apply`, and an instance number for each rule added, which orders equal priorities and tells a held packet or a wake-up of a removed rule from those of a rule added again under its identity. No hash map: Q9's hasher still waits for the flow table | Q32, Q33 |
+| Stale wake-ups | A removed rule's wake-ups stay in the timer heap and are skipped; the heap is compacted when it holds more than twice the valid ones plus 64 | Q12 |
+| `Engine` is `Send` and not `Sync` | `Box<dyn Module>` is `Send` only, as §13 declares `Module: Send`. One thread owns the engine. Nothing in the workspace needs `Sync` | §2 |
+| `LossSettings` | Crate-private checked setters and getters for rate and correlation, for M1-03's `loss` and a live parameter change | Q42 |
+| `Packet::recycle` | A crate-private method that clears the number, the marks and the layout, for the reserve of Q4 | Q4 |
+
+### Dependencies added in task M1-02
+
+| Crate | Where | Why | License |
+| --- | --- | --- | --- |
+| `chacha20` 0.10.2, `default-features = false`, feature `rng` | `badwire-core` | ChaCha8 for the module streams (§2). `no_std`; the stream cipher part is not built. It brings `rand_core` 0.10.1, `cfg-if` 1.0.5 and, on x86 only, `cpufeatures` 0.3.2, which picks a SIMD backend with the `cpuid` instruction and caches the answer in a static; it makes no OS call. All four were already in `Cargo.lock` | MIT OR Apache-2.0 (all four) |
+| `proptest` 1, `default-features = false`, feature `std` | `badwire-core`, dev only | The property tests of the engine; already in `Cargo.lock` | MIT OR Apache-2.0 |
+
+### Not verified in task M1-02
+
+- That nothing on the packet path allocates once warm is shown by the engine's containers keeping their capacity and their buffers' addresses over 100,000 packets after a warm-up, not by counting allocations: a counting allocator needs `unsafe` code, which `badwire-core` forbids. The check does not see an allocation that is freed within the same call, nor allocations inside a module, and the pass-through modules of the factory allocate nothing. *Task M1-03:* the pass-through modules are gone; `the_real_modules_do_not_grow_the_packet_path_once_warm` runs the same check over `delay`, `loss` and `blackhole`.
+- Each SIMD backend of `chacha20` gives the same numbers: one test pins the first numbers of two streams, which shows it for the backend this machine picks and the one CI's machines pick, not for every backend.
+- No rule ran on live traffic, and none may until the exemption list of Q41 exists. Nothing was run in the VM.
+- No cost was measured. The costs in the documentation of `Engine` are by construction.
+- The property `packets_are_conserved_and_never_leave_early` exempts from its deadline and order checks every packet ingested before a command that can end a hold, the removal of any rule included, since the test host does not track which rule claimed a packet. The unit tests of item 5 check the released packets exactly.
+- The property tests leave out `Emit` and `Replace`, which add packets, and a rule added inside a batch gets no test modules there, so it never holds. Duplicates, the engine's queue of them and rules added in a batch have unit tests only. After every step the properties do check that the bytes counted against the held-packet cap equal the bytes the held packets take.
+- `the_packet_path_does_not_grow_once_warm` polls on time at every step and uses no `Emit`, no late poll, no command and no overload.
+- The commit gate ran on Windows only; CI runs the Linux build.
+
+---
+
+## Questions from M1's modules (task M1-03)
+
+Task M1-03 built the three modules of M1 behind the factory of Q43: `delay` with a constant `time`, random `loss` and `blackhole`. No public signature changed and no public item was added: the modules are private to `badwire-core`, and a host names them through `ModuleSettings`. The questions below are **open for the maintainer**. None touches §10.
+
+| # | Question | Proposed answer | §10 |
+| --- | --- | --- | --- |
+| Q55 | No command reaches `Module::set_param` in M1 | A command arrives with the API's `rule.set_param` (M3); a change applies from the next packet, and held packets keep their deadlines | No |
+| Q56 | What does `correlation` do in random `loss`? | netem's mixing of each draw with the value before, which the code builds; it does not keep the rate, and the alternative keeps it | No |
+| Q57 | Which VM test covers `blackhole`? | None is assigned in §12's catalog; add one before the module can be done | No |
+
+No module is done. Section 4's definition of done has five items, and this task could meet three of them:
+
+| Item of §4 | `delay` | `loss` (random) | `blackhole` |
+| --- | --- | --- | --- |
+| Deterministic unit tests with the virtual clock | Met | Met | Met |
+| Statistical property test over at least 100,000 packets with a fixed seed | Met | Met, for the rate at `correlation` 0; with a correlation the tests check the formula, not a rate (Q56) | Met as an exact count: the module has no randomness |
+| Golden-trace test | Met | Met, at `correlation` 0.25, so it changes with Q56 | Met |
+| VM test with `badwire-probe` | Open: T-DELAY-1 | Open: T-LOSS-1 | Open: no test is assigned (Q57) |
+| Schema, CLI flag, Lua binding and reference page | Open | Open | Open |
+
+### Q55. No command reaches `Module::set_param` in M1
+
+**Spec text.** §4: "Every parameter can be changed while packets flow." §7 lists `rule.set_param` among the API's methods, and §9: "Live edits are sent as `rule.set_param`". §13 prints `fn set_param(&mut self, path: &str, value: &Value) -> Result<(), ParamError>`. M1's minimal API is `hello`, `rule.add`, `rule.remove` and `stats.snapshot` (§13, the M1 row). Task M1-03 asks each module for "a live parameter change through `set_param`" and a test of "a parameter change while packets are held".
+
+**The problem.** `Command` has no variant that calls `set_param`, and the task may add none (it would be a public change). So in M1 a module's `set_param` is reached only by the module's own tests. The spec also does not say what a change does to the packets a module has already asked the engine to hold.
+
+**Proposed answer.**
+- The command arrives with `rule.set_param` (M3), as a variant of `Command` that names the rule, the module's place in the chain and the path. It is an interface change, for review then. Like every command it is applied between two calls, so it takes effect between packets (§2).
+- A change applies from the next packet that reaches the module. A packet already held keeps the deadline it was given: the engine holds it, not the module, and a module cannot reach it. A `delay` shortened from 100 ms to 10 ms therefore lets a packet captured after the change leave before one captured before it. §4 gives `delay` a `keep_order` that is true by default ("jitter never reorders a flow"); it arrives in M2, and with it the maintainer must say whether a live change may reorder a flow while `keep_order` is true, or whether the new time waits behind the packets held.
+- Whether the change advances the generation is for M3 to say with the command.
+
+**What the code does.** `delay` takes `time` (a `Value::Duration`), `loss` takes `rate` and `correlation` (each a `Value::Number`), and `blackhole` takes nothing; a wrong kind of value is `ParamError::WrongType`, an unknown path `UnknownPath`, a value out of range `OutOfRange`, and a refused change leaves the module as it was. The engine's tests reach a module through a hook compiled for tests only, `Engine::set_param_with`, as they reach a chain through `add_rule_with` (Q43). Test: `a_change_of_time_while_packets_are_held_applies_to_the_next_packets_only`.
+
+### Q56. What does `correlation` do in random `loss`?
+
+**Spec text.** §4, Behaviour common to all modules: "Every probability accepts `correlation`, with the meaning it has in Linux netem." §4: "Parameter names and model definitions follow tc-netem wherever netem has an equivalent, so existing netem settings carry over." §4, Loss, before this task: "`loss` (random) | Drops each packet independently | `rate`, `correlation`". §11: "Loss accuracy, random model | Observed rate within 4 standard errors of the configured rate over 100,000 packets". Task M1-03: "each packet is dropped with probability `rate`; `correlation` has the meaning it has in netem. State the formula".
+
+**Where the formula comes from.** The task allowed one web page, the tc-netem manual page (man7.org, iproute2, page dated 25 November 2011, fetched on 19 December 2026). It gives no formula. What it says: correlation "is set by specifying a percent of how much the previous delay will impact the current random value"; for loss, an "optional correlation may also be added. This causes the random number generator to be less random and can be used to emulate packet burst losses"; for `loss 0.3% 25%`, "This will cause 0.3% of packets to be lost, and each successive probability depends is biased by 25% of the previous one" (the page's wording); for the random model in its options, "Each packet loss is independent"; nothing on that version of the page calls loss correlation deprecated or faulty (older versions do, see below); and "This isn't a true statistical correlation, but an approximation." The formula below is netem's correlated generator, `get_crandom` in the kernel's `net/sched/sch_netem.c`. The task, which was allowed the manual page only, wrote it down as recalled. After the task, the session that coordinates these tasks had the kernel's source fetched (the `master` branch, 19 December 2026) and checked the formula against it. The source has these two lines: `answer = (value * ((1ull<<32) - rho) + state->last * rho) >> 32;` in `get_crandom`, and `return q->loss && q->loss >= get_crandom(&q->loss_cor, &q->prng);` for the random model in `loss_event`. With no correlation `get_crandom` returns a plain draw. The check did not read how `rho` and `last` are set up.
+
+```text
+value = next random 32-bit number
+answer = (value * (2^32 - rho) + last * rho) >> 32    (rho is the correlation scaled to 32 bits, plus 1)
+last = answer
+drop when loss >= answer                               (loss is the rate scaled to 32 bits; never when it is 0)
+```
+
+In fractions: `x(n) = (1 - c) u(n) + c x(n - 1)`, and the packet is dropped when `x(n)` is at most the rate.
+
+**What older versions of the manual page say.** The page above is the current one. The same page as Debian ships it for iproute2 5.10 (bullseye) and 6.1 (bookworm), read on 19 December 2026 after the task, says under `loss random`: "It is also possible to add a correlation, but this option is now deprecated due to the noticed bad behavior." The page for iproute2 7.3 (Debian unstable) no longer has that sentence. So netem's own documentation called this option deprecated for years, for the behaviour described next, and has since dropped the warning without a change to the formula that this check could see.
+
+**The problem.** That mixing does not keep the rate. The mixed values crowd towards one half: their mean stays one half but their spread shrinks as `c` grows. A rate below one half is therefore met less often than `rate` says, and one above it more often. A simulation of the formula in floating point (Python, 200,000 packets for each pair, one fixed seed) gave:
+
+| rate | c = 0 | c = 0.25 | c = 0.5 | c = 0.9 |
+| --- | --- | --- | --- | --- |
+| 1% | 1.00% | 0.00% | 0.00% | 0.00% |
+| 5% | 4.99% | 0.19% | 0.00% | 0.00% |
+| 30% | 30.1% | 23.5% | 12.9% | 0.10% |
+
+So netem's own example, `loss 0.3% 25%`, drops almost nothing. The spec's three sentences then disagree: "the meaning it has in netem" and "netem settings carry over" ask for this formula; "each packet is dropped with probability `rate`" (the task) and §11's accuracy target, read for any correlation, ask for a model that keeps the rate.
+
+**Alternatives.**
+1. **netem's mixing** (the code). Settings behave as they do under netem, bias included. `rate` is the drop probability only at `correlation` 0, which is how T-LOSS-1 runs it.
+2. **A two-state model that keeps the rate**: after a drop the next packet is dropped with probability `rate + c (1 - rate)`, after a pass with probability `rate (1 - c)`. The share dropped is `rate` for every `c`, the lag-1 correlation of successive decisions is exactly `c`, and the mean burst length is `1 / ((1 - rate)(1 - c))`. It is not netem's formula, so a netem setting with a correlation gives other numbers here, and the documentation must say so.
+3. Refuse a `correlation` above 0 for `loss` until this is settled. The setting exists in `LossSettings` (Q42), so this would be a change there.
+
+**Proposed answer.** The first, because §4 says netem's meaning twice and the second is a model definition netem does not have; the documentation states the bias with the table above, and §4 now does. If the maintainer prefers the rate to hold (the second), the change is one function, `Loss::value` and its decision, and the tests named below; the statistical tests then compare the decisions' correlation with `c` directly.
+
+**Where the code differs from netem's formula.**
+- The first packet uses its own draw, unmixed. netem starts `last` from a random number at setup, as recalled; the module has no stream before its first packet.
+- The previous value is kept at every packet, also while `c` is 0, so that a live change of `correlation` is defined at once. netem does not update it while `c` is 0, as recalled.
+- A packet is dropped when `x < rate` and not when `x <= rate`, so that rate 0 drops none and rate 1 drops all exactly. netem's `loss >= answer` with `loss` 0 is guarded by "loss is not 0".
+- Fixed point on 64-bit fractions, not 32: the same decisions on every machine, from one `u64` drawn for each packet.
+- At `c` = 1 the value never changes after the first packet: every packet is dropped, with probability `rate`, or none.
+
+**What the code does.** As proposed, in `crate::modules::loss`; its documentation and §4 (Randomness, and the Loss row) state the formula and the bias, and §11 (Loss accuracy) and the T-LOSS-1 row of §12 now say "at `correlation` 0". The golden trace of `loss` runs at correlation 0.25 and changes with any other answer. Tests: `the_decisions_follow_the_recurrence_over_the_same_draws` (against a floating-point reference over a twin stream), `with_correlation_successive_values_correlate_by_the_correlation` (the mixed values have lag-1 correlation `c` within 4 standard errors by Bartlett's formula), `with_correlation_successive_decisions_correlate`, `without_correlation_successive_decisions_are_uncorrelated`, `a_correlation_of_1_freezes_the_first_value`, and `with_correlation_the_share_dropped_is_not_the_rate`, which pins the bias so that this question stays visible. The rate test of 100,000 packets at 1%, 5% and 30% runs at `c` = 0.
+
+### Q57. Which VM test covers `blackhole`?
+
+**Spec text.** §4, Definition of done for a module: "A VM test with `badwire-probe`." §12's catalog has T-DELAY-1 for `delay` and T-LOSS-1 for `loss`. `blackhole` appears in T-SAFE-1 ("Service killed during a blackhole") and T-SAFE-2 ("Device-wide blackhole with `--all-traffic`"), which test the fail-open rules and the protected ports, not that the module drops what its rule claims and nothing else. M1's exit gate names T-PASS-1, T-DELAY-1, T-LOSS-1, T-SAFE-4 and T-SEND-1.
+
+**The problem.** The module cannot meet its definition of done: no test ID in the catalog is its own. `AGENTS.md` says to add an ID to the catalog before using it. The independent review of task M1-03 found this.
+
+**Proposed answer.** Add one row to §12's catalog, for example "T-BLACK-1 | `blackhole` on one port | No packet to that port arrives; traffic to another port is not affected", and say which milestone's gate it joins. The row is not added here: the catalog and the exit gates are the maintainer's. **Open for the maintainer.**
+
+### Smaller choices of task M1-03
+
+| Point | What the code does | Belongs to |
+| --- | --- | --- |
+| Where the modules live | `crate::modules`, one private file for each, built only by the factory of Q43. Nothing public was added for them | Q43 |
+| A `delay` of zero | `HoldUntil(arrived)`, which the engine takes as a hold that is already over: the packet continues at once and `held` does not count it | Q46 |
+| A `delay` at the limit | `arrived + time` saturates at `Nanos::MAX`, so the packet is held until its rule ends or a poll at `Nanos::MAX` | §2, Time |
+| The values `set_param` takes | `time` a `Value::Duration`; `rate` and `correlation` a `Value::Number` from 0 to 1. A `Value::Integer` is `WrongType` for all three, also 0 and 1 for a probability; parsing a written value into a number is the caller's (`Value`'s documentation) | Q14, Q55 |
+| The form of a golden trace | `crates/badwire-divert/tests/golden_traces.rs`: a synthetic capture built by the test, read through `SimBackend::from_pcap`; one rule and a run seed; a test pump on the virtual clock. The snapshot is two files under `tests/golden/`: `<trace>.pcap`, the packets sent, as a classic pcap file with nanosecond timestamps and link type 101; and `<trace>.events`, one line for each event the engine put in its outbox, which in M1 is none, so each is empty. `BADWIRE_BLESS=1` rewrites them; a missing one fails | §12, Tier 1 |
+| The pcap writer | In the test file, not in `badwire_divert::sim`: no public item is added, and `TODO(interface-questions Q25)` in `sim/pcap.rs` still stands for the writer of M2 | Q25 |
+| A golden trace takes a rule, not a scenario | §12 defines a golden trace as "pcap in, scenario and seed, pcap and event log out". There is no scenario parser before M6, so each trace builds its rule in code. The traces move to scenario files when those exist | §12 |
+| Writing a snapshot | Only with `BADWIRE_BLESS=1`, and refused where `CI` is set, so no CI run can pass by writing what it should compare. Any other value compares | §12 |
+| `Packet::recycle` keeps its lint attribute | `expect(dead_code)` stays on it: nothing uses the method until the reserve of Q4 (M2). The attributes on the accessors of `LossSettings` are gone | Q4 |
+| Golden traces before M2 | §13 lists golden traces under M2. This task brings forward those of `delay`, `loss`, `blackhole` and an empty chain (the tier 1 form of T-PASS-1), and no milestone row changed | §13 |
+
+### Not verified in task M1-03
+
+- The formula of `correlation` was checked against two lines of netem's source after the task (Q56). How netem sets up its first value and scales the correlation was not read.
+- The statistical tests use one fixed seed each. Their tolerances are 4 standard errors, from the sample size by the formula each states. A correct module would fail one such two-sided check by chance with a probability of about 6 in 100,000; with a fixed seed the outcome is the same on every run.
+- No module ran on live traffic, and none may until the exemption list of Q41 exists. Nothing was run in the VM; T-DELAY-1 and T-LOSS-1 need the driver.
+- That no module allocates on the packet path is by construction: no module holds a collection. `the_real_modules_do_not_grow_the_packet_path_once_warm` runs the engine's footprint check over `delay` then `loss`, and over `blackhole`; it watches the engine's containers, so it sees neither an allocation made inside a module nor one freed within the same call. A counting allocator would, and needs `unsafe` code, which `badwire-core` forbids.
+- The golden traces pin the order in which the test pump ingests and polls. If Q54 is settled with the engine catching up at `ingest`, a trace whose chain holds before another module may change. The trace of `loss` runs at correlation 0.25, so it changes if Q56 is settled for the rate-keeping model or against correlation.
+- The test of the decisions' correlation above 0 (`with_correlation_successive_decisions_correlate`) checks only that it is positive and grows with `correlation`. No expected value is derived for it; the recurrence test and the test of the values' correlation carry the formula.
+- The commit gate ran on Windows only; CI runs the Linux build.
