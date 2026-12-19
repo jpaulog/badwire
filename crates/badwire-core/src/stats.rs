@@ -76,7 +76,9 @@ pub struct Counters {
 /// its listener (section 5, Direction and loopback), needs that table.
 ///
 /// The type is not `Copy`: the histograms of section 8 may join it, and a
-/// reader should borrow it.
+/// reader should borrow it. Whatever joins it must be stored inline:
+/// [`Module::stats`](crate::Module::stats) returns the type by value, and
+/// a snapshot must not allocate.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModuleStats {
     /// The packets leaving this machine.
@@ -142,17 +144,31 @@ pub struct Health {
 /// value has ever held.
 ///
 /// ```
-/// use badwire_core::{Engine, EngineConfig, Nanos, Stats};
+/// use badwire_core::{
+///     Command, DelaySettings, Engine, EngineConfig, ModuleSettings, Nanos, Rule, Stats,
+/// };
 ///
-/// let engine = Engine::new(EngineConfig::default(), 1);
+/// let mut engine = Engine::new(EngineConfig::default(), 1);
+/// let rule = Rule {
+///     chain: vec![
+///         ModuleSettings::Delay(DelaySettings::constant(Nanos::ZERO)),
+///         ModuleSettings::Blackhole,
+///     ],
+///     ..Rule::default()
+/// };
+/// engine.apply(Command::RuleAdd(rule), Nanos::ZERO)?;
+///
 /// let mut stats = Stats::default();
 /// engine.snapshot(Nanos::ZERO, &mut stats);
 ///
+/// assert_eq!(stats.rules().len(), 1);
 /// for (index, rule) in stats.rules().iter().enumerate() {
+///     assert_eq!(stats.modules(index).len(), 2);
 ///     let held: u64 = stats.modules(index).iter().map(|module| module.held_packets).sum();
 ///     assert_eq!(held, rule.held_packets);
 /// }
 /// assert_eq!(stats.health().unparsed_passed, 0);
+/// # Ok::<(), badwire_core::EngineError>(())
 /// ```
 ///
 /// The flow table is not part of a snapshot; it is read through a paged

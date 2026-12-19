@@ -149,10 +149,13 @@ impl Default for Rule {
 /// A loopback packet is captured once, as outbound. Until the flow table
 /// arrives (M4) the engine takes it as that: its source is its local end,
 /// its destination its remote end, and a predicate for
-/// [`Direction::Inbound`] does not match it. This is narrower than the
-/// specification, where `up` on a loopback flow means from the
+/// [`Direction::Inbound`] does not match it. This differs from the
+/// specification both ways. There, `up` on a loopback flow means from the
 /// connection's initiator to its listener (section 5, Direction and
-/// loopback): the engine cannot know the initiator without that table.
+/// loopback). Here, a predicate for [`Direction::Outbound`] also matches
+/// the listener's replies, which the specification calls `down`, and a
+/// predicate for [`Direction::Inbound`] matches no loopback packet. The
+/// engine cannot know the initiator without that table.
 ///
 /// # Packets a constraint cannot be checked on
 ///
