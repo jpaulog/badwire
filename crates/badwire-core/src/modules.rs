@@ -19,6 +19,8 @@
 
 mod blackhole;
 mod delay;
+mod loss;
 
 pub(crate) use blackhole::Blackhole;
 pub(crate) use delay::Delay;
+pub(crate) use loss::Loss;

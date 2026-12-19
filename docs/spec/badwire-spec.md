@@ -303,6 +303,7 @@ A rule applies an ordered chain of modules to every packet it claims. The catalo
 - **Condition.** `when:` takes a filter expression evaluated per packet, for example `tcp.Syn and not tcp.Ack`.
 - **State scope.** `scope: rule | process | host | flow` decides whether state such as a token bucket or a loss-model state is shared or kept per process, remote host or flow.
 - **Randomness.** Every probability accepts `correlation`, with the meaning it has in Linux netem. Each module instance has its own PRNG stream.
+  - netem's meaning, as random `loss` builds it: for each packet the module draws a value `u` from 0 to 1 and mixes it with the value of the packet before, `x(n) = (1 - correlation) * u(n) + correlation * x(n - 1)`, with `x(1) = u(1)`; a packet is dropped when `x(n) < rate`. Exactly one value is drawn for each packet whatever the settings, so a live change does not move the stream. With `correlation` 0 each packet is dropped with probability `rate`, independently. Above 0 losses come in bursts and the share dropped is no longer `rate`: below a rate of one half it is smaller (at 5% and a correlation of 25%, about 0.2%), above it larger. At `correlation` 1 the first value never changes, so every packet or none is dropped. The formula is netem's `get_crandom` as recalled; the manual page gives none, and whether badwire keeps it is open (interface-questions, Q56).
 - **Units.** Durations `250us`, `150ms`, `1.5s`. Rates in decimal bits per second: `256kbit`, `5mbit`, `1gbit`. Sizes `1500b`, `64kB`, `1MiB`. Probabilities `2.5%` or `0.025`.
 - **Distributions.** Any duration can be `{dist, mean, stddev, min, max}`. `100ms±20ms` is shorthand for a mean with jitter in the module's distribution.
 - **Live change.** Every parameter can be changed while packets flow; scenarios can ramp numeric parameters over time.
@@ -321,7 +322,7 @@ Parameter names and model definitions follow [tc-netem](https://man7.org/linux/m
 
 | Module | Effect | Parameters |
 | --- | --- | --- |
-| `loss` (random) | Drops each packet independently | `rate`, `correlation` |
+| `loss` (random) | Drops each packet with probability `rate`, independently while `correlation` is 0; see Randomness above for `correlation` | `rate`, `correlation` |
 | `loss` (gilbert) | Gilbert-Elliott burst loss | `p`, `r`, `loss_bad`, `loss_good` |
 | `loss` (state) | Four-state Markov loss | `p13`, `p31`, `p32`, `p23`, `p14` |
 | `loss` (pattern) | Deterministic loss | `every: N`, `burst: M`, or an explicit bit string; `first: N` per flow |

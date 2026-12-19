@@ -12,9 +12,8 @@
 //! What is here are the engine's interfaces as M1 freezes them, and the
 //! engine core behind them: the rule table, the chain, the scheduler of
 //! held packets, the ChaCha8 stream of each module, the held-packet cap,
-//! the overload rule and the statistics, and the modules `delay` and
-//! `blackhole`. The module `loss` follows in task M1-03; until then its
-//! entry in a chain runs a module that passes every packet.
+//! the overload rule and the statistics, and the three modules of M1:
+//! `delay` with a constant time, random `loss` and `blackhole`.
 //!
 //! - [`Nanos`] is time on the engine clock.
 //! - [`Packet`] is one IP packet in a pooled buffer, with its

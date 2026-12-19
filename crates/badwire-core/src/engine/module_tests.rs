@@ -10,8 +10,8 @@
 
 use super::testing::{Rig, packet, rule, udp4};
 use crate::{
-    Command, Count, Counters, DelaySettings, Direction, EngineConfig, ModuleSettings, Nanos,
-    ParamError, PortRange, Predicate, Rule, RuleId, Value,
+    Command, Count, Counters, DelaySettings, Direction, EngineConfig, LossSettings, ModuleSettings,
+    Nanos, ParamError, PortRange, Predicate, Rule, RuleId, Value,
 };
 
 /// The length of a test packet from `testing::udp4`.
@@ -347,4 +347,103 @@ fn over_100_000_packets_two_delays_never_release_early_and_keep_deadline_order_h
         late += usize::from(sent > due);
     }
     assert!(late > 90_000, "the host was late for most packets: {late}");
+}
+
+// --- loss --------------------------------------------------------------
+
+fn loss(rate: f64, correlation: f64) -> ModuleSettings {
+    ModuleSettings::Loss(LossSettings::random(rate).unwrap().with_correlation(correlation).unwrap())
+}
+
+#[test]
+fn loss_at_rates_0_and_1_passes_all_and_drops_all() {
+    let mut rig = Rig::new();
+    for (id, dport, rate) in [(1, 53, 0.0), (2, 54, 1.0)] {
+        let added = Rule { predicate: port(dport), chain: vec![loss(rate, 0.0)], ..rule(id, 0) };
+        assert!(rig.apply(Command::RuleAdd(added), 0).is_ok());
+    }
+    for tag in 0..50 {
+        ingest_to(&mut rig, 53, tag, 0, 0);
+        ingest_to(&mut rig, 54, 100 + tag, 0, 0);
+    }
+    let (sent, spent) = rig.poll(0);
+    assert_eq!(sent, (0..50).collect::<Vec<u8>>());
+    assert_eq!(spent, (100..150).collect::<Vec<u8>>());
+}
+
+#[test]
+fn delay_then_loss_decides_after_the_hold() {
+    // Loss at rate 1 after a delay: the packet is held first and dropped
+    // when it reaches `loss`, at its deadline.
+    let mut rig = rig_with(vec![delay(100), loss(1.0, 0.0)], 1);
+    rig.send(1, 0);
+    assert_eq!(rig.poll(99), (vec![], vec![]));
+    assert_eq!(rig.stats().modules(0)[1].up, Counters::default(), "loss has not seen it yet");
+    assert_eq!(rig.poll(100), (vec![], vec![1]));
+    let one = count(1, LEN);
+    let modules = rig.stats().modules(0).to_vec();
+    assert_eq!(
+        modules[0].up,
+        Counters { matched: one, passed: one, held: one, ..Counters::default() }
+    );
+    assert_eq!(modules[1].up, Counters { matched: one, dropped: one, ..Counters::default() });
+    assert_eq!(rig.stats().rules()[0].up.dropped, one);
+}
+
+#[test]
+fn a_change_of_rate_while_packets_are_held_applies_when_they_reach_loss() {
+    let mut rig = rig_with(vec![delay(100), loss(0.0, 0.0)], 1);
+    rig.send(1, 0);
+    rig.send(2, 10);
+    assert_eq!(rig.poll(100), (vec![1], vec![]));
+    let all = Value::Number(1.0);
+    assert_eq!(rig.engine.set_param_with(RuleId(1), 1, "rate", &all), Some(Ok(())));
+    assert_eq!(rig.poll(110), (vec![], vec![2]), "held before the change, decided after it");
+    let refused = Value::Number(2.0);
+    assert_eq!(
+        rig.engine.set_param_with(RuleId(1), 1, "rate", &refused),
+        Some(Err(ParamError::OutOfRange))
+    );
+    rig.send(3, 200);
+    assert_eq!(rig.poll(300), (vec![], vec![3]), "the refused change left rate 1");
+}
+
+#[test]
+fn over_100_000_packets_the_loss_rate_is_within_4_standard_errors() {
+    // n packets each dropped with probability p, independently: the count
+    // dropped is binomial, and the share dropped has a standard error of
+    // sqrt(p (1 - p) / n). The tolerance is 4 of them, as section 11 sets
+    // for T-LOSS-1. The engine's counters must agree with the packets.
+    const PACKETS: u64 = 100_000;
+    for (seed, rate) in [(0x1055_0001, 0.01), (0x1055_0005, 0.05), (0x1055_0030, 0.3)] {
+        let mut rig = rig_with(vec![loss(rate, 0.0)], seed);
+        let mut spent = 0_u64;
+        for step in 0..PACKETS {
+            rig.send(0, step * 1_000);
+            let (_, gone) = rig.poll(step * 1_000);
+            spent += u64::try_from(gone.len()).unwrap();
+        }
+        let n = PACKETS as f64;
+        let share = spent as f64 / n;
+        let tolerance = 4.0 * (rate * (1.0 - rate) / n).sqrt();
+        assert!((share - rate).abs() <= tolerance, "rate {rate}: {share}, tolerance {tolerance}");
+        let counted = rig.stats().rules()[0].up;
+        assert_eq!(counted.dropped, count(spent, spent * LEN));
+        assert_eq!(counted.passed.packets, PACKETS - spent);
+    }
+}
+
+#[test]
+fn equal_seeds_give_equal_losses_and_other_seeds_other_losses() {
+    let run = |seed| {
+        let mut rig = rig_with(vec![loss(0.3, 0.25)], seed);
+        (0..2_000_u64)
+            .map(|step| {
+                rig.send(0, step);
+                rig.poll(step).1.len()
+            })
+            .collect::<Vec<usize>>()
+    };
+    assert_eq!(run(5), run(5));
+    assert_ne!(run(5), run(6));
 }

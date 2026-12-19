@@ -486,8 +486,13 @@ impl LossSettings {
     }
 
     /// The same settings with `correlation`, a fraction from 0 to 1 with
-    /// the meaning it has in Linux netem: how much each decision depends
-    /// on the one before it.
+    /// the meaning it has in Linux netem: each packet's random value is
+    /// `(1 - correlation) * u + correlation * x`, with `u` a fresh draw and
+    /// `x` the value of the packet before, and the packet is dropped when
+    /// the value is below `rate`. Losses then come in bursts, and above 0
+    /// the share of packets dropped is no longer `rate`: lower for a rate
+    /// below one half, higher above it (specification, section 4,
+    /// Randomness; interface-questions, Q56).
     ///
     /// # Errors
     ///
@@ -498,13 +503,11 @@ impl LossSettings {
     }
 
     /// `rate`, a fraction from 0 to 1.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the loss module, task M1-03"))]
     pub(crate) fn rate(&self) -> f64 {
         self.rate
     }
 
     /// `correlation`, a fraction from 0 to 1.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the loss module, task M1-03"))]
     pub(crate) fn correlation(&self) -> f64 {
         self.correlation
     }
@@ -515,7 +518,6 @@ impl LossSettings {
     ///
     /// [`ParamError::OutOfRange`] if `rate` is not a number from 0 to 1;
     /// the settings are then unchanged.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the loss module, task M1-03"))]
     pub(crate) fn set_rate(&mut self, rate: f64) -> Result<(), ParamError> {
         self.rate = probability(rate)?;
         Ok(())
@@ -527,7 +529,6 @@ impl LossSettings {
     ///
     /// [`ParamError::OutOfRange`] if `correlation` is not a number from 0
     /// to 1; the settings are then unchanged.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the loss module, task M1-03"))]
     pub(crate) fn set_correlation(&mut self, correlation: f64) -> Result<(), ParamError> {
         self.correlation = probability(correlation)?;
         Ok(())

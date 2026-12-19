@@ -1020,7 +1020,7 @@ Everything in this section is an interface change under `AGENTS.md` ("Needs huma
 | Q40 | Who removes the "pass only" mark, and which counter counts such a packet? | `Engine::ingest` removes it, and no packet leaves the engine with it; only `buffer_bypass` counts it | Yes |
 | Q41 | Where do the engine's exemption list and `--allow-protected` go? | `EngineConfig` and a field of `Rule`, with the standalone host | No |
 | Q42 | What range has `correlation`, and can settings be read back? | 0 to 1; no getters until something outside the crate reads them | Yes |
-| Q43 | How does a chain entry become a module, and how is the engine tested before the modules exist? | A private factory; a test-only module through a private hook | Yes, since task M1-02; the three modules are task M1-03's |
+| Q43 | How does a chain entry become a module, and how is the engine tested before the modules exist? | A private factory; a test-only module through a private hook | Yes: the factory since task M1-02, the three modules since task M1-03 |
 
 ### Q32. What names a rule to the engine?
 
@@ -1228,6 +1228,8 @@ This is a §10 matter.
 - The private parts that Q36 and Q37 speak of do not exist yet, and M1-02 adds them, all `pub(crate)` or private: a constructor of `Ctx` from separately borrowed parts, the visibility of the stream type, and the place where the engine keeps each module instance's stream and each scope instance's counters.
 
 **What the code does.** Nothing: the engine of M1-01 keeps the chain as settings and builds no module.
+
+*Task M1-03:* the factory builds `delay`, `loss` and `blackhole` (`crate::modules`), the pass-through module is gone, and `the_factory_builds_the_module_each_entry_names` replaces the test that named it.
 
 **Decision: as proposed.**
 
@@ -1481,6 +1483,7 @@ Task M1-03 built the three modules of M1 behind the factory of Q43: `delay` with
 | # | Question | Proposed answer | §10 |
 | --- | --- | --- | --- |
 | Q55 | No command reaches `Module::set_param` in M1 | A command arrives with the API's `rule.set_param` (M3); a change applies from the next packet, and held packets keep their deadlines | No |
+| Q56 | What does `correlation` do in random `loss`? | netem's mixing of each draw with the value before, which the code builds; it does not keep the rate, and the alternative keeps it | No |
 
 ### Q55. No command reaches `Module::set_param` in M1
 
@@ -1494,3 +1497,44 @@ Task M1-03 built the three modules of M1 behind the factory of Q43: `delay` with
 - Whether the change advances the generation is for M3 to say with the command.
 
 **What the code does.** `delay` takes `time` (a `Value::Duration`), `loss` takes `rate` and `correlation` (each a `Value::Number`), and `blackhole` takes nothing; a wrong kind of value is `ParamError::WrongType`, an unknown path `UnknownPath`, a value out of range `OutOfRange`, and a refused change leaves the module as it was. The engine's tests reach a module through a hook compiled for tests only, `Engine::set_param_with`, as they reach a chain through `add_rule_with` (Q43). Test: `a_change_of_time_while_packets_are_held_applies_to_the_next_packets_only`.
+
+### Q56. What does `correlation` do in random `loss`?
+
+**Spec text.** §4, Behaviour common to all modules: "Every probability accepts `correlation`, with the meaning it has in Linux netem." §4: "Parameter names and model definitions follow tc-netem wherever netem has an equivalent, so existing netem settings carry over." §4, Loss, before this task: "`loss` (random) | Drops each packet independently | `rate`, `correlation`". §11: "Loss accuracy, random model | Observed rate within 4 standard errors of the configured rate over 100,000 packets". Task M1-03: "each packet is dropped with probability `rate`; `correlation` has the meaning it has in netem. State the formula".
+
+**Where the formula comes from.** The task allowed one web page, the tc-netem manual page (man7.org, iproute2, page dated 25 November 2011, fetched on 19 December 2026). It gives no formula. What it says: correlation "is set by specifying a percent of how much the previous delay will impact the current random value"; for loss, an "optional correlation may also be added. This causes the random number generator to be less random and can be used to emulate packet burst losses"; for `loss 0.3% 25%`, "each successive probability depends is biased by 25% of the previous one"; and "This isn't a true statistical correlation, but an approximation." The formula below is netem's correlated generator, `get_crandom` in the kernel's `net/sched/sch_netem.c`, **as recalled, not checked against the source**, which the task did not allow fetching:
+
+```text
+value = next random 32-bit number
+answer = (value * (2^32 - rho) + last * rho) >> 32    (rho is the correlation scaled to 32 bits, plus 1)
+last = answer
+drop when loss >= answer                               (loss is the rate scaled to 32 bits; never when it is 0)
+```
+
+In fractions: `x(n) = (1 - c) u(n) + c x(n - 1)`, and the packet is dropped when `x(n)` is at most the rate.
+
+**The problem.** That mixing does not keep the rate. The mixed values crowd towards one half: their mean stays one half but their spread shrinks as `c` grows. A rate below one half is therefore met less often than `rate` says, and one above it more often. A simulation of the formula in floating point (Python, 200,000 packets for each pair, one fixed seed) gave:
+
+| rate | c = 0 | c = 0.25 | c = 0.5 | c = 0.9 |
+| --- | --- | --- | --- | --- |
+| 1% | 1.00% | 0.00% | 0.00% | 0.00% |
+| 5% | 4.99% | 0.19% | 0.00% | 0.00% |
+| 30% | 30.1% | 23.5% | 12.9% | 0.10% |
+
+So netem's own example, `loss 0.3% 25%`, drops almost nothing. The spec's three sentences then disagree: "the meaning it has in netem" and "netem settings carry over" ask for this formula; "each packet is dropped with probability `rate`" (the task) and §11's accuracy target, read for any correlation, ask for a model that keeps the rate.
+
+**Alternatives.**
+1. **netem's mixing** (the code). Settings behave as they do under netem, bias included. `rate` is the drop probability only at `correlation` 0, which is how T-LOSS-1 runs it.
+2. **A two-state model that keeps the rate**: after a drop the next packet is dropped with probability `rate + c (1 - rate)`, after a pass with probability `rate (1 - c)`. The share dropped is `rate` for every `c`, the lag-1 correlation of successive decisions is exactly `c`, and the mean burst length is `1 / ((1 - rate)(1 - c))`. It is not netem's formula, so a netem setting with a correlation gives other numbers here, and the documentation must say so.
+3. Refuse a `correlation` above 0 for `loss` until this is settled. The setting exists in `LossSettings` (Q42), so this would be a change there.
+
+**Proposed answer.** The first, because §4 says netem's meaning twice and the second is a model definition netem does not have; the documentation states the bias with the table above, and §4 now does. If the maintainer prefers the rate to hold (the second), the change is one function, `Loss::value` and its decision, and the tests named below; the statistical tests then compare the decisions' correlation with `c` directly.
+
+**Details of the code that the recalled formula does not settle.**
+- The first packet uses its own draw, unmixed. netem starts `last` from a random number at setup, as recalled; the module has no stream before its first packet.
+- The previous value is kept at every packet, also while `c` is 0, so that a live change of `correlation` is defined at once. netem does not update it while `c` is 0, as recalled.
+- A packet is dropped when `x < rate` and not when `x <= rate`, so that rate 0 drops none and rate 1 drops all exactly. netem's `loss >= answer` with `loss` 0 is guarded by "loss is not 0".
+- Fixed point on 64-bit fractions, not 32: the same decisions on every machine, from one `u64` drawn for each packet.
+- At `c` = 1 the value never changes after the first packet: every packet is dropped, with probability `rate`, or none.
+
+**What the code does.** As proposed, in `crate::modules::loss`; its documentation and §4 (Randomness, and the Loss row) state the formula and the bias. Tests: `the_decisions_follow_the_recurrence_over_the_same_draws` (against a floating-point reference over a twin stream), `with_correlation_successive_values_correlate_by_the_correlation` (the mixed values have lag-1 correlation `c` within 4 standard errors by Bartlett's formula), `with_correlation_successive_decisions_correlate`, `without_correlation_successive_decisions_are_uncorrelated`, `a_correlation_of_1_freezes_the_first_value`, and `with_correlation_the_share_dropped_is_not_the_rate`, which pins the bias so that this question stays visible. The rate test of 100,000 packets at 1%, 5% and 30% runs at `c` = 0.

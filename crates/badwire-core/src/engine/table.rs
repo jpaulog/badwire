@@ -10,10 +10,9 @@ use core::cmp::Reverse;
 
 use super::held::Timer;
 use crate::module::Stream;
-use crate::modules::{Blackhole, Delay};
+use crate::modules::{Blackhole, Delay, Loss};
 use crate::{
-    Counters, Ctx, Module, ModuleSettings, ModuleStats, Nanos, Packet, ParamError, Rule, RuleId,
-    Value, Verdict,
+    Counters, Ctx, Module, ModuleSettings, ModuleStats, Nanos, Packet, Rule, RuleId, Verdict,
 };
 
 /// One module instance of a rule's chain and everything the engine keeps
@@ -252,30 +251,10 @@ impl Table {
 ///
 /// The engine calls this once for each entry when a rule is added, never
 /// on the packet path.
-// TODO(interface-questions Q43): task M1-03 replaces the pass-through
-// module of `loss` in its next commit.
 pub(super) fn build_module(settings: &ModuleSettings) -> Box<dyn Module> {
     match settings {
         ModuleSettings::Delay(delay) => Box::new(Delay::new(delay)),
-        ModuleSettings::Loss(_) => Box::new(PassThrough),
+        ModuleSettings::Loss(loss) => Box::new(Loss::new(loss)),
         ModuleSettings::Blackhole => Box::new(Blackhole),
-    }
-}
-
-/// The module the entry `loss` gets until task M1-03 builds it: it passes
-/// every packet unchanged and has no parameter.
-struct PassThrough;
-
-impl Module for PassThrough {
-    fn on_packet(&mut self, _pkt: &mut Packet, _ctx: &mut Ctx<'_>) -> Verdict {
-        Verdict::Pass
-    }
-
-    fn set_param(&mut self, _path: &str, _value: &Value) -> Result<(), ParamError> {
-        Err(ParamError::UnknownPath)
-    }
-
-    fn stats(&self) -> ModuleStats {
-        ModuleStats::default()
     }
 }
