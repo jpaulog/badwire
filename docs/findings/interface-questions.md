@@ -1538,3 +1538,24 @@ So netem's own example, `loss 0.3% 25%`, drops almost nothing. The spec's three 
 - At `c` = 1 the value never changes after the first packet: every packet is dropped, with probability `rate`, or none.
 
 **What the code does.** As proposed, in `crate::modules::loss`; its documentation and §4 (Randomness, and the Loss row) state the formula and the bias. Tests: `the_decisions_follow_the_recurrence_over_the_same_draws` (against a floating-point reference over a twin stream), `with_correlation_successive_values_correlate_by_the_correlation` (the mixed values have lag-1 correlation `c` within 4 standard errors by Bartlett's formula), `with_correlation_successive_decisions_correlate`, `without_correlation_successive_decisions_are_uncorrelated`, `a_correlation_of_1_freezes_the_first_value`, and `with_correlation_the_share_dropped_is_not_the_rate`, which pins the bias so that this question stays visible. The rate test of 100,000 packets at 1%, 5% and 30% runs at `c` = 0.
+
+### Smaller choices of task M1-03
+
+| Point | What the code does | Belongs to |
+| --- | --- | --- |
+| Where the modules live | `crate::modules`, one private file for each, built only by the factory of Q43. Nothing public was added for them | Q43 |
+| A `delay` of zero | `HoldUntil(arrived)`, which the engine takes as a hold that is already over: the packet continues at once and `held` does not count it | Q46 |
+| A `delay` at the limit | `arrived + time` saturates at `Nanos::MAX`, so the packet is held until its rule ends or a poll at `Nanos::MAX` | §2, Time |
+| The values `set_param` takes | `time` a `Value::Duration`; `rate` and `correlation` a `Value::Number` from 0 to 1. A `Value::Integer` is `WrongType` for all three, also 0 and 1 for a probability; parsing a written value into a number is the caller's (`Value`'s documentation) | Q14, Q55 |
+| The form of a golden trace | `crates/badwire-divert/tests/golden_traces.rs`: a synthetic capture built by the test, read through `SimBackend::from_pcap`; one rule and a run seed; a test pump on the virtual clock. The snapshot is two files under `tests/golden/`: `<trace>.pcap`, the packets sent, as a classic pcap file with nanosecond timestamps and link type 101; and `<trace>.events`, one line for each event the engine put in its outbox, which in M1 is none, so each is empty. `BADWIRE_BLESS=1` rewrites them; a missing one fails | §12, Tier 1 |
+| The pcap writer | In the test file, not in `badwire_divert::sim`: no public item is added, and `TODO(interface-questions Q25)` in `sim/pcap.rs` still stands for the writer of M2 | Q25 |
+| Golden traces before M2 | §13 lists golden traces under M2. This task brings forward those of `delay`, `loss`, `blackhole` and an empty chain (the tier 1 form of T-PASS-1), and no milestone row changed | §13 |
+
+### Not verified in task M1-03
+
+- The formula of `correlation` against netem's source (Q56): it is recalled, and the manual page gives none.
+- The statistical tests use one fixed seed each. Their tolerances are 4 standard errors, from the sample size by the formula each states. A correct module would fail one such two-sided check by chance with a probability of about 6 in 100,000; with a fixed seed the outcome is the same on every run.
+- No module ran on live traffic, and none may until the exemption list of Q41 exists. Nothing was run in the VM; T-DELAY-1 and T-LOSS-1 need the driver.
+- That no module allocates on the packet path is by construction (no module holds a collection), not measured: a counting allocator needs `unsafe` code, which `badwire-core` forbids. `the_packet_path_does_not_grow_once_warm` still uses the test module, not these three.
+- The golden traces pin the order in which the test pump ingests and polls. If Q54 is settled with the engine catching up at `ingest`, a trace whose chain holds before another module may change.
+- The commit gate ran on Windows only; CI runs the Linux build.
