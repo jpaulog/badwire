@@ -10,6 +10,7 @@ use core::cmp::Reverse;
 
 use super::held::Timer;
 use crate::module::Stream;
+use crate::modules::Blackhole;
 use crate::{
     Counters, Ctx, Module, ModuleSettings, ModuleStats, Nanos, Packet, ParamError, Rule, RuleId,
     Value, Verdict,
@@ -251,19 +252,17 @@ impl Table {
 ///
 /// The engine calls this once for each entry when a rule is added, never
 /// on the packet path.
-// TODO(interface-questions Q43): task M1-03 replaces the three
-// pass-through modules with `delay`, `loss` and `blackhole`, and the test
-// `the_factory_gives_every_entry_a_module_that_passes_every_packet`.
+// TODO(interface-questions Q43): task M1-03 replaces the pass-through
+// module of `delay` and `loss` in its next commits.
 pub(super) fn build_module(settings: &ModuleSettings) -> Box<dyn Module> {
     match settings {
-        ModuleSettings::Delay(_) | ModuleSettings::Loss(_) | ModuleSettings::Blackhole => {
-            Box::new(PassThrough)
-        }
+        ModuleSettings::Delay(_) | ModuleSettings::Loss(_) => Box::new(PassThrough),
+        ModuleSettings::Blackhole => Box::new(Blackhole),
     }
 }
 
-/// The module every chain entry gets until task M1-03: it passes every
-/// packet unchanged and has no parameter.
+/// The module the entries `delay` and `loss` get until task M1-03 builds
+/// them: it passes every packet unchanged and has no parameter.
 struct PassThrough;
 
 impl Module for PassThrough {

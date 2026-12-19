@@ -1233,23 +1233,31 @@ fn the_packet_path_does_not_grow_once_warm() {
 // --- 8. The factory and the hook ----------------------------------------
 
 #[test]
-fn the_factory_gives_every_entry_a_module_that_passes_every_packet() {
-    // Until task M1-03 replaces them, `delay`, `loss` and `blackhole` pass
-    // every packet: even a loss rate of 1 and a blackhole.
+fn the_factory_builds_the_module_each_entry_names() {
+    // One rule for each entry, each alone in its chain, each on its own
+    // port. What happens to one packet shows which module the factory
+    // built.
     let mut rig = Rig::new();
-    let chain = vec![
-        ModuleSettings::Delay(DelaySettings::constant(Nanos::from_secs(1))),
-        ModuleSettings::Loss(LossSettings::random(1.0).unwrap()),
-        ModuleSettings::Blackhole,
+    let entries = [
+        (53, ModuleSettings::Delay(DelaySettings::constant(Nanos::new(500)))),
+        (54, ModuleSettings::Loss(LossSettings::random(1.0).unwrap())),
+        (55, ModuleSettings::Blackhole),
     ];
-    assert!(rig.apply(Command::RuleAdd(Rule { chain, ..rule(1, 0) }), 0).is_ok());
-    rig.send(1, 0);
-    assert_eq!(rig.poll(0), (vec![1], vec![]));
-    let passed = Counters { matched: count(1, LEN), passed: count(1, LEN), ..Counters::default() };
-    assert_eq!(rig.stats().modules(0).len(), 3);
-    for module in rig.stats().modules(0) {
-        assert_eq!(module.up, passed);
+    for (id, (dport, settings)) in (1..).zip(entries) {
+        let added = Rule { predicate: port(dport), chain: vec![settings], ..rule(id, 0) };
+        assert!(rig.apply(Command::RuleAdd(added), 0).is_ok());
     }
+    for (tag, dport) in [(1, 53), (2, 54), (3, 55)] {
+        send_to(&mut rig, dport, tag, 0);
+    }
+    // TODO(interface-questions Q43): packets 1 and 2 pass for now: `delay`
+    // and `loss` arrive in the next commits of task M1-03.
+    assert_eq!(rig.poll(0), (vec![1, 2], vec![3]), "the blackhole drops at once");
+    let one = count(1, LEN);
+    let modules: Vec<Counters> = (0..3).map(|n| rig.stats().modules(n)[0].up).collect();
+    assert_eq!(modules[0], Counters { matched: one, passed: one, ..Counters::default() });
+    assert_eq!(modules[1], Counters { matched: one, passed: one, ..Counters::default() });
+    assert_eq!(modules[2], Counters { matched: one, dropped: one, ..Counters::default() });
 }
 
 #[test]

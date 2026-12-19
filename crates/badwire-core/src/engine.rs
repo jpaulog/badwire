@@ -17,6 +17,8 @@ mod table;
 #[cfg(test)]
 mod core_tests;
 #[cfg(test)]
+mod module_tests;
+#[cfg(test)]
 mod props;
 #[cfg(test)]
 mod testing;
