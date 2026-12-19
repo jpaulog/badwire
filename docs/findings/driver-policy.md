@@ -37,6 +37,11 @@ evaluation mode: both runs stopped at the gate in every round and loaded nothing
 the harness" below). No machine in enforcement exists yet, so the enforcement branch has never
 run. No enforcement row is filled, and this file still holds no go or no-go.
 
+Update of 19 December 2026 (step H-3): a second VM, `badwire-enforcing`, now runs on the same
+Hyper-V host, a copy of the test VM at `clean` that is left alone until its policy enforces
+("The enforcement VM" below). Its policy reads `evaluation`. Nothing has been loaded in it, no
+machine enforces yet, no enforcement row is filled, and this file still holds no go or no-go.
+
 ## What was built
 
 `spikes/driver-probe/` is a standalone Cargo project with its own `[workspace]`, as the task
@@ -398,6 +403,103 @@ counters with the rest of the disk (inferred, see above). So the VM cannot reach
 while the suite runs on it. Route 2 needs a second VM that is left alone, or at least 10.5 days
 in which nothing restores this one. The spec's plan for T-DRV-2 does not account for this
 (conflict 9).
+
+### The enforcement VM (19 December 2026)
+
+Route 2 above, started on the owner's approval of 19 December 2026. It is an attempt, not a
+result: nothing here shows that the VM will reach enforcement.
+
+**What it is.** A second Hyper-V VM named `badwire-enforcing`, on the same host as the test VM.
+The `clean` checkpoint of the test VM was exported (`Export-VMSnapshot`, 25.7 GB) and imported
+as a copy with a new ID (`Import-VM -Copy -GenerateNewId`), so it has its own disk with no parent
+shared with the test VM, and the firmware state and virtual TPM of `clean`. The export folder
+was deleted afterwards. The test VM was not stopped, restored or changed; its setup check read
+15 ok and 2 warnings afterwards, as before.
+
+**How it differs from `clean`.**
+
+- It started cold: the checkpoint's saved state was discarded before the first start, so that
+  the guest did not resume with the test VM's address.
+- The install media of the two DVD drives were ejected: the copy's first start was refused
+  because a VM with a new ID has no rights on those files, and it does not need them.
+- 4 virtual processors and 8 GB of static memory, the reference values of spec section 12
+  (the test VM has 16 and dynamic memory).
+- Its adapter on the test switch has the static address 192.168.77.3/24, set in the guest
+  while that adapter was disconnected; the test VM keeps 192.168.77.2. Hyper-V gave both of
+  its adapters new MAC addresses.
+- The guest's computer name, the test account and its password are those of the test VM, so
+  the one credential in Credential Manager serves both. Two machines with one name share the
+  Default Switch; nothing in the harness depends on the name.
+- It has no checkpoint, automatic checkpoints are off, and its checkpoint type is Standard.
+
+**State when it started.** First start on 19 December 2026 at 09:35 UTC, Windows build
+26300.10251. Read in the guest with `CiTool -lp -json` at 09:38 UTC: the audit policy
+`{784C4414-...}` enforced and authorized, the enforce policy `{8F9CB695-...}` not listed, so
+`evaluation`; no service named WinDivert; no event 3076 or 3077 naming WinDivert. The guest
+was restarted once at 09:38 UTC, and the address, OpenSSH Server and the mode were the same
+after it.
+
+**The interlock.** `xtask.enforcing.toml` names this VM, the address above and a checkpoint
+named `enforcing`, which does not exist. A run with that file is therefore refused by the setup
+check before the VM is touched. This was tried once, with the smoke suite and so with no driver
+test selected: 16 ok, no warning, 1 missing (the checkpoint), and the run ended at `check`,
+before any restore. The check itself opens PowerShell Direct sessions and reads; it changes
+nothing. The checkpoint must not be taken before the mode reads `enforcement`: every run
+restores it, and a restore to an earlier state most likely rewinds the evaluation counters with
+the rest of the disk (inferred, see above).
+
+**The refusal says the opposite, and must not be followed.** For a missing checkpoint the setup
+check prints the commands that take it (`Set-VM ... -CheckpointType Standard` and
+`Checkpoint-VM ... -SnapshotName 'enforcing'`). That advice is written for the test VM and
+`clean`. For this VM it is wrong until the mode reads `enforcement`: followed earlier, the next
+run would restore the VM to that moment and throw away its evaluation time. The header of
+`xtask.enforcing.toml` says so too. The check also prints `(from xtask.toml)` whatever file
+`--config` names; the values it printed were those of `xtask.enforcing.toml`. Neither message
+was changed here.
+
+**Rules while it waits.**
+
+- No `cargo xtask vm-test` run names it until the checkpoint exists, apart from the one above
+  that confirmed the interlock, and nothing that opens WinDivert runs in it: a load that the
+  policy would block resets the counters to zero (Microsoft's support article, above).
+- It is never restored, and it gets no checkpoint until it enforces.
+- It needs at least three restarts since evaluation began. One was made on 19 December; whether
+  the boots before `clean` count is not known, so two more are owed.
+- The mode is read without changing anything, from an elevated PowerShell on the host, which
+  asks for the test account's password:
+
+  ```powershell
+  Invoke-Command -VMName badwire-enforcing -Credential (Get-Credential) {
+      (CiTool.exe -lp -json | ConvertFrom-Json).Policies |
+          Where-Object { $_.PolicyID -match '8F9CB695|784C4414' } |
+          Select-Object PolicyID, IsEnforced, IsAuthorized
+  }
+  ```
+
+  `enforcement` is the `8F9CB695` policy listed with `IsEnforced` and `IsAuthorized` true.
+  This is the rule `spikes/driver-probe/policy-report.ps1` applies, which a run of T-DRV-2
+  uses for its gate.
+
+**When it reads `enforcement`.** With the VM running: `Checkpoint-VM -Name badwire-enforcing
+-SnapshotName enforcing`, then `cargo xtask vm-test --filter T-DRV-2 --config
+xtask.enforcing.toml`. That run restores the checkpoint six times and tries to load each
+release once, in the rounds whose policy still reads `enforcement` after the restore (spec
+section 12).
+
+**Not known.**
+
+- Whether it gets there, and when. If the counters start from this VM's first start, 250 hours
+  end on 29 December 2026 at about 19:35 UTC. They most likely live on the disk (inferred, see
+  above), so the copy starts with whatever `clean` held and may enforce a little sooner: the
+  mode is worth reading from now on, not from that date. Microsoft does not say what "active
+  use" is, and this VM sits idle, so it may also take longer or never happen.
+- Whether a checkpoint taken in enforcement still enforces after a restore, and everything else
+  listed under "T-DRV-2 in the harness" as not verified.
+- What Windows Update does meanwhile. The VM is on the Default Switch and may install updates,
+  so the build that enforces may not be 26300.10251.
+- Spec section 12 writes the checkpoint's name as `clean` in two sentences (step 1 of a run, and
+  the watchdog). The code restores the checkpoint the config file names, and the T-DRV-2
+  paragraph says so; the two sentences were not edited here.
 
 ### T-DRV-2 in the harness (17 December 2026; never run under enforcement)
 
