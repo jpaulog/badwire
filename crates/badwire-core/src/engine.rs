@@ -211,6 +211,17 @@ impl Engine {
     /// the packet with the next [sequence number](Packet::seq) and removes
     /// its "modified" and "forged" marks, so nothing a reused buffer
     /// carried before survives.
+    ///
+    /// The engine then parses the packet, once, and keeps the layout with
+    /// it. Two kinds of packet pass at once, unmodified, whatever the
+    /// rules say, and a health counter says so (specification, sections 2
+    /// and 10):
+    ///
+    /// - A packet the host [marked "pass only"](Packet::mark_pass_only) is
+    ///   counted as `buffer_bypass`. It is not parsed, and the engine takes
+    ///   the mark off.
+    /// - A packet that does not parse as IP is counted as
+    ///   `unparsed_passed`.
     pub fn ingest(&mut self, mut pkt: Packet, now: Nanos) {
         let now = self.advance(now);
         pkt.stamp(self.next_seq);
@@ -218,6 +229,13 @@ impl Engine {
         // arithmetic total, and zero stays the mark of a packet that was
         // never ingested.
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        // The mark is looked at first: such a packet must be on its way
+        // back to the host before anything else is done with it.
+        if pkt.take_pass_only() {
+            self.health.buffer_bypass = self.health.buffer_bypass.saturating_add(1);
+        } else if !pkt.classify() {
+            self.health.unparsed_passed = self.health.unparsed_passed.saturating_add(1);
+        }
         self.due.push_back((now, pkt));
     }
 
@@ -876,6 +894,112 @@ mod tests {
             assert_eq!(spare, published);
         }
         assert_eq!((buffers(&published), buffers(&spare)), before, "the buffers are reused");
+    }
+
+    /// An IPv4 UDP datagram with a 4-byte payload.
+    const UDP_V4: [u8; 32] = [
+        0x45, 0x00, 0x00, 0x20, 0x00, 0x01, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, //
+        192, 0, 2, 1, 192, 0, 2, 2, //
+        0x13, 0x88, 0x00, 0x35, 0x00, 0x0C, 0x00, 0x00, //
+        1, 2, 3, 4,
+    ];
+
+    fn health(engine: &Engine) -> Health {
+        let mut stats = Stats::default();
+        engine.snapshot(Nanos::ZERO, &mut stats);
+        *stats.health()
+    }
+
+    #[test]
+    fn a_packet_that_parses_keeps_its_layout_and_counts_as_nothing() {
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        engine.ingest(Packet::from_bytes(&UDP_V4, meta(10)), Nanos::new(10));
+
+        engine.poll(Nanos::new(10), &mut outbox);
+        let packet = outbox.packets()[0].packet();
+        assert_eq!(packet.bytes(), UDP_V4);
+        assert!(!packet.is_modified());
+        assert_eq!(
+            packet.layout().map(|layout| layout.protocol),
+            Some(17),
+            "parsed once, at ingest"
+        );
+        assert_eq!(health(&engine), Health::default());
+    }
+
+    #[test]
+    fn a_packet_that_does_not_parse_passes_unmodified_and_is_counted() {
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        let hostile: [&[u8]; 4] = [&[], &[0xFF; 40], &UDP_V4[..31], &[0x45, 0x00]];
+        for bytes in hostile {
+            engine.ingest(Packet::from_bytes(bytes, meta(10)), Nanos::new(10));
+        }
+        engine.ingest(Packet::from_bytes(&UDP_V4, meta(10)), Nanos::new(10));
+
+        assert_eq!(engine.next_deadline(), Some(Nanos::new(10)), "due at once");
+        engine.poll(Nanos::new(10), &mut outbox);
+        assert_eq!(outbox.packets().len(), 5);
+        assert!(outbox.spent().is_empty(), "nothing is dropped");
+        for (entry, bytes) in outbox.packets().iter().zip(hostile) {
+            assert_eq!(entry.packet().bytes(), bytes);
+            assert!(!entry.packet().is_modified());
+            assert_eq!(entry.packet().layout(), None);
+        }
+        assert_eq!(health(&engine), Health { unparsed_passed: 4, ..Health::default() });
+    }
+
+    #[test]
+    fn a_pass_only_packet_passes_at_once_and_is_counted_as_a_buffer_bypass() {
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        let mut last_spare = Packet::from_bytes(&UDP_V4, meta(10));
+        last_spare.mark_pass_only();
+        engine.ingest(last_spare, Nanos::new(10));
+
+        // One that does not parse either is still counted once.
+        let mut garbage = Packet::from_bytes(&[0xFF; 8], meta(10));
+        garbage.mark_pass_only();
+        engine.ingest(garbage, Nanos::new(10));
+
+        assert_eq!(engine.next_deadline(), Some(Nanos::new(10)));
+        engine.poll(Nanos::new(10), &mut outbox);
+        assert_eq!(first_bytes(&outbox), [0x45, 0xFF]);
+        assert!(outbox.spent().is_empty());
+        assert_eq!(outbox.packets()[0].packet().layout(), None, "it is not even parsed");
+        assert_eq!(health(&engine), Health { buffer_bypass: 2, ..Health::default() });
+    }
+
+    #[test]
+    fn the_pass_only_mark_does_not_survive_the_engine() {
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        let mut packet = Packet::from_bytes(&UDP_V4, meta(10));
+        packet.mark_pass_only();
+        engine.ingest(packet, Nanos::new(10));
+        engine.poll(Nanos::new(10), &mut outbox);
+
+        // The host reuses the buffer for the next capture and does not
+        // mark it. The engine must treat it as any other packet.
+        let reused = outbox.drain_packets().next().unwrap().into_packet();
+        engine.ingest(reused, Nanos::new(20));
+        engine.poll(Nanos::new(20), &mut outbox);
+        assert!(outbox.packets()[0].packet().layout().is_some());
+        assert_eq!(health(&engine), Health { buffer_bypass: 1, ..Health::default() });
+    }
+
+    #[test]
+    fn the_health_counters_saturate() {
+        let mut engine = engine();
+        engine.health.unparsed_passed = u64::MAX;
+        engine.health.buffer_bypass = u64::MAX;
+        ingest(&mut engine, 1, 0);
+        let mut marked = Packet::from_bytes(&[1], meta(0));
+        marked.mark_pass_only();
+        engine.ingest(marked, Nanos::ZERO);
+        assert_eq!(health(&engine).unparsed_passed, u64::MAX);
+        assert_eq!(health(&engine).buffer_bypass, u64::MAX);
     }
 
     #[test]
