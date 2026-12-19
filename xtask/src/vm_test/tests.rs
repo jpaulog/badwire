@@ -1376,11 +1376,15 @@ fn an_implemented_test_the_guest_skipped_is_an_error() {
 #[test]
 fn guest_artefacts_must_stay_in_the_results_folder() {
     assert_eq!(
-        guest_artefacts(&[String::from("T-SMOKE-1/a.json"), String::from("T-SMOKE-1\\b.txt")]),
+        guest_artefacts(
+            &[String::from("T-SMOKE-1/a.json"), String::from("T-SMOKE-1\\b.txt")],
+            "vm/results.json"
+        ),
         Ok(vec![String::from("vm/T-SMOKE-1/a.json"), String::from("vm/T-SMOKE-1/b.txt")])
     );
     for bad in ["../x", "a/../../x", "/etc/x", "C:\\x", "\\\\server\\share", "a//b", "./a", ""] {
-        assert!(guest_artefacts(&[String::from(bad)]).is_err(), "{bad:?}");
+        let refused = guest_artefacts(&[String::from(bad)], "vm/results.json").unwrap_err();
+        assert!(refused.starts_with("vm/results.json names the artefact "), "{refused}");
     }
     let bench = Bench::healthy();
     bench.runner.files.borrow_mut().clear();

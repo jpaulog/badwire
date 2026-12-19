@@ -36,8 +36,10 @@
 //!
 //! Each round's outcome is read from its evidence with [`drv2::outcome`], as the test itself
 //! reads it, once the harness has checked that the evidence is the round's: it names the release
-//! the round asked for, the files verified as that release, and `badwire-vmtests` reported a
-//! result that agrees with it. A `loaded` or `blocked` round counts only when `policy-after`
+//! the round asked for, the files verified as that release, `badwire-vmtests` reported a
+//! result that agrees with it, and the evidence is complete (the test's last save worked).
+//! Evidence that fails one of these is a fault that fails the run. A `loaded` or `blocked` round
+//! counts only when `policy-after`
 //! still reads `enforcement`; otherwise it is an error. The verdict over the rounds is
 //! [`rounds_verdict`]: a pass needs one load, a failure five blocks.
 
@@ -48,8 +50,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    Built, Config, Duration, Halt, POLICY_SETTLE, Plan, RESULTS_LIMIT, Run, StepResult, TestReport,
-    TestResult, WINDIVERT_RELEASES_URL, WINDIVERT_URL, fs, guest_artefacts, scrub, scrub_short,
+    Built, Config, Duration, Halt, POLICY_SETTLE, Plan, RESULTS_FILE, RESULTS_LIMIT, Run,
+    StepResult, TestReport, TestResult, WINDIVERT_RELEASES_URL, WINDIVERT_URL, collected_files, fs,
+    guest_artefacts, scrub, scrub_short,
 };
 
 /// The message of T-DRV-2 in a run that selected other tests too.
@@ -456,6 +459,14 @@ impl Run<'_> {
                 round.artefacts.push(self.shown(file));
             }
         }
+        // What the collection copied from the guest, as the run lists it in a run of other
+        // tests; the test's own files are already listed, from its results (`classify`).
+        for file in collected_files(&self.vm_dir(), self.tests_started) {
+            let file = self.shown(&file);
+            if !round.artefacts.contains(&file) {
+                round.artefacts.push(file);
+            }
+        }
         round.duration_s = self.host.now().saturating_sub(since).as_secs_f64();
         Ok(round)
     }
@@ -543,17 +554,14 @@ impl Run<'_> {
             return round.error(problems.join("; "));
         }
         let Some(found) = results.tests.iter().find(|test| test.id == drv2::ID) else {
-            return self.fault(
-                archive,
-                round,
-                String::from("vm/results.json has no result for T-DRV-2"),
-            );
+            let file = self.vm_file(RESULTS_FILE);
+            return self.fault(archive, round, format!("{file} has no result for T-DRV-2"));
         };
         let said = scrub_short(found.message.as_deref().unwrap_or("no message"), QUOTED * 2);
         if found.result == TestResult::Skipped {
             return self.fault(archive, round, format!("badwire-vmtests skipped it: {said}"));
         }
-        match guest_artefacts(&found.artefacts) {
+        match guest_artefacts(&found.artefacts, &self.vm_file(RESULTS_FILE)) {
             Ok(artefacts) => {
                 round.artefacts.extend(artefacts.iter().map(|path| self.shown(path)));
             }
@@ -597,6 +605,21 @@ impl Run<'_> {
         // What the evidence records stays in the round's entry, whatever becomes of the round.
         round.error_code = drv2::open_error(&evidence);
         round.driver_version = drv2::driver_version(&evidence);
+        // The guest marks its evidence complete in its last save. Without that, the file is a
+        // snapshot from before a save that failed, which may lack the cleanup and what the test
+        // decided: a fault of the guest, and neither a load nor a block.
+        if evidence["complete"].as_bool() != Some(true) {
+            return self.fault(
+                archive,
+                round,
+                format!(
+                    "{file} is not complete: the test's last saves failed, so it holds what the \
+                     round had recorded before them ({}); badwire-vmtests reported {}: {said}",
+                    outcome.name(),
+                    found.result.name()
+                ),
+            );
+        }
         // Evidence that contradicts itself is a fault of the run, as evidence that is not the
         // round's is, even beside a release that loaded.
         if let Some(why) = drv2::contradiction(&evidence) {

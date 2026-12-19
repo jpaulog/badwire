@@ -434,8 +434,8 @@ harness side is the thirteenth part of `vm-harness.md`):
   enforcement with 577, 1275, 4551, 4552 or 4553), `failed` (under enforcement, the test's
   open returned no handle and was not refused with a block code: another code, or the round
   stopped before the open), `not_enforcing`, `error` (the round could not show anything:
-  error 5, a VM that stopped answering, evidence that is not the round's or contradicts
-  itself, a handle that opened without version 2.2) and `not_run` (an earlier restore
+  error 5, a VM that stopped answering, evidence that is not the round's, is not complete
+  or contradicts itself, a handle that opened without version 2.2) and `not_run` (an earlier restore
   failed). A `loaded` or `blocked` round counts only when `policy-after` still reads
   `enforcement`; otherwise it is an `error`. A round that took both policy reports records
   each event 3077 that names WinDivert and that the report after the round has and the one
@@ -451,8 +451,9 @@ harness side is the thirteenth part of `vm-harness.md`):
   enforcement". `summary.json` holds the verdict and every round under the key `t_drv_2`.
 - **Evidence that is not the round's fails the run**, even beside a release that loaded: a
   `loaded` or `blocked` round needs a verification that passed for its own release on record,
-  and results or evidence that cannot be read, name another release or contradict the test's
-  result are a fault of the harness or the guest, not a finding about the release.
+  and results or evidence that cannot be read, name another release, are not complete (the
+  test's last saves failed) or contradict the test's result are a fault of the harness or the
+  guest, not a finding about the release.
 
 What this has run against: **the fake runner, and two runs on the test VM in evaluation
 mode.** The tier 1 tests in `xtask/src/vm_test/tests/driver/t_drv_2.rs` and

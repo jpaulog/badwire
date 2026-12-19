@@ -218,12 +218,16 @@ pub(crate) const VMTESTS_OVERHEAD: Duration = Duration::from_secs(60);
 /// than the suite's limit. So a test that hangs, such as a driver test inside `WinDivertOpen`,
 /// is stopped after minutes, not after the hours of a suite. Limits that add up to more than a
 /// `Duration` holds count as the longest one there is, which the suite's limit then caps.
+/// T-DRV-2 counts only in a run of its own: in any other, `badwire-vmtests` answers it at once
+/// with "not run" ([`Plan::t_drv_2_alone`]).
 pub(crate) fn tests_timeout(plan: &Plan) -> Duration {
+    let alone = plan.t_drv_2_alone();
     // Not `sum()`: that panics when the durations overflow.
     let tests = plan
         .selection
         .run
         .iter()
+        .filter(|entry| alone || entry.id != drv2::ID)
         .fold(Duration::ZERO, |total, entry| total.saturating_add(entry.time_limit));
     suite_timeout(plan.suite).min(tests.saturating_add(VMTESTS_OVERHEAD))
 }
@@ -1369,6 +1373,12 @@ impl Run<'_> {
         format!("{}/{file}", place.join("/"))
     }
 
+    /// `file`, a file the collection copied from the guest, named as [`Self::shown`] names it:
+    /// `vm/<file>`, under the round's folder in a run of T-DRV-2.
+    fn vm_file(&self, file: &str) -> String {
+        self.shown(&format!("vm/{file}"))
+    }
+
     /// Where the collection puts what it copies from the guest: `vm` in the run folder, or in
     /// the folder of the round that runs now.
     fn vm_dir(&self) -> PathBuf {
@@ -1858,8 +1868,8 @@ impl Run<'_> {
             }
             Some(code) => {
                 let detail = format!(
-                    "badwire-vmtests exited with {code}: it crashed or was misused \
-                     (vm/vmtests.stderr.txt)"
+                    "badwire-vmtests exited with {code}: it crashed or was misused ({})",
+                    self.vm_file("vmtests.stderr.txt")
                 );
                 self.step("run", since, StepResult::Failed, detail);
             }
@@ -2098,19 +2108,24 @@ impl Run<'_> {
                 // Before the tests start, the guest's results folder holds nothing of this run
                 // but the Event Log export: it may come from the checkpoint. It is kept as
                 // evidence and not listed as the run's artefacts (see `finish`).
+                let vm = self.vm_file("");
                 let before = if self.tests_started {
-                    ""
+                    String::new()
                 } else if self.doctor.is_empty() {
-                    "; the tests did not start, so any file in vm/ other than eventlog.json \
-                     predates them (it may come from the checkpoint) and is not listed as an \
-                     artefact"
+                    format!(
+                        "; the tests did not start, so any file in {vm} other than eventlog.json \
+                         predates them (it may come from the checkpoint) and is not listed as an \
+                         artefact"
+                    )
                 } else {
-                    "; the tests did not start, so any file in vm/ other than eventlog.json and \
-                     what badwire doctor wrote to vm/doctor/ predates them (it may come from \
-                     the checkpoint) and is not listed as an artefact"
+                    format!(
+                        "; the tests did not start, so any file in {vm} other than eventlog.json \
+                         and what badwire doctor wrote to {vm}doctor/ predates them (it may come \
+                         from the checkpoint) and is not listed as an artefact"
+                    )
                 };
                 let detail = format!(
-                    "{} files copied to vm/, {} Event Log entries since the restore{before}",
+                    "{} files copied to {vm}, {} Event Log entries since the restore{before}",
                     collected.files.len(),
                     collected.events
                 );
@@ -2197,7 +2212,8 @@ impl Run<'_> {
                     "badwire-vmtests skipped it although it is implemented: {}",
                     found.message.as_deref().unwrap_or("no reason given")
                 )),
-                Some(found) => match guest_artefacts(&found.artefacts) {
+                Some(found) => match guest_artefacts(&found.artefacts, &self.vm_file(RESULTS_FILE))
+                {
                     Ok(artefacts) => {
                         let report = TestReport { artefacts, ..found.clone() };
                         match &plan.variant {
@@ -2210,7 +2226,7 @@ impl Run<'_> {
                     }
                     Err(problem) => error(problem),
                 },
-                None => error(String::from("vm/results.json has no result for it")),
+                None => error(format!("{} has no result for it", self.vm_file(RESULTS_FILE))),
             },
         };
         if entry.parts == Parts::GuestAndHost {
@@ -2276,15 +2292,17 @@ impl Run<'_> {
     ///   guest's own results, since the host's part of a test has no bearing on that exit code.
     fn result_problems(&self, plan: &Plan, results: &GuestReport) -> Vec<String> {
         let mut problems = Vec::new();
+        let file = self.vm_file(RESULTS_FILE);
+        let stderr = self.vm_file("vmtests.stderr.txt");
         match results.elevated {
             Some(true) => {}
             Some(false) => problems.push(format!(
-                "badwire-vmtests ran without elevation (vm/{RESULTS_FILE} reads elevated false); \
-                 the tests run elevated (section 12)"
+                "badwire-vmtests ran without elevation ({file} reads elevated false); the tests \
+                 run elevated (section 12)"
             )),
             None => problems.push(format!(
-                "vm/{RESULTS_FILE} does not say whether badwire-vmtests ran elevated (see \
-                 vm/vmtests.stderr.txt); the tests run elevated (section 12)"
+                "{file} does not say whether badwire-vmtests ran elevated (see {stderr}); the \
+                 tests run elevated (section 12)"
             )),
         }
         // A verdict takes the first entry for each selected, implemented ID; see `test`.
@@ -2312,7 +2330,7 @@ impl Run<'_> {
             .collect();
         if !unused.is_empty() {
             problems.push(format!(
-                "vm/{RESULTS_FILE} holds failed or errored entries that no verdict used: {}",
+                "{file} holds failed or errored entries that no verdict used: {}",
                 unused.join(", ")
             ));
         }
@@ -2322,8 +2340,8 @@ impl Run<'_> {
         if self.vmtests_exit == Some(Some(1)) && !used_failed {
             problems.push(format!(
                 "badwire-vmtests exited with 1, but no result the verdicts used is failed or \
-                 errored: the exit code and vm/{RESULTS_FILE} disagree (see \
-                 vm/vmtests.stderr.txt), so the results are not taken as the verdict"
+                 errored: the exit code and {file} disagree (see {stderr}), so the results are \
+                 not taken as the verdict"
             ));
         }
         problems
@@ -2346,7 +2364,7 @@ impl Run<'_> {
         variant_evidence(&text)
     }
 
-    /// Reads `vm/results.json`, or says why it cannot be used.
+    /// Reads `vm/results.json`, the round's in a run of T-DRV-2, or says why it cannot be used.
     fn guest_results(&self) -> Result<GuestReport, String> {
         let exit = match self.vmtests_exit {
             Some(Some(code)) => format!("badwire-vmtests exited with {code}"),
@@ -2354,17 +2372,17 @@ impl Run<'_> {
             None => String::from("badwire-vmtests did not finish"),
         };
         let path = self.vm_dir().join(RESULTS_FILE);
-        let size = fs::metadata(&path).map_err(|_| format!("no vm/{RESULTS_FILE} ({exit})"))?.len();
+        let file = self.vm_file(RESULTS_FILE);
+        let size = fs::metadata(&path).map_err(|_| format!("no {file} ({exit})"))?.len();
         if size > RESULTS_LIMIT {
-            return Err(format!("vm/{RESULTS_FILE} is {size} bytes, more than {RESULTS_LIMIT}"));
+            return Err(format!("{file} is {size} bytes, more than {RESULTS_LIMIT}"));
         }
-        let text =
-            fs::read_to_string(&path).map_err(|_| format!("no vm/{RESULTS_FILE} ({exit})"))?;
+        let text = fs::read_to_string(&path).map_err(|_| format!("no {file} ({exit})"))?;
         let results: GuestReport = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|problem| format!("vm/{RESULTS_FILE} is malformed: {problem} ({exit})"))?;
+            .map_err(|problem| format!("{file} is malformed: {problem} ({exit})"))?;
         if results.schema_version != report::RESULTS_SCHEMA_VERSION {
             return Err(format!(
-                "vm/{RESULTS_FILE} has schema_version {}, expected {}",
+                "{file} has schema_version {}, expected {}",
                 results.schema_version,
                 report::RESULTS_SCHEMA_VERSION
             ));
@@ -2468,9 +2486,21 @@ pub(crate) fn payload_folder(
     Ok(folder.clone())
 }
 
+/// The files the collection copies from the guest that exist in `vm`, as `vm/<file>`. Before
+/// the tests start, the guest's results folder holds nothing of the run but the Event Log
+/// export: anything else may come from the checkpoint, so it is listed only if `tests_started`.
+pub(crate) fn collected_files(vm: &Path, tests_started: bool) -> Vec<String> {
+    ["eventlog.json", "vmtests.stdout.txt", "vmtests.stderr.txt", "junit.xml", RESULTS_FILE]
+        .into_iter()
+        .filter(|name| tests_started || *name == "eventlog.json")
+        .filter(|name| vm.join(name).is_file())
+        .map(|name| format!("vm/{name}"))
+        .collect()
+}
+
 /// The guest's artefact paths, under `vm/`. Each must be relative and stay inside the results
-/// folder, since an agent opens them.
-pub(crate) fn guest_artefacts(paths: &[String]) -> Result<Vec<String>, String> {
+/// folder, since an agent opens them. `results` names the file that listed them, for the error.
+pub(crate) fn guest_artefacts(paths: &[String], results: &str) -> Result<Vec<String>, String> {
     paths
         .iter()
         .map(|path| {
@@ -2479,7 +2509,7 @@ pub(crate) fn guest_artefacts(paths: &[String]) -> Result<Vec<String>, String> {
                 parts.iter().any(|part| part.is_empty() || *part == ".." || *part == ".")
                     || path.contains(':');
             if unsafe_part {
-                Err(format!("vm/results.json names the artefact {path:?}, outside its folder"))
+                Err(format!("{results} names the artefact {path:?}, outside its folder"))
             } else {
                 Ok(format!("vm/{}", parts.join("/")))
             }
@@ -2692,19 +2722,14 @@ pub(crate) fn finish(host: &dyn Host, root: &Path, dir: &Path, summary: &mut Sum
         "policy-before.txt",
         "policy-after.json",
         "policy-after.txt",
-        "vm/eventlog.json",
-        "vm/vmtests.stdout.txt",
-        "vm/vmtests.stderr.txt",
-        "vm/junit.xml",
-        "vm/results.json",
     ];
-    let tests_started = summary.tests_started;
-    summary.artefacts = candidates
+    let mut artefacts: Vec<String> = candidates
         .iter()
-        .filter(|name| tests_started || !name.starts_with("vm/") || **name == "vm/eventlog.json")
         .filter(|name| **name == "summary.json" || dir.join(name).is_file())
         .map(|name| (*name).to_owned())
         .collect();
+    artefacts.extend(collected_files(&dir.join("vm"), summary.tests_started));
+    summary.artefacts = artefacts;
     // The warning goes before `latest` is made from this summary.json, and comes back if not.
     let stale = summary.warnings.iter().position(|warning| warning.starts_with(STALE_PREFIX));
     let stale = stale

@@ -828,6 +828,9 @@ pub(crate) fn run_steps<M: Machine>(
     if let Some(problem) = save(machine, &mut evidence) {
         evidence.result = Some(verdict.result.worst(TestResult::Error));
         evidence.reasons.push(format!("the evidence could not be saved: {problem}"));
+        // The outcome follows the result it is read from, so that the round's message names
+        // the error it ends in. The file keeps the snapshot of the last save that worked.
+        evidence.outcome = round_outcome(mode, &evidence);
     }
     evidence
 }
