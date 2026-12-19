@@ -1471,3 +1471,26 @@ The property tests use it too: `props.rs` draws `Act::HoldFromArrival` among its
 - The property tests leave out `Emit` and `Replace`, which add packets, and a rule added inside a batch gets no test modules there, so it never holds. Duplicates, the engine's queue of them and rules added in a batch have unit tests only. After every step the properties do check that the bytes counted against the held-packet cap equal the bytes the held packets take.
 - `the_packet_path_does_not_grow_once_warm` polls on time at every step and uses no `Emit`, no late poll, no command and no overload.
 - The commit gate ran on Windows only; CI runs the Linux build.
+
+---
+
+## Questions from M1's modules (task M1-03)
+
+Task M1-03 built the three modules of M1 behind the factory of Q43: `delay` with a constant `time`, random `loss` and `blackhole`. No public signature changed and no public item was added: the modules are private to `badwire-core`, and a host names them through `ModuleSettings`. The questions below are **open for the maintainer**. None touches §10.
+
+| # | Question | Proposed answer | §10 |
+| --- | --- | --- | --- |
+| Q55 | No command reaches `Module::set_param` in M1 | A command arrives with the API's `rule.set_param` (M3); a change applies from the next packet, and held packets keep their deadlines | No |
+
+### Q55. No command reaches `Module::set_param` in M1
+
+**Spec text.** §4: "Every parameter can be changed while packets flow." §7 lists `rule.set_param` among the API's methods, and §9: "Live edits are sent as `rule.set_param`". §13 prints `fn set_param(&mut self, path: &str, value: &Value) -> Result<(), ParamError>`. M1's minimal API is `hello`, `rule.add`, `rule.remove` and `stats.snapshot` (§13, the M1 row). Task M1-03 asks each module for "a live parameter change through `set_param`" and a test of "a parameter change while packets are held".
+
+**The problem.** `Command` has no variant that calls `set_param`, and the task may add none (it would be a public change). So in M1 a module's `set_param` is reached only by the module's own tests. The spec also does not say what a change does to the packets a module has already asked the engine to hold.
+
+**Proposed answer.**
+- The command arrives with `rule.set_param` (M3), as a variant of `Command` that names the rule, the module's place in the chain and the path. It is an interface change, for review then. Like every command it is applied between two calls, so it takes effect between packets (§2).
+- A change applies from the next packet that reaches the module. A packet already held keeps the deadline it was given: the engine holds it, not the module, and a module cannot reach it. A `delay` shortened from 100 ms to 10 ms therefore lets a packet captured after the change leave before one captured before it.
+- Whether the change advances the generation is for M3 to say with the command.
+
+**What the code does.** `delay` takes `time` (a `Value::Duration`), `loss` takes `rate` and `correlation` (each a `Value::Number`), and `blackhole` takes nothing; a wrong kind of value is `ParamError::WrongType`, an unknown path `UnknownPath`, a value out of range `OutOfRange`, and a refused change leaves the module as it was. The engine's tests reach a module through a hook compiled for tests only, `Engine::set_param_with`, as they reach a chain through `add_rule_with` (Q43). Test: `a_change_of_time_while_packets_are_held_applies_to_the_next_packets_only`.

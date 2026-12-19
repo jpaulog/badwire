@@ -1250,12 +1250,17 @@ fn the_factory_builds_the_module_each_entry_names() {
     for (tag, dport) in [(1, 53), (2, 54), (3, 55)] {
         send_to(&mut rig, dport, tag, 0);
     }
-    // TODO(interface-questions Q43): packets 1 and 2 pass for now: `delay`
-    // and `loss` arrive in the next commits of task M1-03.
-    assert_eq!(rig.poll(0), (vec![1, 2], vec![3]), "the blackhole drops at once");
+    // TODO(interface-questions Q43): packet 2 passes for now: `loss`
+    // arrives in the next commit of task M1-03.
+    assert_eq!(rig.poll(0), (vec![2], vec![3]), "the blackhole drops at once");
+    assert_eq!(rig.poll(499), (vec![], vec![]));
+    assert_eq!(rig.poll(500), (vec![1], vec![]), "the delay holds for its time");
     let one = count(1, LEN);
     let modules: Vec<Counters> = (0..3).map(|n| rig.stats().modules(n)[0].up).collect();
-    assert_eq!(modules[0], Counters { matched: one, passed: one, ..Counters::default() });
+    assert_eq!(
+        modules[0],
+        Counters { matched: one, passed: one, held: one, ..Counters::default() }
+    );
     assert_eq!(modules[1], Counters { matched: one, passed: one, ..Counters::default() });
     assert_eq!(modules[2], Counters { matched: one, dropped: one, ..Counters::default() });
 }

@@ -1087,6 +1087,27 @@ impl Engine {
         Ok(Reply::Done { generation: self.generation })
     }
 
+    /// Changes the parameter `path` of the module at place `place` of the
+    /// chain of rule `id`, between two calls, as a live change will once a
+    /// command carries one (the API's `rule.set_param`, M3): the hook
+    /// through which the engine's tests reach
+    /// [`Module::set_param`](crate::Module::set_param), which no
+    /// [`Command`] reaches in M1 (interface-questions, Q56). `None` if the
+    /// engine has no such rule or module.
+    #[cfg(test)]
+    pub(crate) fn set_param_with(
+        &mut self,
+        id: crate::RuleId,
+        place: usize,
+        path: &str,
+        value: &crate::Value,
+    ) -> Option<Result<(), crate::ParamError>> {
+        let slot = self.table.slot_of(id)?;
+        let instance = self.table.get(slot)?.instance;
+        let module = self.table.get_mut(slot, instance)?.modules.get_mut(place)?;
+        Some(module.module.set_param(path, value))
+    }
+
     /// The capacity and the address of every container the packet path
     /// uses. While they stay the same, the packet path has not allocated
     /// in them.

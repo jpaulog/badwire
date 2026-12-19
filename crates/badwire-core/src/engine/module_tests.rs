@@ -10,7 +10,8 @@
 
 use super::testing::{Rig, packet, rule, udp4};
 use crate::{
-    Command, Count, Counters, Direction, EngineConfig, ModuleSettings, PortRange, Predicate, Rule,
+    Command, Count, Counters, DelaySettings, Direction, EngineConfig, ModuleSettings, Nanos,
+    ParamError, PortRange, Predicate, Rule, RuleId, Value,
 };
 
 /// The length of a test packet from `testing::udp4`.
@@ -78,4 +79,272 @@ fn a_blackhole_drops_all_of_100_000_packets() {
     assert_eq!(rule.matched, count(PACKETS, PACKETS * LEN));
     assert_eq!(rule.dropped, count(PACKETS, PACKETS * LEN));
     assert_eq!(rule.passed, Count::default());
+}
+
+// --- delay -------------------------------------------------------------
+
+fn delay(nanos: u64) -> ModuleSettings {
+    ModuleSettings::Delay(DelaySettings::constant(Nanos::new(nanos)))
+}
+
+/// Ingests at `now` an outbound UDP packet to port `dport`, tagged `tag`,
+/// captured at `captured`.
+fn ingest_to(rig: &mut Rig, dport: u16, tag: u8, captured: u64, now: u64) {
+    rig.ingest(packet(&udp4(5_000, dport, tag), Direction::Outbound, captured), now);
+}
+
+#[test]
+fn a_delay_holds_each_packet_for_its_time_from_its_capture() {
+    let mut rig = rig_with(vec![delay(100)], 1);
+    rig.send(1, 10);
+    // Captured at 20 and seen at 50: the delay runs from 20.
+    ingest_to(&mut rig, 53, 2, 20, 50);
+    assert_eq!(rig.next_deadline(), Some(110));
+    assert_eq!(rig.poll(109), (vec![], vec![]));
+    assert_eq!(rig.poll(110), (vec![1], vec![]));
+    assert_eq!(rig.next_deadline(), Some(120));
+    assert_eq!(rig.poll(119), (vec![], vec![]));
+    assert_eq!(rig.poll(120), (vec![2], vec![]));
+    let two = count(2, 2 * LEN);
+    let held = Counters { matched: two, passed: two, held: two, ..Counters::default() };
+    assert_eq!(rig.stats().modules(0)[0].up, held);
+    assert_eq!(rig.stats().modules(0)[0].held_packets, 0);
+}
+
+#[test]
+fn a_packet_seen_after_its_delay_has_ended_is_not_delayed_again() {
+    let mut rig = rig_with(vec![delay(100)], 1);
+    ingest_to(&mut rig, 53, 1, 0, 500);
+    assert_eq!(rig.next_deadline(), Some(500), "due at once");
+    assert_eq!(rig.poll(500), (vec![1], vec![]));
+    let one = count(1, LEN);
+    let passed = Counters { matched: one, passed: one, ..Counters::default() };
+    assert_eq!(rig.stats().modules(0)[0].up, passed, "no hold began");
+}
+
+#[test]
+fn a_zero_delay_holds_nothing() {
+    let mut rig = rig_with(vec![delay(0)], 1);
+    rig.send(1, 40);
+    assert_eq!(rig.next_deadline(), Some(40));
+    assert_eq!(rig.poll(40), (vec![1], vec![]));
+    assert_eq!(rig.stats().modules(0)[0].up.held, Count::default());
+}
+
+#[test]
+fn a_delay_at_the_limit_of_nanos_holds_until_the_rule_ends() {
+    let mut rig = rig_with(vec![ModuleSettings::Delay(DelaySettings::constant(Nanos::MAX))], 1);
+    rig.send(1, 5);
+    assert_eq!(rig.next_deadline(), Some(u64::MAX), "saturated, not wrapped");
+    assert_eq!(rig.poll(u64::MAX - 1), (vec![], vec![]));
+    assert_eq!(rig.stats().rules()[0].held_packets, 1);
+    // Removing the rule ends its hold: the packet passes at once (§2).
+    assert!(rig.apply(Command::RuleRemove(RuleId(1)), u64::MAX - 1).is_ok());
+    assert_eq!(rig.poll(u64::MAX - 1), (vec![1], vec![]));
+    assert_eq!(rig.next_deadline(), None);
+}
+
+#[test]
+fn a_delay_at_the_limit_of_nanos_after_another_delay_saturates_too() {
+    let mut rig =
+        rig_with(vec![delay(10), ModuleSettings::Delay(DelaySettings::constant(Nanos::MAX))], 1);
+    rig.send(1, 5);
+    assert_eq!(rig.poll(15), (vec![], vec![]));
+    assert_eq!(rig.next_deadline(), Some(u64::MAX));
+    assert_eq!(rig.poll(u64::MAX), (vec![1], vec![]), "released at the end of time, not before");
+}
+
+#[test]
+fn a_change_of_time_while_packets_are_held_applies_to_the_next_packets_only() {
+    let mut rig = rig_with(vec![delay(100)], 1);
+    rig.send(1, 0);
+    let ten = Value::Duration(Nanos::new(10));
+    assert_eq!(rig.engine.set_param_with(RuleId(1), 0, "time", &ten), Some(Ok(())));
+    rig.send(2, 50);
+    assert_eq!(rig.next_deadline(), Some(60));
+    assert_eq!(rig.poll(60), (vec![2], vec![]), "the new time for the new packet");
+    assert_eq!(rig.poll(99), (vec![], vec![]), "the held packet keeps its deadline");
+    assert_eq!(rig.poll(100), (vec![1], vec![]));
+    // A refused change changes nothing.
+    let wrong = Value::Number(0.5);
+    assert_eq!(
+        rig.engine.set_param_with(RuleId(1), 0, "time", &wrong),
+        Some(Err(ParamError::WrongType))
+    );
+    rig.send(3, 200);
+    assert_eq!(rig.next_deadline(), Some(210));
+}
+
+// --- delay then delay --------------------------------------------------
+
+/// Three rules on three ports: `delay 30` then `delay 50` on port 53, one
+/// `delay 70` on port 54 and one `delay 90` on port 55. A packet captured
+/// at 100 is due at 180 on port 53, at 170 on port 54 and at 190 on port
+/// 55.
+fn rig_with_two_delays() -> Rig {
+    let mut rig = Rig::new();
+    let rules =
+        [(1, 53, vec![delay(30), delay(50)]), (2, 54, vec![delay(70)]), (3, 55, vec![delay(90)])];
+    for (id, dport, chain) in rules {
+        let added = Rule { predicate: port(dport), chain, ..rule(id, 0) };
+        assert!(rig.apply(Command::RuleAdd(added), 0).is_ok());
+    }
+    rig
+}
+
+#[test]
+fn two_delays_add_up_when_the_host_polls_on_time() {
+    let mut rig = rig_with_two_delays();
+    rig.send(1, 100);
+    assert_eq!(rig.next_deadline(), Some(130));
+    assert_eq!(rig.poll(130), (vec![], vec![]), "the first delay ends, the second begins");
+    assert_eq!(rig.next_deadline(), Some(180));
+    assert_eq!(rig.poll(179), (vec![], vec![]));
+    assert_eq!(rig.poll(180), (vec![1], vec![]));
+}
+
+#[test]
+fn two_delays_add_up_in_one_poll_late_for_both() {
+    // One poll at 1_000, long after every deadline. The packets leave in
+    // the order of their deadlines: 170, 180, 190. Had the second delay
+    // counted from the poll, packet 1 would still be held; had it counted
+    // from the capture time, it would be due at 150 and leave first.
+    let mut rig = rig_with_two_delays();
+    ingest_to(&mut rig, 55, 3, 100, 100);
+    rig.send(1, 100);
+    ingest_to(&mut rig, 54, 2, 100, 100);
+    assert_eq!(rig.poll(1_000), (vec![2, 1, 3], vec![]));
+    assert_eq!(rig.next_deadline(), None);
+}
+
+#[test]
+fn two_delays_add_up_when_the_packet_is_ingested_after_the_first_has_ended() {
+    // Captured at 100, seen at 150: the first delay ended at 130 and
+    // holds nothing; the second runs from 130, not from 150 or 100.
+    let mut rig = rig_with_two_delays();
+    ingest_to(&mut rig, 53, 1, 100, 150);
+    assert_eq!(rig.next_deadline(), Some(180));
+    assert_eq!(rig.poll(179), (vec![], vec![]));
+    assert_eq!(rig.poll(180), (vec![1], vec![]));
+    let modules = rig.stats().modules(0).to_vec();
+    assert_eq!(modules[0].up.held, Count::default(), "the first delay held nothing");
+    assert_eq!(modules[1].up.held, count(1, LEN));
+}
+
+// --- delay: statistical ------------------------------------------------
+
+/// A test packet whose last eight bytes carry `index`, so that it can be
+/// told apart from 100,000 others on the way out.
+fn indexed(index: u64, captured: u64) -> crate::Packet {
+    let mut bytes = udp4(5_000, 53, 0);
+    let start = bytes.len() - 8;
+    bytes[start..].copy_from_slice(&index.to_be_bytes());
+    packet(&bytes, Direction::Outbound, captured)
+}
+
+fn index_of(packet: &crate::Packet) -> u64 {
+    let bytes = packet.bytes();
+    u64::from_be_bytes(bytes[bytes.len() - 8..].try_into().unwrap())
+}
+
+/// Runs `PACKETS` packets through an engine with one rule of `chain`, on
+/// the virtual clock. Packet `n` is captured at a random time and ingested
+/// up to `max_late` nanoseconds after its capture, in capture order. When
+/// `on_time`, the host polls at every ingest and at every deadline the
+/// engine names; otherwise only at random times, up to 3 ms apart. Returns, for each packet
+/// in the order sent, its index, capture time, ingest time and the time of
+/// the poll that sent it.
+fn delay_run(
+    chain: Vec<ModuleSettings>,
+    max_late: u64,
+    on_time: bool,
+) -> Vec<(u64, u64, u64, u64)> {
+    use chacha20::ChaCha8Rng;
+    use chacha20::rand_core::{Rng, SeedableRng};
+
+    const PACKETS: u64 = 100_000;
+    let mut random = ChaCha8Rng::seed_from_u64(0xDE1A_u64);
+    let mut rig = rig_with(chain, 7);
+    let mut times = Vec::with_capacity(100_000);
+    let mut captured = 1_000_u64;
+    let mut ingested = 0_u64;
+    for _ in 0..PACKETS {
+        captured += random.next_u64() % 20_000;
+        // The ingest order is the capture order, and time never runs
+        // backwards.
+        ingested = ingested.max(captured + random.next_u64() % (max_late + 1));
+        times.push((captured, ingested));
+    }
+    let mut out = Vec::with_capacity(100_000);
+    let send = |rig: &mut Rig, now: u64, out: &mut Vec<(u64, u64, u64, u64)>| {
+        rig.engine.poll(Nanos::new(now), &mut rig.outbox);
+        for entry in rig.outbox.drain_packets() {
+            let index = index_of(entry.packet());
+            let (captured, ingested) = times[usize::try_from(index).unwrap()];
+            out.push((index, captured, ingested, now));
+        }
+        assert_eq!(rig.outbox.drain_spent().count(), 0, "a delay drops nothing");
+    };
+    let mut next = 0_usize;
+    let mut next_poll = 0_u64;
+    loop {
+        let ingest = times.get(next).map(|&(_, at)| at);
+        let poll = if on_time {
+            rig.next_deadline()
+        } else {
+            (ingest.is_some() || rig.next_deadline().is_some()).then_some(next_poll)
+        };
+        let Some(now) = [ingest, poll].into_iter().flatten().min() else { break };
+        while let Some(&(captured, at)) = times.get(next).filter(|&&(_, at)| at <= now) {
+            rig.ingest(indexed(u64::try_from(next).unwrap(), captured), at);
+            next += 1;
+        }
+        if on_time || now >= next_poll {
+            send(&mut rig, now, &mut out);
+            // A late host wakes up to 3 ms after its last poll, at random,
+            // whatever the engine's deadlines; it ingests in between.
+            next_poll = now + 1 + random.next_u64() % 3_000_000;
+        }
+    }
+    assert_eq!(out.len(), 100_000, "every packet leaves once");
+    out
+}
+
+#[test]
+fn over_100_000_packets_every_delayed_packet_leaves_at_its_deadline_when_polled_on_time() {
+    // A constant delay has no randomness of its own; the run draws the
+    // capture times and the lateness of ingest at random, some beyond the
+    // delay. Every packet leaves at the later of its capture time plus the
+    // delay and the time it was ingested, exactly.
+    const DELAY: u64 = 50_000;
+    let out = delay_run(vec![delay(DELAY)], 2 * DELAY, true);
+    let mut late = 0;
+    for &(index, captured, ingested, sent) in &out {
+        let deadline = captured + DELAY;
+        assert_eq!(sent, deadline.max(ingested), "packet {index}");
+        late += usize::from(ingested > deadline);
+    }
+    assert!(late > 10_000 && late < 90_000, "both kinds of packet occur: {late}");
+}
+
+#[test]
+fn over_100_000_packets_two_delays_never_release_early_and_keep_deadline_order_however_late_the_poll()
+ {
+    // Two delays in a chain; the host polls late, at random. No packet
+    // leaves before its capture time plus both delays, and packets leave
+    // in the order of that time.
+    let out = delay_run(vec![delay(30_000), delay(20_000)], 60_000, false);
+    // The time a packet may leave: its capture time plus both delays, or
+    // the time it was ingested if that is later. Packets leave in the
+    // order of that time, and never before it.
+    let mut last = 0;
+    let mut late = 0;
+    for &(index, captured, ingested, sent) in &out {
+        let due = (captured + 50_000).max(ingested);
+        assert!(sent >= due, "packet {index} left at {sent}, due at {due}");
+        assert!(due >= last, "packet {index}, due at {due}, left after one due at {last}");
+        last = due;
+        late += usize::from(sent > due);
+    }
+    assert!(late > 90_000, "the host was late for most packets: {late}");
 }

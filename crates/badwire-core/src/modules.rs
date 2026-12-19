@@ -18,5 +18,7 @@
 //!   [`Ctx::random_u64`](crate::Ctx::random_u64).
 
 mod blackhole;
+mod delay;
 
 pub(crate) use blackhole::Blackhole;
+pub(crate) use delay::Delay;
