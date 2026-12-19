@@ -1,14 +1,30 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The engine API of the specification, section 2 (Engine contract).
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    Command, Counters, EngineError, Health, ModuleStats, Nanos, Outbox, Packet, Reply, Rule,
-    RuleId, SideEvent, Stats,
+    Command, Counters, Direction, EngineError, Health, Module, Nanos, Outbox, Packet, Reply, Rule,
+    SideEvent, Stats, Verdict,
 };
+
+mod held;
+mod table;
+
+#[cfg(test)]
+mod core_tests;
+#[cfg(test)]
+mod props;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
+
+use held::{Held, Timer};
+use table::{ModuleState, Table, build_module};
 
 /// What the engine does with packets while it is behind (specification,
 /// section 10, "Engine falls behind").
@@ -25,7 +41,8 @@ pub enum OverloadPolicy {
 /// Engine settings fixed when the engine is created.
 ///
 /// Every field is public and the type has a [`Default`], so a host writes
-/// only what it changes, and a new field does not break it:
+/// only what it changes, and a new field breaks no caller that builds the
+/// value with `..Default::default()` (or `..EngineConfig::default()`):
 ///
 /// ```
 /// use badwire_core::{EngineConfig, Nanos};
@@ -34,8 +51,10 @@ pub enum OverloadPolicy {
 /// assert_eq!(cfg.held_cap_bytes, 256 * 1024 * 1024);
 /// ```
 ///
-/// The engine of this change matches no rule and reads none of these
-/// settings yet.
+/// The engine reads `held_cap_bytes`, `overload` and `overload_lag`. It
+/// does not read `classify_grace`, `reserve_packets` or `hash_key` yet:
+/// they belong to application targeting, to modules that emit packets and
+/// to the flow table.
 ///
 /// The type has no equality: comparing two values would compare their hash
 /// keys, and not in constant time.
@@ -48,13 +67,17 @@ pub struct EngineConfig {
     pub classify_grace: Nanos,
     /// The most memory held packets may take, counted as the capacity of
     /// their buffers, in bytes (specification, sections 10 and 11).
-    /// Default 256 MiB.
+    /// Default 256 MiB. A packet a module wants held that would take the
+    /// total above this is dropped instead, and `held_cap_dropped` counts
+    /// it.
     pub held_cap_bytes: u64,
-    /// What happens to packets while the engine is behind.
+    /// What happens to the packets rules claim while the engine is behind.
     pub overload: OverloadPolicy,
     /// The lag, `now` minus a packet's capture time at ingest, above which
-    /// the engine counts as behind. It counts as caught up again below half
-    /// of it (specification, section 10). Default 20 ms.
+    /// the engine counts as behind. It counts as caught up again when the
+    /// lag falls below half of it (specification, section 10). Default
+    /// 20 ms. With zero, any lag puts the engine behind and nothing brings
+    /// it back, since no lag is below zero; zero suits tests only.
     // TODO(interface-questions Q29): decided; the default is confirmed
     // against M1's performance baseline.
     pub overload_lag: Nanos,
@@ -78,7 +101,7 @@ pub struct EngineConfig {
     // runs rules on live traffic.
     // TODO(interface-questions Q9): decided; the hasher that takes this
     // key arrives with the first hash map in `badwire-core`, which also
-    // confirms the key's width.
+    // confirms the key's width. The engine has none yet.
     pub hash_key: [u8; 16],
 }
 
@@ -112,7 +135,8 @@ impl fmt::Debug for EngineConfig {
 /// The engine: every packet decision, with no I/O and no clock.
 ///
 /// The host feeds it packets, side-band events and the current time, and
-/// drains its output. One thread owns it.
+/// drains its output. One thread owns it. It is [`Send`] and not [`Sync`]:
+/// its modules are `Send` only.
 ///
 /// # Time
 ///
@@ -120,18 +144,57 @@ impl fmt::Debug for EngineConfig {
 /// [`poll`](Engine::poll) and [`apply`](Engine::apply) take `now`, the time
 /// of the call on the engine clock. Time never runs backwards inside the
 /// engine: if a host passes a `now` smaller than an earlier one, the engine
-/// uses the largest value it has seen. A packet's capture time and an
-/// event's time are at most `now`, and a later one is treated as `now`
-/// (specification, section 2, Time). The engine of this draft reads
-/// neither, so that last rule has no effect yet.
+/// uses the largest value it has seen. A packet's capture time is at most
+/// `now`, and a later one is treated as `now` (specification, section 2,
+/// Time).
 ///
-/// # What the engine does today
+/// # What happens to a packet
 ///
-/// It has the API of the specification and passes every packet through:
-/// "a packet no rule claims is reinjected at once, unmodified" (section 5,
-/// Rule model). It keeps the rules it is given, in the order it will check
-/// them, and matches no packet against them yet. The rule table, the module
-/// chains, the scheduler and the PRNG streams are the next changes of M1.
+/// At [`ingest`](Engine::ingest), in this order (specification, sections 2,
+/// 5 and 10):
+///
+/// 1. A packet the host [marked "pass only"](Packet::mark_pass_only) passes
+///    at once, and `buffer_bypass` counts it. Nothing else is done with it.
+/// 2. The engine measures its lag from the packet's capture time.
+/// 3. A packet that does not parse as IP passes, and `unparsed_passed`
+///    counts it.
+/// 4. While the engine is [paused](Command::Pause), every packet passes and
+///    counts for no rule, and no module's timer runs.
+/// 5. The rules are checked in descending priority, rules of equal priority
+///    in the order they were added; the first enabled rule whose predicate
+///    matches claims the packet. A packet no rule claims passes at once,
+///    unmodified, and counts for no rule.
+/// 6. While the engine is behind, a claimed packet does not enter its
+///    rule's chain: it passes unmodified and `overload_bypass` counts it,
+///    or under [`OverloadPolicy::Drop`] it is dropped and
+///    `overload_dropped` counts it.
+/// 7. Otherwise the rule's modules run on it in chain order.
+///
+/// What passes leaves through the next [`poll`](Engine::poll); what is
+/// dropped comes back there as a spent packet.
+///
+/// # The chain
+///
+/// A module's [`Verdict`] decides what follows:
+///
+/// - `Pass`: the packet continues at the next module, or leaves for the
+///   wire after the last one.
+/// - `Drop`: the packet is dropped.
+/// - `HoldUntil(t)`: the engine holds the packet until `t` and then
+///   continues it at the next module. A time that is not after `now`
+///   holds nothing: the packet continues at once. A hold that would take
+///   the held packets above [`EngineConfig::held_cap_bytes`] is refused,
+///   and the packet is dropped and counted as `held_cap_dropped`.
+/// - `Emit(packets)`: as `Pass`, and each packet a module marked as
+///   [forged](Packet::is_forged) leaves for the wire at once; each other
+///   one is a duplicate and continues at the next module.
+/// - `Replace(packets)`: the packet is dropped, and the packets go to the
+///   wire as forged ones.
+/// - `Queued`: until the queue methods of `Ctx` exist (M2), as `Pass`.
+///
+/// Held packets leave in deadline order, and packets with equal deadlines
+/// in the order they arrived. A packet leaves no earlier than its
+/// deadline.
 ///
 /// ```
 /// use badwire_core::{Engine, EngineConfig, Nanos, Outbox, Packet, PacketMeta};
@@ -149,38 +212,194 @@ impl fmt::Debug for EngineConfig {
 /// assert_eq!(outbox.packets()[0].packet().bytes(), [0x45, 0x00]);
 /// assert_eq!(engine.next_deadline(), None);
 /// ```
-// TODO(interface-questions Q29): decided; the engine measures its lag at
-// ingest and bypasses the chain above `EngineConfig::overload_lag`. It
-// arrives in M1 with the first module chain.
-#[derive(Debug)]
+///
+/// # Costs
+///
+/// Once its containers have grown to the working size, nothing on the
+/// packet path allocates: `ingest`, `poll` and `next_deadline` reuse what
+/// they have. Matching is linear in the number of rules until the
+/// per-flow verdict cache arrives with the flow table. Holding and
+/// releasing a packet are logarithmic in the number held.
+///
+/// The control plane may cost more. One call to [`apply`](Engine::apply)
+/// with `k` commands, a [batch](Command::Batch) or one alone, on an engine
+/// with `n` rules costs about `(n + k) log(n + k)`: the checking order is
+/// rebuilt once for the whole call. A call that ends holds also goes once
+/// through every held packet, and sorts the `r` it lets go into capture
+/// order, which costs about `h + r log r` for `h` held packets. Adding a
+/// rule allocates its modules. A [`snapshot`](Engine::snapshot) is linear
+/// in the number of rules and modules.
 pub struct Engine {
-    #[expect(dead_code, reason = "read from M1 on; kept so `new` has the spec's signature")]
     cfg: EngineConfig,
-    #[expect(dead_code, reason = "read from M1 on; kept so `new` has the spec's signature")]
+    /// The run seed, from which every module's stream is derived.
     seed: u64,
-    /// Packets waiting for the next poll, in the order they were ingested,
-    /// each with the time from which it may be sent. The times never
-    /// decrease along the queue, because `now` never does.
-    // TODO(interface-questions Q10, Q31): decided; the engine's heap of
-    // held packets and the queues it keeps for modules arrive with the
-    // first module that holds a packet. Until then this queue is all the
-    // engine has.
-    // TODO(interface-questions Q31): nothing bounds this queue yet; the
-    // held-packet memory cap of section 11, which the engine counts over
-    // its heap and every queue, arrives with them.
+    /// The rules, their module instances and their counters.
+    table: Table,
+    /// Packets that have left their chain or never entered one, in the
+    /// order they did, each with the time from which it may be sent. The
+    /// times never decrease along the queue, because `now` never does.
     due: VecDeque<(Nanos, Packet)>,
+    /// Buffers the engine no longer needs, for the next poll.
+    spent: Vec<Packet>,
+    /// Held packets, earliest deadline first.
+    held: BinaryHeap<Held>,
+    /// The capacity of the buffers of the held packets, in bytes: what the
+    /// held-packet cap counts. Never above `cfg.held_cap_bytes`.
+    held_bytes: u64,
+    /// Counts the holds begun, to order equal holds.
+    next_hold: u64,
+    /// The pending module deadlines.
+    timers: Timers,
+    /// The deadlines due at the poll being made, earliest first.
+    firing: Vec<Timer>,
+    /// Held packets taken out by a command, before they are sorted.
+    released: Vec<Held>,
+    /// Duplicates waiting to run the rest of their chain within one call.
+    work: VecDeque<Work>,
     /// The largest `now` any call has passed: the engine's time.
     now: Nanos,
     /// The sequence number of the next packet ingested.
     next_seq: u64,
     /// Grows whenever rules or target groups change.
     generation: u64,
-    /// The rules, in the order they are checked: descending priority, and
-    /// rules of equal priority in the order they were added. No two have
-    /// the same identity.
-    rules: Vec<Rule>,
+    /// Set by `Pause`, cleared by `Resume`.
+    paused: bool,
+    /// Whether the engine is behind (specification, section 10).
+    behind: bool,
     /// The health counters. Each saturates and never wraps.
     health: Health,
+}
+
+/// The pending module deadlines: a min-heap of entries, of which those
+/// whose module's deadline has moved since are stale and skipped.
+#[derive(Default)]
+struct Timers {
+    heap: BinaryHeap<Timer>,
+    /// How many module instances have a pending deadline: the valid
+    /// entries. The heap is compacted when stale entries outnumber them,
+    /// so it does not grow without bound.
+    armed: usize,
+    /// Counts the entries made, to order equal deadlines.
+    next_order: u64,
+}
+
+/// How many stale entries the timer heap may hold beyond the valid ones
+/// before it is compacted.
+const TIMER_SLACK: usize = 64;
+
+impl Timers {
+    /// Records that the module at `place` of the rule in `slot` asked for
+    /// `at`. Of a pending deadline and a new one, the earlier is kept; the
+    /// module asks again from its timer for a later one.
+    fn arm(
+        &mut self,
+        module: &mut ModuleState,
+        at: Nanos,
+        slot: usize,
+        instance: u64,
+        place: usize,
+    ) {
+        let next = match module.wake {
+            None => {
+                self.armed = self.armed.saturating_add(1);
+                at
+            }
+            Some(pending) if pending <= at => return,
+            Some(_) => at,
+        };
+        module.wake = Some(next);
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        self.heap.push(Timer { at: next, order, slot, instance, place });
+    }
+}
+
+/// A packet that runs part of its rule's chain within one call.
+struct Work {
+    packet: Packet,
+    /// The place in the chain of the next module to run.
+    place: usize,
+    direction: Direction,
+    captured: Nanos,
+}
+
+/// Where a packet that leaves for the wire during one call goes: to the
+/// queue of due packets, or, during a poll, straight into the outbox, so
+/// that a poll hands packets out in the order of their times.
+enum Wire<'o> {
+    Due,
+    Out(&'o mut Outbox),
+}
+
+impl Wire<'_> {
+    fn send(&mut self, due: &mut VecDeque<(Nanos, Packet)>, now: Nanos, packet: Packet) {
+        match self {
+            Wire::Due => due.push_back((now, packet)),
+            Wire::Out(out) => out.push_packet(packet),
+        }
+    }
+}
+
+/// The holds that the commands of one call end, and how.
+///
+/// The first command that ends a hold decides its packets' fate: a rule
+/// removed before a `StopAll { discard: true }` in one batch has its
+/// packets released, not dropped.
+#[derive(Default)]
+struct Ending {
+    /// Every hold ends: `Some(discard)`.
+    all: Option<bool>,
+    /// The holds of these rule instances end, each released (`false`) or
+    /// dropped (`true`).
+    rules: BTreeMap<(usize, u64), bool>,
+}
+
+impl Ending {
+    /// The holds of one removed rule instance end: released.
+    fn end_rule(&mut self, slot: usize, instance: u64) {
+        if self.all.is_none() {
+            self.rules.entry((slot, instance)).or_insert(false);
+        }
+    }
+
+    /// Every hold ends.
+    fn end_all(&mut self, discard: bool) {
+        let _ = self.all.get_or_insert(discard);
+    }
+
+    /// Whether a held packet of this rule instance is dropped (`true`) or
+    /// released (`false`), or `None` if its hold goes on.
+    fn discard(&self, slot: usize, instance: u64) -> Option<bool> {
+        self.rules.get(&(slot, instance)).copied().or(self.all)
+    }
+}
+
+/// What happens to a packet a rule claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It runs the rule's chain.
+    Chain,
+    /// The engine is behind: it passes unmodified (`overload_bypass`).
+    Bypass,
+    /// The engine is behind under `overload: drop` (`overload_dropped`).
+    Drop,
+}
+
+/// The counters of one direction, from a rule's or a module's pair.
+fn counters<'c>(
+    up: &'c mut Counters,
+    down: &'c mut Counters,
+    direction: Direction,
+) -> &'c mut Counters {
+    match direction {
+        Direction::Outbound => up,
+        Direction::Inbound => down,
+    }
+}
+
+/// The size of a packet's buffer as the held-packet cap counts it.
+fn cost(packet: &Packet) -> u64 {
+    u64::try_from(packet.capacity()).unwrap_or(u64::MAX)
 }
 
 impl Engine {
@@ -192,11 +411,21 @@ impl Engine {
         Self {
             cfg,
             seed,
+            table: Table::default(),
             due: VecDeque::new(),
+            spent: Vec::new(),
+            held: BinaryHeap::new(),
+            held_bytes: 0,
+            next_hold: 0,
+            timers: Timers::default(),
+            firing: Vec::new(),
+            released: Vec::new(),
+            work: VecDeque::new(),
             now: Nanos::ZERO,
             next_seq: 1,
             generation: 0,
-            rules: Vec::new(),
+            paused: false,
+            behind: false,
             health: Health::default(),
         }
     }
@@ -214,18 +443,22 @@ impl Engine {
     /// arrival time, and `now` is the time of this call. The engine stamps
     /// the packet with the next [sequence number](Packet::seq) and removes
     /// its "modified" and "forged" marks, so nothing a reused buffer
-    /// carried before survives.
+    /// carried before survives. It then decides the packet's fate in the
+    /// order the [type's documentation](Engine#what-happens-to-a-packet)
+    /// gives.
     ///
-    /// The engine then parses the packet, once, and keeps the layout with
-    /// it. Two kinds of packet pass at once, unmodified, whatever the
-    /// rules say, and a health counter says so (specification, sections 2
-    /// and 10):
+    /// Three kinds of packet pass at once, unmodified, whatever the rules
+    /// say, and a health counter says so (specification, sections 2 and
+    /// 10):
     ///
     /// - A packet the host [marked "pass only"](Packet::mark_pass_only) is
     ///   counted as `buffer_bypass`. It is not parsed, and the engine takes
     ///   the mark off.
     /// - A packet that does not parse as IP is counted as
     ///   `unparsed_passed`.
+    /// - A packet a rule claims while the engine is behind is counted as
+    ///   `overload_bypass`, or dropped and counted as `overload_dropped`
+    ///   under [`OverloadPolicy::Drop`].
     pub fn ingest(&mut self, mut pkt: Packet, now: Nanos) {
         let now = self.advance(now);
         pkt.stamp(self.next_seq);
@@ -237,16 +470,204 @@ impl Engine {
         // back to the host before anything else is done with it.
         if pkt.take_pass_only() {
             self.health.buffer_bypass = self.health.buffer_bypass.saturating_add(1);
-        } else if !pkt.classify() {
-            self.health.unparsed_passed = self.health.unparsed_passed.saturating_add(1);
+            self.due.push_back((now, pkt));
+            return;
         }
-        self.due.push_back((now, pkt));
+        let captured = pkt.meta().captured_at.min(now);
+        self.measure_lag(now.saturating_sub(captured));
+        if !pkt.classify() {
+            self.health.unparsed_passed = self.health.unparsed_passed.saturating_add(1);
+            self.due.push_back((now, pkt));
+            return;
+        }
+        if self.paused {
+            self.due.push_back((now, pkt));
+            return;
+        }
+        let Some((slot, instance)) = self.table.claim(&pkt) else {
+            self.due.push_back((now, pkt));
+            return;
+        };
+        let direction = pkt.meta().direction;
+        let fate = self.overload_fate();
+        if let Some(rule) = self.table.get_mut(slot, instance) {
+            let counts = counters(&mut rule.up, &mut rule.down, direction);
+            counts.matched.add_packet(pkt.len());
+            match fate {
+                Fate::Chain => {}
+                Fate::Bypass => counts.passed.add_packet(pkt.len()),
+                Fate::Drop => counts.dropped.add_packet(pkt.len()),
+            }
+        }
+        match fate {
+            Fate::Chain => {
+                let work = Work { packet: pkt, place: 0, direction, captured };
+                self.run(slot, instance, work, now, &mut Wire::Due);
+                self.settle_timers();
+            }
+            Fate::Bypass => {
+                self.health.overload_bypass = self.health.overload_bypass.saturating_add(1);
+                self.due.push_back((now, pkt));
+            }
+            Fate::Drop => {
+                self.health.overload_dropped = self.health.overload_dropped.saturating_add(1);
+                self.spent.push(pkt);
+            }
+        }
+    }
+
+    /// Updates whether the engine is behind from one packet's lag: above
+    /// `overload_lag` it is, and it is caught up again when the lag falls
+    /// below half of that (specification, section 10). Every packet that
+    /// is not "pass only" is measured, whether a rule claims it or not.
+    fn measure_lag(&mut self, lag: Nanos) {
+        let lag = lag.as_u64();
+        let threshold = self.cfg.overload_lag.as_u64();
+        // `2 * lag < threshold` is "below half" without losing the half
+        // nanosecond of an odd threshold.
+        self.behind =
+            if self.behind { lag.saturating_mul(2) >= threshold } else { lag > threshold };
+    }
+
+    /// What happens to a packet a rule claimed, given whether the engine
+    /// is behind.
+    ///
+    /// This is the one place of the overload rule (section 10). It runs
+    /// after matching: a packet no rule claims passes as always and no
+    /// overload counter counts it, so `overload_bypass` counts the packets
+    /// a rule should have impaired and did not. The other reading, a
+    /// bypass before matching, is open for the maintainer
+    /// (interface-questions, Q37).
+    fn overload_fate(&self) -> Fate {
+        match (self.behind, self.cfg.overload) {
+            (false, _) => Fate::Chain,
+            (true, OverloadPolicy::Bypass) => Fate::Bypass,
+            (true, OverloadPolicy::Drop) => Fate::Drop,
+        }
+    }
+
+    /// Runs a packet through the chain of the rule in `slot` from the
+    /// place `work` names, and then every duplicate made on the way.
+    fn run(&mut self, slot: usize, instance: u64, work: Work, now: Nanos, wire: &mut Wire<'_>) {
+        self.run_one(slot, instance, work, now, wire);
+        while let Some(duplicate) = self.work.pop_front() {
+            self.run_one(slot, instance, duplicate, now, wire);
+        }
+    }
+
+    /// Runs one packet through the chain until it leaves it, is dropped or
+    /// is held. Duplicates it makes on the way are queued in `work`.
+    fn run_one(&mut self, slot: usize, instance: u64, work: Work, now: Nanos, wire: &mut Wire<'_>) {
+        let Work { mut packet, mut place, direction, captured } = work;
+        loop {
+            let Some(rule) = self.table.get_mut(slot, instance) else {
+                // The rule is gone. No command runs inside a call, so this
+                // cannot happen; were it to, the packet passes.
+                wire.send(&mut self.due, now, packet);
+                return;
+            };
+            let Some(module) = rule.modules.get_mut(place) else {
+                // The end of the chain.
+                counters(&mut rule.up, &mut rule.down, direction).passed.add_packet(packet.len());
+                wire.send(&mut self.due, now, packet);
+                return;
+            };
+            module.stats.counters_mut(direction).matched.add_packet(packet.len());
+            let (verdict, wake) = module.on_packet(&mut packet, now);
+            if let Some(at) = wake {
+                self.timers.arm(module, at, slot, instance, place);
+            }
+            let len = packet.len();
+            let module_counts = module.stats.counters_mut(direction);
+            let rule_counts = counters(&mut rule.up, &mut rule.down, direction);
+            match verdict {
+                // TODO(interface-questions Q10): `Queued` puts the packet in
+                // the queue the engine keeps for the module, once `Ctx` has
+                // the methods to release it (M2). Until then nothing could
+                // ever release it, so it passes on.
+                Verdict::Pass | Verdict::Queued => module_counts.passed.add_packet(len),
+                Verdict::HoldUntil(at) if at <= now => module_counts.passed.add_packet(len),
+                Verdict::HoldUntil(at) => {
+                    let total = self
+                        .held_bytes
+                        .checked_add(cost(&packet))
+                        .filter(|&total| total <= self.cfg.held_cap_bytes);
+                    let Some(total) = total else {
+                        // The cap: the packet is tail-dropped (section 10).
+                        module_counts.dropped.add_packet(len);
+                        rule_counts.dropped.add_packet(len);
+                        self.health.held_cap_dropped =
+                            self.health.held_cap_dropped.saturating_add(1);
+                        self.spent.push(packet);
+                        return;
+                    };
+                    self.held_bytes = total;
+                    module_counts.held.add_packet(len);
+                    rule_counts.held.add_packet(len);
+                    module.stats.held_packets = module.stats.held_packets.saturating_add(1);
+                    rule.held_packets = rule.held_packets.saturating_add(1);
+                    let order = self.next_hold;
+                    self.next_hold = self.next_hold.wrapping_add(1);
+                    let seq = packet.seq();
+                    self.held.push(Held {
+                        at,
+                        seq,
+                        order,
+                        slot,
+                        instance,
+                        place,
+                        direction,
+                        captured,
+                        packet,
+                    });
+                    return;
+                }
+                Verdict::Drop => {
+                    module_counts.dropped.add_packet(len);
+                    rule_counts.dropped.add_packet(len);
+                    self.spent.push(packet);
+                    return;
+                }
+                // TODO(interface-questions Q4, Q28): the buffers of these
+                // packets come from the engine's reserve, and the engine
+                // numbers them, from M2 on. Until then a packet keeps the
+                // number the module gave it.
+                Verdict::Emit(extra) => {
+                    module_counts.passed.add_packet(len);
+                    for other in extra {
+                        if other.is_forged() {
+                            wire.send(&mut self.due, now, other);
+                        } else {
+                            let next = place.saturating_add(1);
+                            self.work.push_back(Work {
+                                packet: other,
+                                place: next,
+                                direction,
+                                captured,
+                            });
+                        }
+                    }
+                }
+                Verdict::Replace(forged) => {
+                    module_counts.dropped.add_packet(len);
+                    rule_counts.dropped.add_packet(len);
+                    self.spent.push(packet);
+                    for mut other in forged {
+                        other.mark_forged();
+                        wire.send(&mut self.due, now, other);
+                    }
+                    return;
+                }
+            }
+            place = place.saturating_add(1);
+        }
     }
 
     /// Feeds a side-band event: flow opened or closed, process started or
     /// exited, DNS answer observed.
     ///
-    /// An engine with no rules has no use for the event and drops it.
+    /// The engine of M1 has no flow table and no process rules, so it has
+    /// no use for the event and drops it.
     pub fn notify(&mut self, ev: SideEvent, now: Nanos) {
         let _ = self.advance(now);
         let _ = ev;
@@ -254,20 +675,201 @@ impl Engine {
 
     /// Earliest time at which [`poll`](Engine::poll) will have work, if
     /// any. The host sets its timer to it. A time that is not in the future
-    /// means "poll now".
+    /// means "poll now": packets or spent buffers are waiting.
+    ///
+    /// While the engine is paused, module deadlines are not counted: no
+    /// module's timer runs until [`Command::Resume`].
     #[must_use]
     pub fn next_deadline(&self) -> Option<Nanos> {
-        self.due.front().map(|(at, _)| *at)
+        let spent = (!self.spent.is_empty()).then_some(self.now);
+        let due = self.due.front().map(|(at, _)| *at);
+        let held = self.held.peek().map(|held| held.at);
+        let timer = if self.paused { None } else { self.timers.heap.peek().map(|timer| timer.at) };
+        [spent, due, held, timer].into_iter().flatten().min()
     }
 
     /// Drains everything due at `now` into `out`: packets to send, spent
     /// packets, events to log and requests to the host. Nothing is
     /// released before its deadline.
+    ///
+    /// Packets leave in the order of their times: the time a packet left
+    /// its chain, or the deadline of a hold. At equal times, packets that
+    /// had already left their chain go first, then held packets, then the
+    /// modules' timers run. A module whose timer asks again for a time
+    /// that is not in the future is called again at the next poll, not in
+    /// this one.
     pub fn poll(&mut self, now: Nanos, out: &mut Outbox) {
         let now = self.advance(now);
-        while self.due.front().is_some_and(|(at, _)| *at <= now) {
-            if let Some((_, pkt)) = self.due.pop_front() {
-                out.push_packet(pkt);
+        self.collect_timers(now);
+        let mut fired = 0;
+        loop {
+            let due = self.due.front().map(|(at, _)| *at);
+            let held = self.held.peek().map(|held| held.at).filter(|&at| at <= now);
+            let timer = self.firing.get(fired).map(|timer| timer.at);
+            let mut next: Option<(Nanos, u8)> = None;
+            for (at, kind) in [(due, 0), (held, 1), (timer, 2)] {
+                if let Some(at) = at
+                    && next.is_none_or(|(best, _)| at < best)
+                {
+                    next = Some((at, kind));
+                }
+            }
+            match next {
+                None => break,
+                Some((_, 0)) => {
+                    if let Some((_, packet)) = self.due.pop_front() {
+                        out.push_packet(packet);
+                    }
+                }
+                Some((_, 1)) => {
+                    if let Some(held) = self.held.pop() {
+                        self.resume(held, now, out);
+                    }
+                }
+                Some(_) => {
+                    if let Some(&timer) = self.firing.get(fired) {
+                        self.fire(timer, now);
+                    }
+                    fired = fired.saturating_add(1);
+                }
+            }
+        }
+        self.firing.clear();
+        for packet in self.spent.drain(..) {
+            out.push_spent(packet);
+        }
+        self.settle_timers();
+    }
+
+    /// Takes the valid module deadlines due at `now` out of the timer heap,
+    /// in order, unless the engine is paused.
+    fn collect_timers(&mut self, now: Nanos) {
+        self.firing.clear();
+        if self.paused {
+            return;
+        }
+        while let Some(&timer) = self.timers.heap.peek() {
+            if timer.at > now {
+                break;
+            }
+            self.timers.heap.pop();
+            if self.table.is_armed(timer.slot, timer.instance, timer.place, timer.at) {
+                self.firing.push(timer);
+            }
+        }
+    }
+
+    /// Calls a module's timer, if its deadline is still the one the entry
+    /// names.
+    fn fire(&mut self, timer: Timer, now: Nanos) {
+        let Some(rule) = self.table.get_mut(timer.slot, timer.instance) else { return };
+        let Some(module) = rule.modules.get_mut(timer.place) else { return };
+        if module.wake != Some(timer.at) {
+            return;
+        }
+        module.wake = None;
+        self.timers.armed = self.timers.armed.saturating_sub(1);
+        if let Some(at) = module.on_timer(now) {
+            self.timers.arm(module, at, timer.slot, timer.instance, timer.place);
+        }
+    }
+
+    /// Removes stale entries from the top of the timer heap, so that
+    /// [`next_deadline`](Engine::next_deadline) is exact, and compacts the
+    /// heap when stale entries outnumber the valid ones.
+    fn settle_timers(&mut self) {
+        let table = &self.table;
+        let timers = &mut self.timers;
+        let limit = timers.armed.saturating_mul(2).saturating_add(TIMER_SLACK);
+        if timers.heap.len() > limit {
+            timers
+                .heap
+                .retain(|timer| table.is_armed(timer.slot, timer.instance, timer.place, timer.at));
+        }
+        while let Some(timer) = timers.heap.peek() {
+            if table.is_armed(timer.slot, timer.instance, timer.place, timer.at) {
+                break;
+            }
+            timers.heap.pop();
+        }
+    }
+
+    /// Continues a held packet whose deadline has come at the module after
+    /// the one that held it.
+    fn resume(&mut self, held: Held, now: Nanos, out: &mut Outbox) {
+        self.held_bytes = self.held_bytes.saturating_sub(cost(&held.packet));
+        let Some(rule) = self.table.get_mut(held.slot, held.instance) else {
+            // A rule's held packets leave when it is removed, so this
+            // cannot happen; were it to, the packet passes.
+            out.push_packet(held.packet);
+            return;
+        };
+        let len = held.packet.len();
+        rule.held_packets = rule.held_packets.saturating_sub(1);
+        if let Some(module) = rule.modules.get_mut(held.place) {
+            module.stats.held_packets = module.stats.held_packets.saturating_sub(1);
+            module.stats.counters_mut(held.direction).passed.add_packet(len);
+        }
+        let work = Work {
+            packet: held.packet,
+            place: held.place.saturating_add(1),
+            direction: held.direction,
+            captured: held.captured,
+        };
+        self.run(held.slot, held.instance, work, now, &mut Wire::Out(out));
+    }
+
+    /// Ends the holds the commands of one call decided on: the packets
+    /// are due at once, in order of capture time and then sequence number,
+    /// and leave straight for the wire, or with `discard` they are dropped
+    /// (specification, section 10, "A rule's hold on its packets ends").
+    ///
+    /// One pass over the held packets, whatever the number of commands,
+    /// plus a sort of those released: "in order" then holds over everything
+    /// one call releases.
+    fn end_holds(&mut self, ending: &Ending, now: Nanos) {
+        if ending.all.is_none() && ending.rules.is_empty() {
+            return;
+        }
+        let mut kept = core::mem::take(&mut self.held).into_vec();
+        let mut index = 0;
+        while let Some(held) = kept.get(index) {
+            if ending.discard(held.slot, held.instance).is_some() {
+                self.released.push(kept.swap_remove(index));
+            } else {
+                index = index.saturating_add(1);
+            }
+        }
+        self.held = BinaryHeap::from(kept);
+        self.released.sort_unstable_by_key(Held::release_key);
+        for held in self.released.drain(..) {
+            let discard = ending.discard(held.slot, held.instance).unwrap_or(false);
+            self.held_bytes = self.held_bytes.saturating_sub(cost(&held.packet));
+            let len = held.packet.len();
+            // A removed rule's counters are gone with it; a rule that stays
+            // counts what became of its packets.
+            if let Some(rule) = self.table.get_mut(held.slot, held.instance) {
+                rule.held_packets = rule.held_packets.saturating_sub(1);
+                let rule_counts = counters(&mut rule.up, &mut rule.down, held.direction);
+                if discard {
+                    rule_counts.dropped.add_packet(len);
+                } else {
+                    rule_counts.passed.add_packet(len);
+                }
+                if let Some(module) = rule.modules.get_mut(held.place) {
+                    module.stats.held_packets = module.stats.held_packets.saturating_sub(1);
+                    let module_counts = module.stats.counters_mut(held.direction);
+                    if discard {
+                        module_counts.dropped.add_packet(len);
+                    } else {
+                        module_counts.passed.add_packet(len);
+                    }
+                }
+            }
+            if discard {
+                self.spent.push(held.packet);
+            } else {
+                self.due.push_back((now, held.packet));
             }
         }
     }
@@ -281,10 +883,17 @@ impl Engine {
     /// A host that needs them out, before the system suspends for example,
     /// polls after the command.
     ///
-    /// The engine of this change matches no packet against its rules and
-    /// holds none, so a command changes the rules and no packet. Packets
-    /// waiting for the next poll have left their chain and are sent
-    /// whatever the command.
+    /// What each command does with held packets (specification, sections
+    /// 2 and 10):
+    ///
+    /// - [`Command::RuleRemove`] releases the rule's held packets, in
+    ///   order, straight to the wire, before anything after it in a batch.
+    /// - [`Command::Pause`] and [`Command::ReleaseHeld`] release every held
+    ///   packet in the same way. While paused, every packet passes and no
+    ///   module's timer runs.
+    /// - [`Command::StopAll`] releases them, or with `discard` drops them,
+    ///   and removes every rule. Packets that have left their chain and
+    ///   only wait for the next poll are sent in either case.
     ///
     /// # Errors
     ///
@@ -292,25 +901,24 @@ impl Engine {
     /// changes nothing but the engine's time: `now` is the time of the
     /// call for every call, refused or not.
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError> {
-        let _ = self.advance(now);
+        let now = self.advance(now);
         // Validate everything before anything changes, so that a batch is
         // applied whole or not at all. Once a command has validated, it
         // cannot fail to apply.
         self.validate(&cmd)?;
+        let mut ending = Ending::default();
         match cmd {
             Command::Batch(commands) => {
                 for command in commands {
-                    self.apply_one(command);
+                    self.apply_one(command, &mut ending);
                 }
             }
-            single => self.apply_one(single),
+            single => self.apply_one(single, &mut ending),
         }
+        self.table.finish();
+        self.end_holds(&ending, now);
+        self.settle_timers();
         Ok(Reply::Done { generation: self.generation })
-    }
-
-    /// Where the rule with this identity is in the table.
-    fn rule_position(&self, id: RuleId) -> Option<usize> {
-        self.rules.iter().position(|rule| rule.id == id)
     }
 
     /// Checks a command against the rules as they are. Nothing of the
@@ -318,11 +926,11 @@ impl Engine {
     fn validate(&self, cmd: &Command) -> Result<(), EngineError> {
         match cmd {
             Command::Batch(commands) => self.validate_batch(commands),
-            Command::RuleAdd(rule) => match self.rule_position(rule.id) {
+            Command::RuleAdd(rule) => match self.table.slot_of(rule.id) {
                 Some(_) => Err(EngineError::DuplicateRule(rule.id)),
                 None => Ok(()),
             },
-            Command::RuleRemove(id) => match self.rule_position(*id) {
+            Command::RuleRemove(id) => match self.table.slot_of(*id) {
                 Some(_) => Ok(()),
                 None => Err(EngineError::UnknownRule(*id)),
             },
@@ -337,7 +945,7 @@ impl Engine {
     fn validate_batch(&self, commands: &[Command]) -> Result<(), EngineError> {
         // Only the identities decide whether a rule command is valid, so
         // the batch is played on a copy of them.
-        let mut ids: BTreeSet<RuleId> = self.rules.iter().map(|rule| rule.id).collect();
+        let mut ids: BTreeSet<_> = self.table.ids().collect();
         for command in commands {
             match command {
                 Command::RuleAdd(rule) => {
@@ -361,30 +969,112 @@ impl Engine {
 
     /// Applies one command that has validated. A command that changes the
     /// rules advances the generation, so that cached verdicts go stale.
-    fn apply_one(&mut self, cmd: Command) {
+    /// What the command does to held packets is recorded in `ending`, and
+    /// done once the whole call has been applied: no packet runs between
+    /// two commands of a call, so nothing can tell the difference.
+    fn apply_one(&mut self, cmd: Command, ending: &mut Ending) {
         match cmd {
             Command::RuleAdd(rule) => {
-                // After every rule of the same or a higher priority: ties
-                // are checked in the order they were added.
-                let at = self.rules.partition_point(|other| other.priority >= rule.priority);
-                self.rules.insert(at, rule);
-                self.advance_generation();
+                let modules: Vec<Box<dyn Module>> = rule.chain.iter().map(build_module).collect();
+                self.insert_rule(rule, modules);
             }
             Command::RuleRemove(id) => {
-                if let Some(at) = self.rule_position(id) {
-                    self.rules.remove(at);
+                if let Some(slot) = self.table.slot_of(id)
+                    && let Some(removed) = self.table.remove(slot)
+                {
+                    ending.end_rule(slot, removed.instance);
+                    let armed =
+                        removed.modules.iter().filter(|module| module.wake.is_some()).count();
+                    self.timers.armed = self.timers.armed.saturating_sub(armed);
                 }
                 self.advance_generation();
             }
-            Command::StopAll { .. } => {
-                self.rules.clear();
+            Command::StopAll { discard } => {
+                ending.end_all(discard);
+                self.table.clear();
+                self.timers.heap.clear();
+                self.timers.armed = 0;
                 self.advance_generation();
             }
-            // Nothing is held and nothing is impaired yet, so there is
-            // nothing to pause or release. A validated command is never a
-            // batch.
-            Command::Pause | Command::Resume | Command::ReleaseHeld | Command::Batch(_) => {}
+            Command::Pause => {
+                ending.end_all(false);
+                self.paused = true;
+            }
+            Command::Resume => self.paused = false,
+            Command::ReleaseHeld => ending.end_all(false),
+            // A validated command is never a batch.
+            Command::Batch(_) => {}
         }
+    }
+
+    /// Adds a rule whose identity is free, with one module instance for
+    /// each entry of `modules`, each with its own stream.
+    fn insert_rule(&mut self, rule: Rule, modules: Vec<Box<dyn Module>>) {
+        let seed = self.seed;
+        let states = modules
+            .into_iter()
+            .enumerate()
+            .map(|(place, module)| ModuleState::new(module, seed, &rule, place))
+            .collect();
+        self.table.insert(rule, states);
+        self.advance_generation();
+    }
+
+    /// Adds a rule whose chain is `modules`, in place of what the factory
+    /// builds from its settings: the hook through which the engine's tests
+    /// put a test module into a chain (decision Q43). `rule.chain` is
+    /// ignored. Refused as [`Command::RuleAdd`] is.
+    #[cfg(test)]
+    pub(crate) fn add_rule_with(
+        &mut self,
+        rule: Rule,
+        modules: Vec<Box<dyn Module>>,
+        now: Nanos,
+    ) -> Result<Reply, EngineError> {
+        let _ = self.advance(now);
+        if self.table.slot_of(rule.id).is_some() {
+            return Err(EngineError::DuplicateRule(rule.id));
+        }
+        self.insert_rule(rule, modules);
+        self.table.finish();
+        Ok(Reply::Done { generation: self.generation })
+    }
+
+    /// The capacity and the address of every container the packet path
+    /// uses. While they stay the same, the packet path has not allocated
+    /// in them.
+    #[cfg(test)]
+    pub(crate) fn footprint(&self) -> Vec<(usize, usize)> {
+        let place = |pointer: *const u8| pointer as usize;
+        vec![
+            (self.due.capacity(), 0),
+            (self.spent.capacity(), place(self.spent.as_ptr().cast())),
+            (self.held.capacity(), place(self.held.as_slice().as_ptr().cast())),
+            (self.timers.heap.capacity(), place(self.timers.heap.as_slice().as_ptr().cast())),
+            (self.firing.capacity(), place(self.firing.as_ptr().cast())),
+            (self.released.capacity(), place(self.released.as_ptr().cast())),
+            (self.work.capacity(), 0),
+        ]
+    }
+
+    /// How many packets the engine has inside: held, due, or spent and not
+    /// yet handed back.
+    #[cfg(test)]
+    pub(crate) fn inside(&self) -> usize {
+        self.held.len() + self.due.len() + self.spent.len()
+    }
+
+    /// How many packets the engine holds.
+    #[cfg(test)]
+    pub(crate) fn held_len(&self) -> usize {
+        self.held.len()
+    }
+
+    /// How many entries the timer heap holds, stale ones included, and how
+    /// many module instances have a pending deadline.
+    #[cfg(test)]
+    pub(crate) fn timer_entries(&self) -> (usize, usize) {
+        (self.timers.heap.len(), self.timers.armed)
     }
 
     /// One more generation. The count saturates: 2^64 rule changes do not
@@ -398,15 +1088,20 @@ impl Engine {
     /// engine fill the spare one on the engine thread and swaps them, so
     /// readers never lock the data path (specification, section 2).
     ///
+    /// The engine counts `matched`, `passed`, `dropped`, `held` and
+    /// `held_packets` for every rule and module itself (specification,
+    /// section 8). From a module's [`stats`](Module::stats) it takes only
+    /// the fields it cannot count itself, so no module can change the
+    /// engine's counts; in M1 there is no such field, and a snapshot takes
+    /// nothing from a module.
+    ///
     /// The call reuses the buffers of `out`. It allocates only when the
     /// engine has more rules or modules than `out` has ever held: once
     /// each of the host's two values has held a snapshot of the rules,
-    /// taking another allocates nothing.
+    /// taking another allocates nothing. It is linear in the number of
+    /// rules and modules.
     ///
     /// The call does not change the engine, its time included.
-    ///
-    /// The engine of this change matches no packet against its rules, so
-    /// every rule and module counter is zero.
     ///
     /// ```
     /// use badwire_core::{Engine, EngineConfig, Nanos, Stats};
@@ -421,644 +1116,33 @@ impl Engine {
     pub fn snapshot(&self, now: Nanos, out: &mut Stats) {
         let _ = now;
         out.begin(self.health);
-        for rule in &self.rules {
-            let modules = rule.chain.iter().map(|_| ModuleStats::default());
-            out.push_rule(rule.id, Counters::default(), Counters::default(), 0, modules);
+        for rule in self.table.in_order() {
+            // TODO(interface-questions Q37): when `ModuleStats` gains a
+            // counter only a module can keep (`reordered`, `resets_sent`,
+            // M2), the snapshot takes that field from `Module::stats`. It
+            // never takes a field the engine counts itself.
+            let modules = rule.modules.iter().map(|module| module.stats.clone());
+            out.push_rule(rule.rule.id, rule.up, rule.down, rule.held_packets, modules);
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use core::net::{IpAddr, Ipv4Addr};
-
-    use super::{Engine, EngineConfig, OverloadPolicy};
-    use crate::{
-        Command, DelaySettings, Direction, Endpoint, EngineError, FlowOperation, Health,
-        ModuleSettings, ModuleStats, Nanos, Outbox, Packet, PacketMeta, ProcessKey, Reply, Rule,
-        RuleId, SideEvent, Stats,
-    };
-
-    fn engine() -> Engine {
-        Engine::new(EngineConfig::default(), 1)
-    }
-
-    fn meta(captured_at: u64) -> PacketMeta {
-        PacketMeta {
-            captured_at: Nanos::new(captured_at),
-            direction: Direction::Inbound,
-            interface: 2,
-            ..PacketMeta::default()
-        }
-    }
-
-    fn ingest(engine: &mut Engine, byte: u8, now: u64) {
-        engine.ingest(Packet::from_bytes(&[byte, byte], meta(now)), Nanos::new(now));
-    }
-
-    fn first_bytes(outbox: &Outbox) -> Vec<u8> {
-        outbox.packets().iter().map(|entry| entry.packet().bytes()[0]).collect()
-    }
-
-    #[test]
-    fn a_new_engine_has_no_work() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        assert_eq!(engine.next_deadline(), None);
-        engine.poll(Nanos::new(1_000), &mut outbox);
-        assert!(outbox.is_empty());
-    }
-
-    #[test]
-    fn packets_come_back_unchanged_and_in_order() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        for byte in 1..=5 {
-            ingest(&mut engine, byte, 100);
-        }
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(100)));
-
-        engine.poll(Nanos::new(100), &mut outbox);
-        assert!(outbox.spent().is_empty() && outbox.requests().is_empty());
-        let sent: Vec<Packet> = outbox.drain_packets().map(|e| e.into_packet()).collect();
-        assert_eq!(sent.len(), 5);
-        for (byte, packet) in (1..=5_u8).zip(&sent) {
-            assert_eq!(packet.bytes(), [byte, byte]);
-            assert_eq!(*packet.meta(), meta(100));
-        }
-        assert_eq!(engine.next_deadline(), None);
-    }
-
-    #[test]
-    fn a_packet_is_due_from_the_time_it_was_ingested() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        ingest(&mut engine, 1, 500);
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(500)));
-        ingest(&mut engine, 2, 800);
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(500)), "the earliest one");
-
-        engine.poll(Nanos::new(800), &mut outbox);
-        assert_eq!(first_bytes(&outbox), [1, 2]);
-        assert_eq!(engine.next_deadline(), None);
-    }
-
-    #[test]
-    fn ingest_numbers_packets_in_order_and_removes_their_marks() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        for byte in 1..=3 {
-            // A reused buffer: filled by a backend, and marked by whatever
-            // used it before.
-            let mut packet = Packet::with_capacity(16);
-            packet.set_bytes(&[byte]).unwrap();
-            packet.mark_forged();
-            assert!(packet.is_modified());
-            engine.ingest(packet, Nanos::new(10));
-        }
-
-        engine.poll(Nanos::new(10), &mut outbox);
-        let numbers: Vec<u64> = outbox.packets().iter().map(|e| e.packet().seq()).collect();
-        assert_eq!(numbers, [1, 2, 3]);
-        for entry in outbox.packets() {
-            assert!(!entry.packet().is_modified());
-            assert!(!entry.packet().is_forged());
-        }
-    }
-
-    #[test]
-    fn the_packet_keeps_the_metadata_it_arrived_with() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        let captured = PacketMeta { backend_token: 7, ..meta(40) };
-        engine.ingest(Packet::from_bytes(&[9], captured), Nanos::new(50));
-
-        engine.poll(Nanos::new(50), &mut outbox);
-        assert_eq!(*outbox.packets()[0].packet().meta(), captured);
-    }
-
-    #[test]
-    fn a_poll_with_an_earlier_time_uses_the_latest_time_seen() {
-        // Time never runs backwards inside the engine. The packet was
-        // ingested at 900, so the engine's time is 900 and the packet is
-        // due, whatever a later call claims.
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        ingest(&mut engine, 1, 900);
-
-        engine.poll(Nanos::new(400), &mut outbox);
-        assert_eq!(first_bytes(&outbox), [1]);
-        assert_eq!(engine.next_deadline(), None);
-    }
-
-    #[test]
-    fn an_ingest_with_an_earlier_time_is_due_at_the_latest_time_seen() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        engine.poll(Nanos::new(1_000), &mut outbox);
-        ingest(&mut engine, 1, 300);
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(1_000)));
-
-        // Every call moves the engine's time, `notify` and `apply` too.
-        let process = ProcessKey { pid: 1, created: 0 };
-        engine.notify(SideEvent::ProcessExited { at: Nanos::new(1), process }, Nanos::new(2_000));
-        ingest(&mut engine, 2, 300);
-        assert_eq!(
-            engine.apply(Command::Pause, Nanos::new(3_000)),
-            Ok(Reply::Done { generation: 0 })
-        );
-        ingest(&mut engine, 3, 300);
-
-        engine.poll(Nanos::new(1_999), &mut outbox);
-        assert_eq!(first_bytes(&outbox), [1, 2, 3], "the engine's time is 3000 by now");
-    }
-
-    #[test]
-    fn time_going_backwards_never_panics_or_reorders() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        let times = [u64::MAX, 0, 5, u64::MAX - 1, 0, 77];
-        for (byte, now) in (1_u8..).zip(times) {
-            ingest(&mut engine, byte, now);
-            engine.poll(Nanos::new(now / 2), &mut outbox);
-        }
-        assert_eq!(first_bytes(&outbox), [1, 2, 3, 4, 5, 6]);
-        assert_eq!(engine.next_deadline(), None);
-    }
-
-    #[test]
-    fn poll_appends_to_what_the_outbox_already_holds() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        ingest(&mut engine, 1, 10);
-        engine.poll(Nanos::new(10), &mut outbox);
-        ingest(&mut engine, 2, 20);
-        engine.poll(Nanos::new(20), &mut outbox);
-
-        assert_eq!(first_bytes(&outbox), [1, 2]);
-    }
-
-    #[test]
-    fn side_events_do_not_disturb_packets() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        ingest(&mut engine, 1, 10);
-        let process = ProcessKey { pid: 4, created: 0 };
-        let flow = Endpoint {
-            protocol: 17,
-            local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            local_port: 53,
-            remote: None,
-        };
-        let opened = SideEvent::FlowOpened {
-            at: Nanos::new(5),
-            flow,
-            operation: FlowOperation::Bind,
-            process,
-        };
-        engine.notify(opened, Nanos::new(10));
-        engine.notify(SideEvent::ProcessExited { at: Nanos::new(9), process }, Nanos::new(10));
-
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(10)));
-        engine.poll(Nanos::new(10), &mut outbox);
-        assert_eq!(outbox.packets().len(), 1);
-        assert!(outbox.events().is_empty());
-    }
-
-    #[test]
-    fn commands_succeed_and_keep_waiting_packets() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        ingest(&mut engine, 1, 10);
-
-        let now = Nanos::new(10);
-        let unchanged = Ok(Reply::Done { generation: 0 });
-        assert_eq!(engine.apply(Command::Pause, now), unchanged);
-        assert_eq!(engine.apply(Command::ReleaseHeld, now), unchanged);
-        assert_eq!(engine.apply(Command::Resume, now), unchanged);
-        assert_eq!(engine.apply(Command::Batch(Vec::new()), now), unchanged);
-
-        // A packet that only waits for the next poll is sent even when
-        // held packets are to be discarded.
-        let stopped = engine.apply(Command::StopAll { discard: true }, now);
-        assert_eq!(stopped, Ok(Reply::Done { generation: 1 }));
-        engine.poll(now, &mut outbox);
-        assert_eq!(outbox.packets().len(), 1);
-        assert!(outbox.spent().is_empty());
-    }
-
-    #[test]
-    fn a_batch_replies_with_the_generation_after_all_of_it() {
-        let mut engine = engine();
-        let batch = Command::Batch(vec![
-            Command::StopAll { discard: false },
-            Command::Pause,
-            Command::StopAll { discard: false },
-        ]);
-        assert_eq!(engine.apply(batch, Nanos::ZERO), Ok(Reply::Done { generation: 2 }));
-    }
-
-    #[test]
-    fn a_refused_batch_changes_nothing() {
-        let mut engine = engine();
-        let batch = Command::Batch(vec![
-            Command::StopAll { discard: false },
-            Command::Batch(vec![Command::Pause]),
-        ]);
-        assert_eq!(engine.apply(batch, Nanos::ZERO), Err(EngineError::NestedBatch));
-
-        // The valid first command of the refused batch was not applied.
-        assert_eq!(engine.apply(Command::Resume, Nanos::ZERO), Ok(Reply::Done { generation: 0 }));
-    }
-
-    #[test]
-    fn a_refused_command_changes_nothing_but_the_time() {
-        let mut engine = engine();
-        let nested =
-            Command::Batch(vec![Command::StopAll { discard: true }, Command::Batch(Vec::new())]);
-        assert_eq!(engine.apply(nested, Nanos::new(900)), Err(EngineError::NestedBatch));
-
-        // The time of the refused call is the engine's time now: a packet
-        // ingested with an earlier time is due from 900.
-        ingest(&mut engine, 1, 400);
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(900)));
-
-        // Nothing else changed: the generation is where it was.
-        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), Ok(Reply::Done { generation: 0 }));
-    }
-
-    fn rule(id: u64) -> Rule {
-        Rule { id: RuleId(id), ..Rule::default() }
-    }
-
-    fn add(id: u64) -> Command {
-        Command::RuleAdd(rule(id))
-    }
-
-    fn remove(id: u64) -> Command {
-        Command::RuleRemove(RuleId(id))
-    }
-
-    fn done(generation: u64) -> Result<Reply, EngineError> {
-        Ok(Reply::Done { generation })
-    }
-
-    /// The identities of the engine's rules, in the order it checks them.
-    fn rule_ids(engine: &Engine) -> Vec<u64> {
-        engine.rules.iter().map(|rule| rule.id.0).collect()
-    }
-
-    #[test]
-    fn adding_and_removing_a_rule_each_advance_the_generation() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
-        assert_eq!(engine.apply(add(2), Nanos::ZERO), done(2));
-        assert_eq!(rule_ids(&engine), [1, 2]);
-
-        assert_eq!(engine.apply(remove(1), Nanos::ZERO), done(3));
-        assert_eq!(rule_ids(&engine), [2]);
-
-        // The identity is free again once its rule is gone.
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(4));
-        assert_eq!(rule_ids(&engine), [2, 1]);
-    }
-
-    #[test]
-    fn a_rule_added_twice_is_refused() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(add(7), Nanos::ZERO), done(1));
-
-        // The identity decides, whatever else differs.
-        let other = Rule { name: "another".into(), priority: 9, ..rule(7) };
-        assert_eq!(
-            engine.apply(Command::RuleAdd(other), Nanos::ZERO),
-            Err(EngineError::DuplicateRule(RuleId(7)))
-        );
-        assert_eq!(rule_ids(&engine), [7]);
-        assert!(engine.rules[0].name.is_empty(), "the first rule is untouched");
-        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(1), "no generation was used");
-    }
-
-    #[test]
-    fn removing_an_unknown_rule_is_refused() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(remove(3), Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(3))));
-        assert_eq!(engine.apply(add(3), Nanos::ZERO), done(1));
-        assert_eq!(engine.apply(remove(3), Nanos::ZERO), done(2));
-        assert_eq!(
-            engine.apply(remove(3), Nanos::ZERO),
-            Err(EngineError::UnknownRule(RuleId(3))),
-            "a rule is removed once"
-        );
-        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(2));
-    }
-
-    #[test]
-    fn rules_are_kept_in_descending_priority_and_ties_in_the_order_added() {
-        let mut engine = engine();
-        let priorities =
-            [(1, 0), (2, 100), (3, 0), (4, i32::MAX), (5, i32::MIN), (6, 100), (7, -1)];
-        for (id, priority) in priorities {
-            let rule = Rule { priority, ..rule(id) };
-            assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
-        }
-        assert_eq!(rule_ids(&engine), [4, 2, 6, 1, 3, 7, 5]);
-
-        assert!(engine.apply(remove(2), Nanos::ZERO).is_ok());
-        assert_eq!(rule_ids(&engine), [4, 6, 1, 3, 7, 5], "removal keeps the order of the rest");
-    }
-
-    #[test]
-    fn stop_all_removes_every_rule() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
-        assert_eq!(engine.apply(add(2), Nanos::ZERO), done(2));
-
-        assert_eq!(engine.apply(Command::StopAll { discard: false }, Nanos::ZERO), done(3));
-        assert_eq!(rule_ids(&engine), [0_u64; 0]);
-        assert_eq!(engine.apply(remove(1), Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(1))));
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(4));
-    }
-
-    #[test]
-    fn pausing_resuming_and_releasing_keep_the_rules_and_the_generation() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
-        for command in [Command::Pause, Command::ReleaseHeld, Command::Resume] {
-            assert_eq!(engine.apply(command, Nanos::ZERO), done(1));
-        }
-        assert_eq!(rule_ids(&engine), [1]);
-    }
-
-    #[test]
-    fn a_batch_sees_its_own_earlier_commands() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
-
-        // Remove and add again; add and remove a second rule; stop and
-        // start over. Each command is checked against the rules as the
-        // commands before it leave them.
-        let batch = Command::Batch(vec![remove(1), add(1), add(2), remove(2), add(3)]);
-        assert_eq!(engine.apply(batch, Nanos::ZERO), done(6));
-        assert_eq!(rule_ids(&engine), [1, 3]);
-
-        let restart = Command::Batch(vec![Command::StopAll { discard: false }, add(3), add(1)]);
-        assert_eq!(engine.apply(restart, Nanos::ZERO), done(9));
-        assert_eq!(rule_ids(&engine), [3, 1]);
-    }
-
-    #[test]
-    fn a_batch_with_a_refused_rule_command_changes_nothing() {
-        let mut engine = engine();
-        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
-
-        let twice = Command::Batch(vec![add(2), add(3), add(2)]);
-        assert_eq!(engine.apply(twice, Nanos::ZERO), Err(EngineError::DuplicateRule(RuleId(2))));
-        let existing = Command::Batch(vec![add(2), add(1)]);
-        assert_eq!(engine.apply(existing, Nanos::ZERO), Err(EngineError::DuplicateRule(RuleId(1))));
-        let gone = Command::Batch(vec![remove(1), add(2), remove(1)]);
-        assert_eq!(engine.apply(gone, Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(1))));
-        let stopped = Command::Batch(vec![Command::StopAll { discard: true }, remove(1)]);
-        assert_eq!(engine.apply(stopped, Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(1))));
-        let nested = Command::Batch(vec![remove(1), Command::Batch(Vec::new())]);
-        assert_eq!(engine.apply(nested, Nanos::ZERO), Err(EngineError::NestedBatch));
-
-        assert_eq!(rule_ids(&engine), [1], "no command of a refused batch was applied");
-        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(1));
-    }
-
-    #[test]
-    fn a_snapshot_of_an_engine_with_no_rules_is_empty() {
-        let engine = engine();
-        let mut stats = Stats::default();
-        engine.snapshot(Nanos::new(5), &mut stats);
-        assert_eq!(stats, Stats::default());
-        assert_eq!(*stats.health(), Health::default());
-    }
-
-    #[test]
-    fn a_snapshot_lists_the_rules_in_checking_order_with_their_modules() {
-        let mut engine = engine();
-        let delay = ModuleSettings::Delay(DelaySettings::constant(Nanos::from_millis(1)));
-        let rules = [
-            Rule { priority: 1, chain: vec![delay.clone()], ..rule(10) },
-            Rule { priority: 5, chain: vec![delay, ModuleSettings::Blackhole], ..rule(20) },
-            Rule { priority: 1, ..rule(30) },
-        ];
-        for rule in rules {
-            assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
-        }
-
-        let mut stats = Stats::default();
-        engine.snapshot(Nanos::ZERO, &mut stats);
-        let ids: Vec<u64> = stats.rules().iter().map(|rule| rule.id.0).collect();
-        assert_eq!(ids, [20, 10, 30]);
-        let chains: Vec<usize> = (0..3).map(|rule| stats.modules(rule).len()).collect();
-        assert_eq!(chains, [2, 1, 0], "one entry for each module of a chain");
-
-        // Nothing is matched yet, so every counter is zero.
-        for (index, rule) in stats.rules().iter().enumerate() {
-            assert_eq!((rule.up, rule.down, rule.held_packets), Default::default());
-            assert!(stats.modules(index).iter().all(|module| *module == ModuleStats::default()));
-        }
-    }
-
-    #[test]
-    fn a_snapshot_replaces_what_the_value_held_and_does_not_change_the_engine() {
-        let mut engine = engine();
-        let mut stats = Stats::default();
-        assert!(engine.apply(add(1), Nanos::ZERO).is_ok());
-        assert!(engine.apply(add(2), Nanos::ZERO).is_ok());
-        engine.snapshot(Nanos::ZERO, &mut stats);
-        assert_eq!(stats.rules().len(), 2);
-
-        assert!(engine.apply(remove(1), Nanos::ZERO).is_ok());
-        engine.snapshot(Nanos::ZERO, &mut stats);
-        assert_eq!(stats.rules().len(), 1, "the removed rule is gone from the snapshot");
-        assert_eq!(stats.rules()[0].id, RuleId(2));
-
-        // A snapshot does not move the engine's time, whatever `now` says.
-        engine.snapshot(Nanos::new(9_000), &mut stats);
-        ingest(&mut engine, 1, 100);
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(100)));
-    }
-
-    #[test]
-    fn a_value_that_has_held_the_rules_is_filled_again_in_place() {
-        let mut engine = engine();
-        for id in 1..=8 {
-            let chain = vec![ModuleSettings::Blackhole; 3];
-            let rule = Rule { chain, ..rule(id) };
-            assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
-        }
-        // The host keeps two values and swaps them. Each allocates when it
-        // is first filled, and not again while the rules stay.
-        let (mut published, mut spare) = (Stats::default(), Stats::default());
-        engine.snapshot(Nanos::ZERO, &mut spare);
-        core::mem::swap(&mut published, &mut spare);
-        engine.snapshot(Nanos::ZERO, &mut spare);
-        let buffers = |stats: &Stats| (stats.rules().as_ptr(), stats.modules(0).as_ptr());
-        let before = (buffers(&published), buffers(&spare));
-
-        for _ in 0..4 {
-            core::mem::swap(&mut published, &mut spare);
-            engine.snapshot(Nanos::ZERO, &mut spare);
-            assert_eq!(spare, published);
-        }
-        // After four swaps each value is where it started.
-        assert_eq!((buffers(&published), buffers(&spare)), before, "the buffers are reused");
-    }
-
-    /// An IPv4 UDP datagram with a 4-byte payload.
-    const UDP_V4: [u8; 32] = [
-        0x45, 0x00, 0x00, 0x20, 0x00, 0x01, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, //
-        192, 0, 2, 1, 192, 0, 2, 2, //
-        0x13, 0x88, 0x00, 0x35, 0x00, 0x0C, 0x00, 0x00, //
-        1, 2, 3, 4,
-    ];
-
-    fn health(engine: &Engine) -> Health {
-        let mut stats = Stats::default();
-        engine.snapshot(Nanos::ZERO, &mut stats);
-        *stats.health()
-    }
-
-    #[test]
-    fn a_packet_that_parses_keeps_its_layout_and_counts_as_nothing() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        engine.ingest(Packet::from_bytes(&UDP_V4, meta(10)), Nanos::new(10));
-
-        engine.poll(Nanos::new(10), &mut outbox);
-        let packet = outbox.packets()[0].packet();
-        assert_eq!(packet.bytes(), UDP_V4);
-        assert!(!packet.is_modified());
-        assert_eq!(
-            packet.layout().map(|layout| layout.protocol),
-            Some(17),
-            "parsed once, at ingest"
-        );
-        assert_eq!(health(&engine), Health::default());
-    }
-
-    #[test]
-    fn a_packet_that_does_not_parse_passes_unmodified_and_is_counted() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        let hostile: [&[u8]; 4] = [&[], &[0xFF; 40], &UDP_V4[..31], &[0x45, 0x00]];
-        for bytes in hostile {
-            engine.ingest(Packet::from_bytes(bytes, meta(10)), Nanos::new(10));
-        }
-        engine.ingest(Packet::from_bytes(&UDP_V4, meta(10)), Nanos::new(10));
-
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(10)), "due at once");
-        engine.poll(Nanos::new(10), &mut outbox);
-        assert_eq!(outbox.packets().len(), 5);
-        assert!(outbox.spent().is_empty(), "nothing is dropped");
-        for (entry, bytes) in outbox.packets().iter().zip(hostile) {
-            assert_eq!(entry.packet().bytes(), bytes);
-            assert!(!entry.packet().is_modified());
-            assert_eq!(entry.packet().layout(), None);
-        }
-        assert_eq!(health(&engine), Health { unparsed_passed: 4, ..Health::default() });
-    }
-
-    #[test]
-    fn a_pass_only_packet_passes_at_once_and_is_counted_as_a_buffer_bypass() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        let mut last_spare = Packet::from_bytes(&UDP_V4, meta(10));
-        last_spare.mark_pass_only();
-        engine.ingest(last_spare, Nanos::new(10));
-
-        // One that does not parse either is still counted once.
-        let mut garbage = Packet::from_bytes(&[0xFF; 8], meta(10));
-        garbage.mark_pass_only();
-        engine.ingest(garbage, Nanos::new(10));
-
-        assert_eq!(engine.next_deadline(), Some(Nanos::new(10)));
-        engine.poll(Nanos::new(10), &mut outbox);
-        assert_eq!(first_bytes(&outbox), [0x45, 0xFF]);
-        assert!(outbox.spent().is_empty());
-        assert_eq!(outbox.packets()[0].packet().layout(), None, "it is not even parsed");
-        assert_eq!(health(&engine), Health { buffer_bypass: 2, ..Health::default() });
-    }
-
-    #[test]
-    fn the_pass_only_mark_does_not_survive_the_engine() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        let mut packet = Packet::from_bytes(&UDP_V4, meta(10));
-        packet.mark_pass_only();
-        engine.ingest(packet, Nanos::new(10));
-        engine.poll(Nanos::new(10), &mut outbox);
-
-        // The host reuses the buffer for the next capture and does not
-        // mark it. The engine must treat it as any other packet.
-        let reused = outbox.drain_packets().next().unwrap().into_packet();
-        engine.ingest(reused, Nanos::new(20));
-        engine.poll(Nanos::new(20), &mut outbox);
-        assert!(outbox.packets()[0].packet().layout().is_some());
-        assert_eq!(health(&engine), Health { buffer_bypass: 1, ..Health::default() });
-    }
-
-    #[test]
-    fn the_health_counters_saturate() {
-        let mut engine = engine();
-        engine.health.unparsed_passed = u64::MAX;
-        engine.health.buffer_bypass = u64::MAX;
-        ingest(&mut engine, 1, 0);
-        let mut marked = Packet::from_bytes(&[1], meta(0));
-        marked.mark_pass_only();
-        engine.ingest(marked, Nanos::ZERO);
-        assert_eq!(health(&engine).unparsed_passed, u64::MAX);
-        assert_eq!(health(&engine).buffer_bypass, u64::MAX);
-    }
-
-    #[test]
-    fn a_rule_does_not_impair_yet() {
-        // The engine of this change keeps rules and matches none: the rule
-        // table and the modules arrive with the next ones. Until then even
-        // a rule that would drop everything changes no packet.
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        let blackhole = Rule { chain: vec![ModuleSettings::Blackhole], ..rule(1) };
-        assert!(engine.apply(Command::RuleAdd(blackhole), Nanos::ZERO).is_ok());
-
-        ingest(&mut engine, 1, 10);
-        engine.poll(Nanos::new(10), &mut outbox);
-        assert_eq!(first_bytes(&outbox), [1]);
-        assert!(outbox.spent().is_empty());
-    }
-
-    #[test]
-    fn the_sequence_number_skips_zero_when_it_wraps() {
-        let mut engine = engine();
-        let mut outbox = Outbox::new();
-        engine.next_seq = u64::MAX;
-        ingest(&mut engine, 1, 0);
-        ingest(&mut engine, 2, 0);
-        ingest(&mut engine, 3, 0);
-
-        engine.poll(Nanos::ZERO, &mut outbox);
-        let numbers: Vec<u64> = outbox.packets().iter().map(|e| e.packet().seq()).collect();
-        assert_eq!(numbers, [u64::MAX, 1, 2], "zero marks a packet that was never ingested");
-    }
-
-    #[test]
-    fn the_default_settings_are_the_specified_ones() {
-        let cfg = EngineConfig::default();
-        assert_eq!(cfg.classify_grace, Nanos::from_millis(5));
-        assert_eq!(cfg.held_cap_bytes, 268_435_456);
-        assert_eq!(cfg.overload, OverloadPolicy::Bypass);
-        assert_eq!(cfg.overload_lag, Nanos::from_millis(20));
-    }
-
-    #[test]
-    fn debug_output_leaves_out_the_hash_key() {
-        let cfg = EngineConfig { hash_key: [0xAB; 16], ..EngineConfig::default() };
-        let text = format!("{cfg:?}");
-        assert!(text.contains("classify_grace"), "{text}");
-        assert!(!text.contains("hash_key") && !text.contains("171"), "{text}");
+/// Shows the engine's state in numbers, and nothing of a packet or a
+/// stream.
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("cfg", &self.cfg)
+            .field("now", &self.now)
+            .field("generation", &self.generation)
+            .field("rules", &self.table.len())
+            .field("due", &self.due.len())
+            .field("held", &self.held.len())
+            .field("held_bytes", &self.held_bytes)
+            .field("spent", &self.spent.len())
+            .field("paused", &self.paused)
+            .field("behind", &self.behind)
+            .field("health", &self.health)
+            .finish_non_exhaustive()
     }
 }

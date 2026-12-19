@@ -434,8 +434,9 @@ impl Packet {
     /// [`Verdict::Replace`](crate::Verdict::Replace) are forged by
     /// definition, marked or not.
     // TODO(interface-questions Q4): when the engine lends a module a spare
-    // from its reserve (M2), it removes both marks first. A reused buffer
-    // may still carry "forged" or "modified" from the packet it last held.
+    // from its reserve (M2), it calls `Packet::recycle` first. A reused
+    // buffer may still carry "forged" or "modified" from the packet it
+    // last held.
     pub fn mark_forged(&mut self) {
         self.forged = true;
     }
@@ -475,9 +476,21 @@ impl Packet {
 
     /// What parsing found, if the engine has classified the packet and it
     /// parsed.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the rule table, from task M1-02 on"))]
     pub(crate) fn layout(&self) -> Option<&Layout> {
         self.layout.as_ref()
+    }
+
+    /// Makes a spent buffer a clean spare for the engine's reserve: no
+    /// sequence number, no mark and no layout, so nothing of the packet it
+    /// last held carries over. The bytes and metadata stay until the
+    /// module that borrows it writes its own.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the engine's reserve, from M2 on"))]
+    pub(crate) fn recycle(&mut self) {
+        self.seq = 0;
+        self.modified = false;
+        self.forged = false;
+        self.pass_only = false;
+        self.layout = None;
     }
 
     /// Makes the packet a newly captured one for the engine: stamps the
@@ -767,6 +780,23 @@ mod tests {
         let _ = packet.bytes_mut();
         packet.stamp(9);
         assert!(packet.take_pass_only());
+    }
+
+    #[test]
+    fn recycling_leaves_no_number_mark_or_layout() {
+        let mut packet = Packet::from_bytes(&UDP_V4, meta());
+        assert!(packet.classify());
+        packet.stamp(12);
+        assert!(packet.classify());
+        let _ = packet.bytes_mut();
+        packet.mark_forged();
+        packet.mark_pass_only();
+
+        packet.recycle();
+        assert_eq!(packet.seq(), 0);
+        assert!(!packet.is_modified() && !packet.is_forged());
+        assert!(!packet.take_pass_only());
+        assert_eq!(packet.layout(), None, "a stale layout must never describe new bytes");
     }
 
     #[test]

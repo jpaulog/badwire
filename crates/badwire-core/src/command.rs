@@ -23,15 +23,17 @@ use crate::{Rule, RuleId};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// `rule.add`: add one rule. It is checked with the rules the engine
-    /// has, in descending priority, from the next packet on. The engine of
-    /// this change keeps the rule and does not match packets against it
-    /// yet.
+    /// has, in descending priority, from the next packet on. A packet that
+    /// is already in a chain stays on the chain it started on.
     ///
     /// Refused with [`EngineError::DuplicateRule`] if the engine has a
     /// rule with the same [identity](Rule::id).
     RuleAdd(Rule),
     /// `rule.remove`: remove one rule. Its held packets are released at
-    /// once, in order, straight to the wire (specification, section 10).
+    /// once, in capture order, without running the rest of the chain
+    /// (specification, section 10). They leave through the next
+    /// [`Engine::poll`](crate::Engine::poll), which the host calls, and
+    /// whose packets it sends, right after the command.
     ///
     /// Refused with [`EngineError::UnknownRule`] if the engine has no rule
     /// with this identity.
@@ -41,14 +43,23 @@ pub enum Command {
     /// [`Command::ReleaseHeld`]. Rules and their state are kept. A rule's
     /// `ttl` keeps running, so a paused rule still expires.
     ///
+    /// The released packets leave through the next
+    /// [`Engine::poll`](crate::Engine::poll): the host polls and sends
+    /// them right after the command.
+    ///
     /// The host sends this before the system suspends, so that no packet
     /// is held across sleep, and [`Command::Resume`] on wake unless the
-    /// user had paused (specification, section 10).
+    /// user had paused (specification, section 10). It polls and sends the
+    /// released packets before it lets the system sleep.
     Pause,
     /// `engine.resume`: impair again after [`Command::Pause`].
     Resume,
-    /// Release every held packet at once, in order, straight to the wire,
-    /// and keep rules and their state. [`Command::Pause`] includes it.
+    /// Release every held packet at once, in capture order, without
+    /// running the rest of its chain, and keep rules and their state.
+    /// [`Command::Pause`] includes it. The released packets leave through
+    /// the next [`Engine::poll`](crate::Engine::poll): the host polls and
+    /// sends them right after the command, and before it lets the system
+    /// sleep when it sends this on suspend.
     ///
     /// The rules stay on, so the next packet can be held again. Before
     /// the system suspends the host therefore sends `Pause`, not this
@@ -57,10 +68,15 @@ pub enum Command {
     /// `engine.stop_all`, `badwire stop`: remove every rule and let go of
     /// every held packet (specification, sections 3 and 7).
     StopAll {
-        /// `false` releases held packets at once, in order. `true` drops
-        /// them instead, as `--discard` asks, and their buffers come back
-        /// as spent packets. A packet that has already left its chain and
-        /// only waits for the next poll is sent in either case.
+        /// `false` releases held packets at once, in capture order. `true`
+        /// drops them instead, as `--discard` asks, and their buffers come
+        /// back as spent packets. A packet that has already left its chain
+        /// and only waits for the next poll is sent in either case.
+        ///
+        /// Both leave through the next
+        /// [`Engine::poll`](crate::Engine::poll): the host polls, and sends
+        /// what it is given, right after the command, and before it lets
+        /// the system sleep when it sends this on suspend.
         discard: bool,
     },
     /// `rule.transaction`: several changes as one. All of them are
@@ -71,6 +87,11 @@ pub enum Command {
     /// it in the batch leave them: a batch may remove a rule and add one
     /// with the same identity, and it is refused if it adds one identity
     /// twice.
+    ///
+    /// When several commands of a batch end the same held packet, the
+    /// first of them decides whether it is released or discarded. Every
+    /// packet a batch lets go of leaves in one capture order, through the
+    /// next [`Engine::poll`](crate::Engine::poll).
     ///
     /// The engine refuses a nested batch without descending into it. The
     /// value itself can still be nested to any depth, and dropping,

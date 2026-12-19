@@ -9,10 +9,12 @@
 //! The crate is `no_std` and uses only `alloc`, so it cannot reach a clock,
 //! a thread, a socket or a file even by accident.
 //!
-//! What is here are the engine's interfaces as M1 freezes them, and an
-//! engine that keeps the rules it is given and passes every packet
-//! through. The rule table, the scheduler, the PRNG streams and the modules
-//! are built behind these interfaces by the next tasks of M1.
+//! What is here are the engine's interfaces as M1 freezes them, and the
+//! engine core behind them: the rule table, the chain, the scheduler of
+//! held packets, the ChaCha8 stream of each module, the held-packet cap,
+//! the overload rule and the statistics. The modules `delay`, `loss` and
+//! `blackhole` are the next task of M1; until then each entry of a chain
+//! runs a module that passes every packet.
 //!
 //! - [`Nanos`] is time on the engine clock.
 //! - [`Packet`] is one IP packet in a pooled buffer, with its
@@ -41,6 +43,10 @@
 extern crate alloc;
 
 /// The IP version of a packet, for [`Predicate::ip_version`].
+///
+/// The type is `badwire-packet`'s, re-exported, so it is part of this
+/// crate's interface as much as a type defined here: a change to it in
+/// `badwire-packet` changes `badwire-core`'s interface.
 pub use badwire_packet::IpVersion;
 
 mod command;

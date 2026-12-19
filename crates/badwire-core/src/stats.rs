@@ -12,10 +12,14 @@
 //! so only the engine can keep these counters exact. A module reports
 //! through [`Module::stats`](crate::Module::stats) what the engine cannot
 //! see, and nothing else.
+//!
+//! The engine ignores every field of a module's report that it counts
+//! itself. In M1 that is every field of [`ModuleStats`], so a snapshot
+//! takes nothing from [`Module::stats`](crate::Module::stats).
 
 use alloc::vec::Vec;
 
-use crate::RuleId;
+use crate::{Direction, RuleId};
 
 /// A count of packets and of their bytes. The bytes are the lengths of the
 /// packets as they were when they were counted.
@@ -25,6 +29,15 @@ pub struct Count {
     pub packets: u64,
     /// How many bytes those packets had together.
     pub bytes: u64,
+}
+
+impl Count {
+    /// Counts one more packet of `len` bytes. Both counts saturate and
+    /// never wrap.
+    pub(crate) fn add_packet(&mut self, len: usize) {
+        self.packets = self.packets.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    }
 }
 
 /// What a chain, or one module of it, did with the packets of one
@@ -42,18 +55,22 @@ pub struct Count {
 /// held now, taken over both directions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
-    /// For a rule: the packets it claimed. For a module: the packets that
-    /// reached it.
+    /// For a rule: the packets it claimed, including those that bypassed
+    /// or were dropped ahead of its chain because the engine was behind.
+    /// For a module: the packets that reached it.
     pub matched: Count,
     /// For a rule: its packets that left the chain for the wire, at the
-    /// end of the chain or released by the engine when a hold ended early.
+    /// end of the chain or released by the engine when a hold ended early,
+    /// and those that bypassed the chain, unmodified, because the engine
+    /// was behind (specification, section 10, "Engine falls behind").
     /// For a module: the packets it let go on, at once or after holding
     /// them.
     pub passed: Count,
-    /// For a rule: its packets that were not sent. For a module: the
-    /// packets it dropped, and the ones the engine dropped while the
-    /// module held or wanted to hold them, at the memory cap or because
-    /// held packets were discarded.
+    /// For a rule: its packets that were not sent, including those dropped
+    /// ahead of its chain because the engine was behind and the policy is
+    /// `overload: drop`. For a module: the packets it dropped, and the
+    /// ones the engine dropped while the module held or wanted to hold
+    /// them, at the memory cap or because held packets were discarded.
     pub dropped: Count,
     /// For a module: the packets the engine held or queued for it. For a
     /// rule: the sum over its modules, so a packet held by two modules
@@ -66,8 +83,9 @@ pub struct Counters {
 ///
 /// The same type serves in three places: in a [`Stats`] snapshot, for each
 /// module of each rule; in [`Ctx::stats`](crate::Ctx::stats), where a
-/// module reads its own; and as what
-/// [`Module::stats`](crate::Module::stats) returns.
+/// module reads its own, as the engine counted them; and as what
+/// [`Module::stats`](crate::Module::stats) returns, of which the engine
+/// ignores every field it counts itself: in M1, all of them.
 ///
 /// `up` counts the packets captured as outbound and `down` those captured
 /// as inbound. A loopback packet is captured once, as outbound, so until
@@ -90,6 +108,16 @@ pub struct ModuleStats {
     pub held_packets: u64,
 }
 
+impl ModuleStats {
+    /// The counters of the direction a packet was captured in.
+    pub(crate) fn counters_mut(&mut self, direction: Direction) -> &mut Counters {
+        match direction {
+            Direction::Outbound => &mut self.up,
+            Direction::Inbound => &mut self.down,
+        }
+    }
+}
+
 /// The counters of one rule in a [`Stats`] snapshot. The counters of the
 /// modules of its chain are read with [`Stats::modules`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -109,17 +137,23 @@ pub struct RuleStats {
 /// packets, and any value above zero is worth a warning: it means packets
 /// went past the rules, or were lost, for a reason no rule asked for.
 ///
-/// The fields are public and the type has a [`Default`], as for
-/// [`Counters`]; `unclassified_passed` and `script_errors` join it later.
+/// The fields are public and the type has a [`Default`], so a counter
+/// added later (`unclassified_passed`, `script_errors`) breaks no caller
+/// that builds the value with `..Default::default()`.
 /// `oversize_dropped`, `send_refused` and `tap_dropped` are counted by the
 /// backend and the host, not by the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Health {
-    /// Packets that bypassed their chain, unmodified, because the engine
-    /// was behind (specification, section 10, "Engine falls behind").
+    /// Packets that a rule claimed and that bypassed its chain,
+    /// unmodified, because the engine was behind (specification, section
+    /// 10, "Engine falls behind"). A packet no rule claims passes as
+    /// always and is not counted here. Each is also counted as `matched`
+    /// and `passed` for its rule, and for none of its modules.
     pub overload_bypass: u64,
-    /// Packets dropped because the engine was behind and the policy is
-    /// `overload: drop`.
+    /// Packets that a rule claimed and that were dropped ahead of its
+    /// chain because the engine was behind and the policy is
+    /// `overload: drop`. Each is also counted as `matched` and `dropped`
+    /// for its rule, and for none of its modules.
     pub overload_dropped: u64,
     /// Diverted packets that did not parse as IP and passed unmodified.
     pub unparsed_passed: u64,
@@ -214,6 +248,13 @@ impl Stats {
             None => 0,
         };
         self.modules.get(first..end).unwrap_or_default()
+    }
+
+    /// The capacities of the three lists: how many rules, chain ends and
+    /// modules the value can hold without allocating.
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> (usize, usize, usize) {
+        (self.rules.capacity(), self.chain_ends.capacity(), self.modules.capacity())
     }
 
     /// Starts a new snapshot: removes every rule and module, keeps the
@@ -347,6 +388,30 @@ mod tests {
         assert!(stats.modules(1).is_empty(), "the modules of a rule that is gone");
         assert_eq!(*stats.health(), Health::default());
         assert_eq!(buffers(&stats), before);
+    }
+
+    #[test]
+    fn a_smaller_snapshot_keeps_the_large_buffers() {
+        // Only a buffer that is cleared and reused keeps its size: one made
+        // anew for a single rule would be small.
+        let mut stats = Stats::default();
+        stats.begin(Health::default());
+        for id in 0..200 {
+            stats.push_rule(
+                RuleId(id),
+                Counters::default(),
+                Counters::default(),
+                0,
+                [module(1), module(2), module(3)],
+            );
+        }
+        let large = stats.capacities();
+        assert!(large.0 >= 200 && large.1 >= 200 && large.2 >= 600, "{large:?}");
+
+        stats.begin(Health::default());
+        stats.push_rule(RuleId(1), Counters::default(), Counters::default(), 0, [module(9)]);
+        assert_eq!(stats.rules().len(), 1);
+        assert_eq!(stats.capacities(), large);
     }
 
     #[test]

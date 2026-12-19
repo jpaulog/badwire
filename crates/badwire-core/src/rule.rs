@@ -13,7 +13,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::net::IpAddr;
 
-use crate::{Direction, IpVersion, Nanos, ParamError};
+use badwire_packet::TransportKind;
+
+use crate::packet::Layout;
+use crate::{Direction, IpVersion, Nanos, Packet, ParamError};
 
 /// The identity of a rule inside one engine.
 ///
@@ -27,6 +30,10 @@ use crate::{Direction, IpVersion, Nanos, ParamError};
 /// A host should not give the identity of a removed rule to a different
 /// rule during one run: statistics and events that name the old rule would
 /// then seem to continue.
+///
+/// The identity is also an input of the random streams of the rule's
+/// modules (see [`Rule::seed`]): a run reproduces the decisions of an
+/// earlier one only if the host gives each rule the same identity again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct RuleId(pub u64);
 
@@ -35,7 +42,8 @@ pub struct RuleId(pub u64);
 ///
 /// Every field is public and the type has a [`Default`], so a host writes
 /// only what it sets, and a field added in a later milestone breaks no
-/// caller:
+/// caller that builds the value with `..Default::default()` (or
+/// `..Rule::default()`):
 ///
 /// ```
 /// use badwire_core::{
@@ -102,10 +110,15 @@ pub struct Rule {
     pub priority: i32,
     /// A disabled rule claims no packet. The default is `true`.
     pub enabled: bool,
-    /// The rule's seed offset. The engine derives the random streams of
-    /// the rule's modules from the run seed and this value, so two runs
-    /// with the same seeds make the same decisions for the rule, whatever
-    /// other rules exist (specification, sections 2 and 6).
+    /// The rule's seed offset. The engine derives the random stream of
+    /// each of the rule's modules from the run seed, the rule's
+    /// [`id`](Rule::id), this value and the module's place in the chain.
+    /// Two runs with the same run seed, the same identity and offset for
+    /// the rule and the same packets in the same order make the same
+    /// decisions for the rule, whatever other rules exist (specification,
+    /// sections 2 and 6). The identity is part of what a seed reproduces: a
+    /// host that numbers its rules differently in a second run gets other
+    /// decisions.
     pub seed: u64,
     /// Which packets the rule claims.
     pub predicate: Predicate,
@@ -137,9 +150,19 @@ impl Default for Rule {
 /// Every field is one constraint, and `None` means "any". A packet matches
 /// when it meets every constraint that is set, so the default predicate
 /// matches every packet. The fields are public and the type has a
-/// [`Default`], as for [`Rule`]; they are also what a capture backend reads
-/// to narrow what it diverts (specification, section 3, Driver filter
-/// compilation).
+/// [`Default`], as for [`Rule`], so a field added later breaks no caller
+/// that builds the value with `..Default::default()`; they are also what a
+/// capture backend reads to narrow what it diverts (specification, section
+/// 3, Driver filter compilation).
+///
+/// # The default predicate is device-wide
+///
+/// A rule with the default predicate claims every IP packet of the machine.
+/// The specification lets that run only with `--all-traffic` (section 5,
+/// Target scopes; section 10). The engine does not check it: it takes any
+/// predicate it is given. The check belongs to whatever decodes a rule
+/// from a client, before it builds this type. Which layer that is, is open
+/// for the maintainer (interface-questions, Q34).
 ///
 /// # Local and remote
 ///
@@ -157,6 +180,11 @@ impl Default for Rule {
 /// predicate for [`Direction::Inbound`] matches no loopback packet. The
 /// engine cannot know the initiator without that table.
 ///
+/// The local and remote ends of a loopback reply are therefore swapped
+/// against its request. A predicate with `remote_ports` naming a
+/// listener's port matches the requests sent to that listener, but not its
+/// replies: in a reply that port is the local port.
+///
 /// # Packets a constraint cannot be checked on
 ///
 /// A constraint on ports matches only a packet whose TCP or UDP header was
@@ -169,7 +197,9 @@ impl Default for Rule {
 /// arrive with the target schema (M3), hostnames in M4, process selectors
 /// and target groups in M5 and `forwarded` in M8, as further fields and as
 /// types built around this one. The filter language, which also carries
-/// raw filter text, arrives in M2.
+/// raw filter text, arrives in M2. The `interface` key (section 5, Target
+/// scopes) is not here either; the specification does not say in which
+/// milestone it arrives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Predicate {
     /// The direction the packet travels: `up` is
@@ -189,6 +219,83 @@ pub struct Predicate {
     pub local_ports: Option<PortRange>,
     /// The ports of the remote end.
     pub remote_ports: Option<PortRange>,
+}
+
+impl Predicate {
+    /// Whether the packet meets every constraint that is set. A packet with
+    /// no layout, because it was not parsed or did not parse, matches
+    /// nothing, the default predicate included: it passes unmodified
+    /// (specification, section 2, Packet path).
+    ///
+    /// The cost is constant: a few comparisons and reads of the header.
+    pub(crate) fn matches(&self, packet: &Packet) -> bool {
+        let Some(layout) = packet.layout() else { return false };
+        let direction = packet.meta().direction;
+        if self.direction.is_some_and(|wanted| wanted != direction) {
+            return false;
+        }
+        if self.ip_version.is_some_and(|wanted| wanted != layout.version) {
+            return false;
+        }
+        if self.protocol.is_some_and(|wanted| wanted != layout.protocol) {
+            return false;
+        }
+        let bytes = packet.bytes();
+        let outbound = direction == Direction::Outbound;
+        if self.local_addrs.is_some() || self.remote_addrs.is_some() {
+            let Some((source, destination)) = addresses(bytes, layout.version) else {
+                return false;
+            };
+            let (local, remote) =
+                if outbound { (source, destination) } else { (destination, source) };
+            if self.local_addrs.is_some_and(|range| !range.contains(local))
+                || self.remote_addrs.is_some_and(|range| !range.contains(remote))
+            {
+                return false;
+            }
+        }
+        if self.local_ports.is_some() || self.remote_ports.is_some() {
+            let Some((source, destination)) = ports(bytes, layout) else { return false };
+            let (local, remote) =
+                if outbound { (source, destination) } else { (destination, source) };
+            if self.local_ports.is_some_and(|range| !range.contains(local))
+                || self.remote_ports.is_some_and(|range| !range.contains(remote))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The source and destination addresses of a parsed packet. `None` only if
+/// the bytes are shorter than the header the layout claims, which a parsed
+/// packet's are not.
+fn addresses(bytes: &[u8], version: IpVersion) -> Option<(IpAddr, IpAddr)> {
+    match version {
+        IpVersion::V4 => {
+            let source: [u8; 4] = bytes.get(12..16)?.try_into().ok()?;
+            let destination: [u8; 4] = bytes.get(16..20)?.try_into().ok()?;
+            Some((IpAddr::from(source), IpAddr::from(destination)))
+        }
+        IpVersion::V6 => {
+            let source: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
+            let destination: [u8; 16] = bytes.get(24..40)?.try_into().ok()?;
+            Some((IpAddr::from(source), IpAddr::from(destination)))
+        }
+    }
+}
+
+/// The source and destination ports, if a TCP or UDP header was parsed.
+fn ports(bytes: &[u8], layout: &Layout) -> Option<(u16, u16)> {
+    if !matches!(layout.transport, TransportKind::Tcp | TransportKind::Udp) {
+        return None;
+    }
+    let start = usize::try_from(layout.transport_offset).ok()?;
+    let header = bytes.get(start..start.checked_add(4)?)?;
+    let source = u16::from_be_bytes([*header.first()?, *header.get(1)?]);
+    let destination = u16::from_be_bytes([*header.get(2)?, *header.get(3)?]);
+    Some((source, destination))
 }
 
 /// A range of IP addresses of one family, both ends included. One address
@@ -233,6 +340,20 @@ impl AddrRange {
     pub fn last(&self) -> IpAddr {
         self.last
     }
+
+    /// Whether `addr` is in the range. An address of the other family is
+    /// not.
+    pub(crate) fn contains(&self, addr: IpAddr) -> bool {
+        match (self.first, self.last, addr) {
+            (IpAddr::V4(first), IpAddr::V4(last), IpAddr::V4(addr)) => {
+                first <= addr && addr <= last
+            }
+            (IpAddr::V6(first), IpAddr::V6(last), IpAddr::V6(addr)) => {
+                first <= addr && addr <= last
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A range of TCP or UDP ports, both ends included. One port is a range
@@ -264,6 +385,11 @@ impl PortRange {
     #[must_use]
     pub const fn last(&self) -> u16 {
         self.last
+    }
+
+    /// Whether `port` is in the range.
+    pub(crate) const fn contains(&self, port: u16) -> bool {
+        self.first <= port && port <= self.last
     }
 }
 
@@ -338,10 +464,11 @@ impl DelaySettings {
 /// arrive in M2, as further ways to build this type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LossSettings {
-    /// `rate`: never NaN, and from 0 to 1.
-    pub(crate) rate: f64,
+    /// `rate`: never NaN, and from 0 to 1. Private, so that every write
+    /// goes through the check that the hand-written `Eq` relies on.
+    rate: f64,
     /// `correlation`: never NaN, and from 0 to 1.
-    pub(crate) correlation: f64,
+    correlation: f64,
 }
 
 /// The fields are never NaN, so equality is reflexive.
@@ -368,6 +495,42 @@ impl LossSettings {
     /// to 1.
     pub fn with_correlation(self, correlation: f64) -> Result<Self, ParamError> {
         Ok(Self { correlation: probability(correlation)?, ..self })
+    }
+
+    /// `rate`, a fraction from 0 to 1.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the loss module, task M1-03"))]
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// `correlation`, a fraction from 0 to 1.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the loss module, task M1-03"))]
+    pub(crate) fn correlation(&self) -> f64 {
+        self.correlation
+    }
+
+    /// Changes `rate`, for a live parameter change.
+    ///
+    /// # Errors
+    ///
+    /// [`ParamError::OutOfRange`] if `rate` is not a number from 0 to 1;
+    /// the settings are then unchanged.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the loss module, task M1-03"))]
+    pub(crate) fn set_rate(&mut self, rate: f64) -> Result<(), ParamError> {
+        self.rate = probability(rate)?;
+        Ok(())
+    }
+
+    /// Changes `correlation`, for a live parameter change.
+    ///
+    /// # Errors
+    ///
+    /// [`ParamError::OutOfRange`] if `correlation` is not a number from 0
+    /// to 1; the settings are then unchanged.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the loss module, task M1-03"))]
+    pub(crate) fn set_correlation(&mut self, correlation: f64) -> Result<(), ParamError> {
+        self.correlation = probability(correlation)?;
+        Ok(())
     }
 }
 
@@ -551,6 +714,21 @@ mod tests {
                 "{correlation}"
             );
         }
+    }
+
+    #[test]
+    fn a_live_change_of_loss_settings_is_checked_too() {
+        let mut loss = LossSettings::random(0.1).unwrap();
+        assert_eq!(loss.set_rate(0.25), Ok(()));
+        assert_eq!(loss.set_correlation(0.5), Ok(()));
+        assert_eq!((loss.rate(), loss.correlation()), (0.25, 0.5));
+        for bad in [f64::NAN, -0.1, 1.5, f64::INFINITY] {
+            assert_eq!(loss.set_rate(bad), Err(ParamError::OutOfRange));
+            assert_eq!(loss.set_correlation(bad), Err(ParamError::OutOfRange));
+        }
+        assert_eq!((loss.rate(), loss.correlation()), (0.25, 0.5), "a refused change keeps them");
+        assert_eq!(loss.set_rate(-0.0), Ok(()));
+        assert_eq!(loss.rate().to_bits(), 0);
     }
 
     #[test]

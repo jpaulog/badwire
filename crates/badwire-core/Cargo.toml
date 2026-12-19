@@ -17,3 +17,10 @@ badwire-packet = { path = "../badwire-packet" }
 # `Verdict::Emit` and `Verdict::Replace` carry up to two packets inline
 # (specification, section 13).
 smallvec = { version = "1.16.6", default-features = false }
+# The ChaCha8 generator behind every module's random stream (specification,
+# section 2). `no_std`; only its `rng` part is used, not the stream cipher.
+chacha20 = { version = "0.10.2", default-features = false, features = ["rng"] }
+
+[dev-dependencies]
+# Property tests of the engine (specification, section 12, Tier 1).
+proptest = { version = "1", default-features = false, features = ["std"] }

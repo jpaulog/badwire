@@ -6,9 +6,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use chacha20::ChaCha8Rng;
+use chacha20::rand_core::{Rng, SeedableRng};
 use smallvec::SmallVec;
 
-use crate::{ModuleStats, Nanos, Packet};
+use crate::{ModuleStats, Nanos, Packet, RuleId};
 
 /// One impairment in a rule's chain: `delay`, `loss`, `bandwidth` and the
 /// rest of the specification's section 4.
@@ -57,9 +59,13 @@ pub trait Module: Send {
     /// other field at its default. The engine counts `matched`, `passed`,
     /// `dropped`, `held` and `held_packets` for every module from the
     /// verdicts, so no module counts those, and the modules of M1 have
-    /// nothing to add: they return [`ModuleStats::default`]. In a snapshot
-    /// the engine adds what this returns to its own counts, field by
-    /// field.
+    /// nothing to add: they return [`ModuleStats::default`].
+    ///
+    /// The engine ignores every field of what this returns that it counts
+    /// itself. In M1 that is every field of [`ModuleStats`], so a snapshot
+    /// takes nothing from this method, and the engine does not call it. A
+    /// counter that only a module can keep, added in a later milestone, is
+    /// the first field a snapshot takes from here.
     fn stats(&self) -> ModuleStats;
 }
 
@@ -104,9 +110,10 @@ pub enum Verdict {
 /// pending deadline, its per-scope state, its queue and a spare buffer.
 ///
 /// Inside an engine these parts are not kept in one place. The stream
-/// belongs to the module instance: every module of every rule has one of
-/// its own, derived from the run seed and the rule's seed offset
-/// (specification, sections 2 and 4), whatever the module's `scope`. The
+/// belongs to the module instance: every module of every rule has a ChaCha8
+/// stream of its own, derived from the run seed, the rule's identity and
+/// seed offset, and the module's place in the chain (specification,
+/// sections 2 and 4), whatever the module's `scope`. The
 /// counters and the state belong to the scope instance the packet is in,
 /// which in M1 is always the rule. A context borrows each part from where
 /// it is kept, and a module sees only the context. It cannot reach the
@@ -153,30 +160,65 @@ impl fmt::Debug for ModuleEnv {
     }
 }
 
-/// One PRNG stream.
+/// One PRNG stream: ChaCha8 (specification, section 2).
 ///
-/// This generator is a stand-in (SplitMix64), so that the way a module
-/// reads random numbers can be fixed and tested before the generator
-/// exists. No value it produces is part of any interface or test.
-// TODO(interface-questions Q36): the specified generator is ChaCha8, with
-// one stream for each pair of rule and module instance, derived from the
-// run seed and the rule's seed offset (specification, section 2). It
-// replaces this one in task M1-02, behind the same two functions.
-struct Stream {
-    state: u64,
+/// A ChaCha8 generator has a 256-bit key and a 64-bit stream number. The
+/// engine gives every module instance a pair of its own (decision Q36):
+///
+/// - the key is four little-endian 64-bit words: the run seed, the rule's
+///   identity, the rule's seed offset, and a tag that tells the engine's
+///   streams from those of [`ModuleEnv`];
+/// - the stream number is the module's place in the rule's chain, from 0.
+///
+/// The mapping is one to one, so two module instances that differ in any
+/// of the four values draw from different ChaCha8 streams, and nothing a
+/// stream depends on changes when another rule is added or removed. A rule
+/// removed and added again under the same identity starts its streams
+/// again.
+///
+/// The numbers a seed gives are part of what a run reproduces: a change to
+/// this derivation changes every golden trace.
+pub(crate) struct Stream {
+    rng: ChaCha8Rng,
 }
 
+/// The tag in the last key word of a stream the engine derives for a module
+/// instance: "badwire" and a version byte, so that a later derivation can
+/// differ.
+const ENGINE_STREAM_TAG: u64 = u64::from_le_bytes(*b"badwire\x01");
+
+/// The tag of a stream made by [`ModuleEnv::new`] for a module's own tests.
+const TEST_STREAM_TAG: u64 = u64::from_le_bytes(*b"modenv\x00\x01");
+
 impl Stream {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
+    /// The ChaCha8 generator with this key, at the start of this stream.
+    fn from_words(words: [u64; 4], stream: u64) -> Self {
+        let mut key = [0_u8; 32];
+        for (chunk, word) in key.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        let mut rng = ChaCha8Rng::from_seed(key);
+        rng.set_stream(stream);
+        Self { rng }
     }
 
+    /// The stream of a [`ModuleEnv`] made with this seed.
+    fn new(seed: u64) -> Self {
+        Self::from_words([seed, 0, 0, TEST_STREAM_TAG], 0)
+    }
+
+    /// The stream of the module at place `place` of the chain of rule
+    /// `rule`, whose seed offset is `offset`, in a run with seed `run`.
+    pub(crate) fn for_module(run: u64, rule: RuleId, offset: u64, place: usize) -> Self {
+        // A chain longer than 2^64 modules cannot exist; the conversion
+        // only keeps the arithmetic total.
+        let place = u64::try_from(place).unwrap_or(u64::MAX);
+        Self::from_words([run, rule.0, offset, ENGINE_STREAM_TAG], place)
+    }
+
+    /// The next 64 bits of the stream.
     fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut mixed = self.state;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        mixed ^ (mixed >> 31)
+        self.rng.next_u64()
     }
 }
 
@@ -216,7 +258,14 @@ impl<'a> Ctx<'a> {
     /// This is how a module's own tests make one.
     #[must_use]
     pub fn new(now: Nanos, env: &'a mut ModuleEnv) -> Self {
-        Self { now, wake_at: None, stream: &mut env.stream, stats: &env.stats }
+        Self::from_parts(now, &mut env.stream, &env.stats)
+    }
+
+    /// A context for a call made at `now`, from parts the engine keeps in
+    /// different places: the stream of the module instance and the
+    /// counters of the scope instance (decision Q43).
+    pub(crate) fn from_parts(now: Nanos, stream: &'a mut Stream, stats: &'a ModuleStats) -> Self {
+        Self { now, wake_at: None, stream, stats }
     }
 
     /// The current time on the engine clock.
@@ -317,10 +366,12 @@ impl core::error::Error for ParamError {}
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaCha8Rng;
+    use chacha20::rand_core::{Rng, SeedableRng};
     use smallvec::smallvec;
 
-    use super::{Ctx, Module, ModuleEnv, ModuleStats, ParamError, Value, Verdict};
-    use crate::{Count, Counters, Nanos, Packet, PacketMeta};
+    use super::{Ctx, Module, ModuleEnv, ModuleStats, ParamError, Stream, Value, Verdict};
+    use crate::{Count, Counters, Nanos, Packet, PacketMeta, RuleId};
 
     /// A module that queues every packet and asks to be woken after a fixed
     /// time, to show that the drafted trait can be implemented and used as
@@ -456,6 +507,60 @@ mod tests {
         in_parts.extend(draw(&mut env, 1));
         in_parts.extend(draw(&mut env, 3));
         assert_eq!(in_parts, whole);
+    }
+
+    /// The first `count` numbers of the engine's stream for one module
+    /// instance.
+    fn module_stream(run: u64, rule: u64, offset: u64, place: usize, count: usize) -> Vec<u64> {
+        let mut stream = Stream::for_module(run, RuleId(rule), offset, place);
+        let stats = ModuleStats::default();
+        let mut ctx = Ctx::from_parts(Nanos::ZERO, &mut stream, &stats);
+        (0..count).map(|_| ctx.random_u64()).collect()
+    }
+
+    #[test]
+    fn a_module_stream_is_chacha8_keyed_by_seed_rule_offset_and_place() {
+        // The key layout, spelled out: four little-endian words, and the
+        // place in the chain as the stream number.
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&7_u64.to_le_bytes());
+        key[8..16].copy_from_slice(&11_u64.to_le_bytes());
+        key[16..24].copy_from_slice(&13_u64.to_le_bytes());
+        key[24..].copy_from_slice(b"badwire\x01");
+        let mut reference = ChaCha8Rng::from_seed(key);
+        reference.set_stream(2);
+        let expected: Vec<u64> = (0..40).map(|_| reference.next_u64()).collect();
+        assert_eq!(module_stream(7, 11, 13, 2, 40), expected);
+    }
+
+    #[test]
+    fn the_derivation_of_a_module_stream_is_pinned() {
+        // Golden traces and every recorded run depend on these numbers. A
+        // change here is a change of every seed's meaning.
+        assert_eq!(module_stream(0, 0, 0, 0, 2), PINNED_ZERO);
+        assert_eq!(module_stream(42, 7, 3, 1, 2), PINNED_OTHER);
+    }
+
+    const PINNED_ZERO: [u64; 2] = [6_215_525_546_581_261_756, 18_039_084_482_759_894_709];
+    const PINNED_OTHER: [u64; 2] = [11_140_540_324_120_355_838, 6_624_532_157_163_293_492];
+
+    #[test]
+    fn every_input_of_the_derivation_changes_the_stream() {
+        let base = module_stream(1, 2, 3, 4, 8);
+        assert_eq!(base, module_stream(1, 2, 3, 4, 8), "the same inputs, the same stream");
+        for other in [
+            module_stream(9, 2, 3, 4, 8),
+            module_stream(1, 9, 3, 4, 8),
+            module_stream(1, 2, 9, 4, 8),
+            module_stream(1, 2, 3, 9, 8),
+            // The words are not interchangeable: swapping the identity and
+            // the seed offset gives another stream.
+            module_stream(1, 3, 2, 4, 8),
+        ] {
+            assert_ne!(base, other);
+        }
+        // The engine's streams are not those a module test makes.
+        assert_ne!(module_stream(5, 0, 0, 0, 8), draw(&mut ModuleEnv::new(5), 8));
     }
 
     #[test]

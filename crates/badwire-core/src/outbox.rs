@@ -131,7 +131,6 @@ impl Outbox {
     }
 
     /// Hands back a packet the engine no longer needs.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from M1 on, when the engine can drop"))]
     pub(crate) fn push_spent(&mut self, mut packet: Packet) {
         let _ = packet.take_pass_only();
         self.spent.push(OutPacket { packet });
