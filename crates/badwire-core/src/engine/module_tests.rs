@@ -458,7 +458,7 @@ fn the_real_modules_do_not_grow_the_packet_path_once_warm() {
     // 80, one packet in eight to port 80. Buffers are reused as a host
     // reuses them. The engine's containers keep their capacity and their
     // buffers' addresses over 100,000 packets after a warm-up.
-    let mut rig = rig_with(vec![delay(1_000_000), loss(0.25, 0.5)], 9);
+    let mut rig = rig_with(vec![delay(1_000_000), loss(0.25, 0.0)], 9);
     let blackhole =
         Rule { predicate: port(80), chain: vec![ModuleSettings::Blackhole], ..rule(2, 1) };
     assert!(rig.apply(Command::RuleAdd(blackhole), 0).is_ok());
@@ -482,9 +482,11 @@ fn the_real_modules_do_not_grow_the_packet_path_once_warm() {
     run(&mut rig, 20_000, 100_000);
     assert_eq!(rig.engine.footprint(), warm, "no container of the packet path grew or moved");
     // The blackhole's rule has the higher priority, so it is checked, and
-    // listed, first.
+    // listed, first. Of the 120,000 packets, 105,000 go to port 53 and
+    // 15,000 to port 80; `loss` at 25% then drops about 26,000, far above
+    // the bound below, which only says that it ran.
     let stats = rig.stats();
     assert!(stats.rules()[0].up.dropped.packets > 10_000, "the blackhole dropped packets");
     assert!(stats.rules()[1].up.held.packets > 100_000, "the delay held packets");
-    assert!(stats.modules(1)[1].up.dropped.packets > 1_000, "the loss dropped packets");
+    assert!(stats.modules(1)[1].up.dropped.packets > 10_000, "the loss dropped packets");
 }
