@@ -102,7 +102,10 @@ pub enum Command {
 }
 
 /// The result of a [`Command`] that was applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The type is not `Copy`, so that a variant that carries more than a
+/// number can join it later without breaking a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     /// The command was applied.
     Done {
@@ -132,7 +135,11 @@ pub enum Reply {
 ///
 /// An error for a parameter path that does not exist arrives with the
 /// command that raises it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The type is not `Copy`, so that an error that carries more than a
+/// number, a parameter path for example, can join it later without
+/// breaking a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineError {
     /// A [`Command::Batch`] contained another batch.
