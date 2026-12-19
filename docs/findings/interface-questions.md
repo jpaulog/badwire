@@ -1003,7 +1003,7 @@ The decisions add no dependency. `Verdict::Replace` uses `smallvec`, which the f
 
 ## Questions from M1's interface freeze (task M1-01)
 
-Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met twelve places where the spec is silent or where a decision could not be applied as written. None is decided here. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
+Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met twelve places where the spec is silent or where a decision could not be applied as written. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Each now ends with a decision, taken on 19 December 2026 by Claude in the way the maintainer asked for the questions above, so that the engine work can go on; like those, they take effect when the maintainer approves the pull request, and until then they are proposals the code is built on. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
 
 Everything in this section is an interface change under `AGENTS.md` ("Needs human review"). Q40 and Q41 touch §10.
 
@@ -1037,7 +1037,7 @@ Everything in this section is an interface change under `AGENTS.md` ("Needs huma
 
 **What the code does.** As proposed. §2 (Commands) says so.
 
-**Decision: open.**
+**Decision: as proposed.**
 
 ### Q33. In what order are rules of equal priority checked?
 
@@ -1051,7 +1051,7 @@ Everything in this section is an interface change under `AGENTS.md` ("Needs huma
 
 **What the code does.** As proposed. The engine keeps its rules in checking order, and `Stats::rules` lists them in it. §5 gains the sentence.
 
-**Decision: open.**
+**Decision: as proposed.**
 
 ### Q34. How much of a target does the minimal predicate hold?
 
@@ -1073,7 +1073,7 @@ The predicate is read from outside the crate through its public fields and the `
 
 **What the code does.** As proposed. A predicate whose constraints contradict each other, an IPv4 range with `ip_version: V6` for example, is valid and matches nothing.
 
-**Decision: open.**
+**Decision: as proposed.** The loopback difference from §5 stays until the flow table arrives (M4), and the user documentation of M1 says so.
 
 ### Q35. Where are the input limits on rules enforced?
 
@@ -1085,7 +1085,7 @@ The predicate is read from outside the crate through its public fields and the `
 
 **What the code does.** The engine has no limit. A `Rule` value is always valid, because the types of its fields refuse what they cannot hold, so `rule.add` is refused only for its identity. The cost is stated: a batch is validated in time proportional to the rules plus the commands, times a logarithm, and one `rule.remove` walks the rule table.
 
-**Decision: open.**
+**Decision: as proposed.** The engine stays free of limits; the host bounds what it decodes.
 
 ### Q36. How does a module read random numbers?
 
@@ -1101,7 +1101,7 @@ The predicate is read from outside the crate through its public fields and the `
 - The generator in this task is a stand-in (SplitMix64) behind two private functions, marked with a `TODO`. M1-02 adds the ChaCha8 crate, as its prompt says. No test pins a value the stand-in produces.
 - Whether a rule's identity enters the derivation. §2 says "derived from the run seed"; the prompt of M1-02 says "from the run seed and the rule's seed offset". If only those two and the module's place in the chain enter, two rules with seed offset 0 and equal chains draw identical streams, and their losses fall on the same packet numbers. Proposed: the identity enters too. It is stable, because the host chooses it (Q32).
 
-**Decision: open.**
+**Decision: as proposed, and a rule's identity enters the derivation.** A stream is derived from the run seed, the rule's identity, the rule's seed offset and the module's place in the chain, so two rules with equal chains and seed offsets draw different streams, and a rule that is removed and added again under the same identity starts its streams again. Task M1-02 builds it on ChaCha8 and removes the stand-in.
 
 ### Q37. Who counts: the engine or each module?
 
@@ -1125,7 +1125,7 @@ The meaning of each counter is in the documentation of `Counters`, and §8 gains
 
 **What the code does.** The types, and `Ctx::stats`. The engine of this task matches nothing, so every rule and module counter is zero. `ModuleStats` and `RuleStats` are `Clone` and not `Copy`, so that the histograms of §8 can join them later; `Count`, `Counters` and `Health` are `Copy`.
 
-**Decision: open.**
+**Decision: as proposed.** A packet that bypasses its chain because the engine is behind is not matched against the rules at all: the bypass comes before matching, which is the cheapest path when the engine is late, and only `overload_bypass` counts it.
 
 ### Q38. Two counters §8 requires and does not name
 
@@ -1135,7 +1135,7 @@ The meaning of each counter is in the documentation of `Counters`, and §8 gains
 
 **What the code does.** `Health` has the two fields, with `overload_bypass`, `unparsed_passed` and `buffer_bypass`. §8 gains the two names. `held_packets` is a field of `RuleStats` and of `ModuleStats`; §8 names it as a gauge. No gauge shows the bytes held against the cap: §8 names none, and it can be added.
 
-**Decision: open.**
+**Decision: as proposed.**
 
 ### Q39. Q6 asks `badwire-packet` to make its layout public
 
@@ -1147,7 +1147,7 @@ The meaning of each counter is in the documentation of `Counters`, and §8 gains
 
 **What the code does.** `badwire-core` depends on `badwire-packet`. `Engine::ingest` parses each packet once with `IpPacket::parse` and stores a private summary in `Packet`: IP version, protocol, transport kind, fragmentation, and the offsets of the transport header and of the payload. Nothing outside the crate can read it, so replacing it in M2 breaks no caller. `set_bytes`, `set_len` and the next `ingest` forget it. A packet that does not parse passes unmodified and `unparsed_passed` counts it. The engine parses every packet it is given, also when it has no rule; with no rule a backend diverts nothing.
 
-**Decision: open.**
+**Decision: as proposed.**
 
 ### Q40. Who removes the "pass only" mark, and which counter counts such a packet?
 
@@ -1161,7 +1161,7 @@ This is a §10 matter.
 
 **What the code does.** As proposed: `Packet::mark_pass_only` is public and nothing public reads or clears the mark. §3 gains the sentences. One path is left to the host: if it marks a packet and never ingests it, after a failed receive or at shutdown for example, the mark stays on the buffer, and the next packet in it bypasses the rules and is counted. That errs on the side of passing traffic. The capture loop of M1 must ingest every packet it marks, or drop the buffer.
 
-**Decision: open.**
+**Decision: as proposed.** This touches §10.
 
 ### Q41. Where do the engine's exemption list and `--allow-protected` go?
 
@@ -1175,7 +1175,7 @@ This is a §10 matter.
 
 **What the code does.** Nothing but a `TODO(interface-questions Q41)` on `EngineConfig` and on `Rule`. The engine of this task impairs no packet. **Until the list exists, the engine has no second line of defence for the protected ports**, so no host may run rules from task M1-02 or M1-03 on live traffic before it does.
 
-**Decision: open.**
+**Decision: as proposed, and the warning is binding: tasks M1-02 and M1-03 run rules only on the virtual clock and against `SimBackend`, and no host runs them on live traffic before the exemption list exists.** This touches §10.
 
 ### Q42. What range has `correlation`, and can settings be read back?
 
@@ -1190,7 +1190,7 @@ This is a §10 matter.
 
 **What the code does.** As proposed. `LossSettings` is `Eq`, which a NaN would make unsound; the type cannot hold one. A negative zero is stored as zero.
 
-**Decision: open.**
+**Decision: as proposed.**
 
 ### Q43. How does a chain entry become a module, and how is the engine tested before the modules exist?
 
@@ -1206,7 +1206,7 @@ This is a §10 matter.
 
 **What the code does.** Nothing: the engine of M1-01 keeps the chain as settings and builds no module.
 
-**Decision: open.**
+**Decision: as proposed.**
 
 ### Smaller choices of task M1-01
 

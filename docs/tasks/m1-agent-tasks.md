@@ -111,7 +111,7 @@ Task M1-02: engine core.
 Read first: AGENTS.md; docs/spec/badwire-spec.md sections 2 (Packet path, Engine contract), 5
 (Rule model), 8 (Metrics), 10 (Fail-open behaviour), 11 (Data-path rules) and 12 (Tier 1);
 docs/findings/interface-questions.md, the decisions Q4, Q9, Q10, Q12, Q13, Q14, Q15, Q27, Q29
-and Q31; and the report of task M1-01.
+and Q31, and all of Q32 to Q43 with the lists that follow them; and the report of task M1-01.
 
 Files you may touch: crates/badwire-core/**, the spec, docs/findings/, Cargo.lock.
 
@@ -124,17 +124,23 @@ Implement behind the interfaces of M1-01, with no change to any public signature
 3. The scheduler: held packets ordered by deadline, with ties in arrival order; one pending
    deadline for each module instance; next_deadline; nothing leaves before its deadline; time
    never runs backwards.
-4. The streams: one ChaCha8 stream for each pair of rule and module instance, derived from the
-   run seed and the rule's seed offset, so that adding or removing another rule changes no
-   decision of this one. The same seed and packet order give the same output.
+4. The streams: one ChaCha8 stream for each module instance, derived from the run seed, the
+   rule's identity, its seed offset and the module's place in the chain (decision Q36), so that
+   adding or removing another rule changes no decision of this one. The same seed and packet
+   order give the same output. Remove the stand-in generator of M1-01.
 5. Held packets under control changes: `Pause`, `Resume`, `ReleaseHeld`, `StopAll` with and
    without `discard`, `rule.remove`, and a batch, as section 2 states them. Every buffer comes
    back through Outbox.
-6. The held-packet cap and `overload_bypass` (decision Q29), with their counters.
-7. The statistics of M1-01, exact, and `snapshot` without allocating.
+6. The held-packet cap and `overload_bypass` (decisions Q29, Q37 and Q38), with their counters.
+   The pass-only check stays ahead of pause, overload and rule matching (decision Q40).
+7. The statistics of M1-01, counted by the engine (decision Q37), exact, and `snapshot` without
+   allocating once its buffers have their size.
+8. The private factory from a chain entry to a module, and the test-only hook, of decision Q43.
+   Until M1-03 each of the three entries gets a private module that passes every packet.
 
 Tests, written before the code they test:
-- Unit tests on the virtual clock for each numbered item, using a test-only module.
+- Unit tests on the virtual clock for each numbered item, using a test-only module, inside
+  crates/badwire-core/src (decision Q43).
 - Property tests (proptest): packets are conserved, also across rule removal, pause and
   `StopAll`; nothing is released before its deadline; equal seeds give equal output; a rule's
   decisions do not change when an unrelated rule is added or removed; `now` going backwards
@@ -150,6 +156,8 @@ Rules:
   rule added twice, an unknown rule removed) returns an error or passes the packet; it never
   panics. No unwrap outside tests.
 - The three modules are task M1-03. Do not add them here.
+- No rule runs on live traffic: the engine has no exemption list yet (decision Q41). Tests run
+  on the virtual clock only.
 - If an interface of M1-01 cannot carry what a numbered item needs, stop and report the gap
   instead of changing the interface.
 
@@ -165,7 +173,8 @@ statistics.
 
 ```text
 Task M1-03: the delay, loss and blackhole modules, with golden traces.
-Read first: AGENTS.md; docs/spec/badwire-spec.md sections 4 (Behaviour common to all modules,
+Read first: AGENTS.md; docs/findings/interface-questions.md, Q32 to Q43;
+docs/spec/badwire-spec.md sections 4 (Behaviour common to all modules,
 Timing, Loss, Definition of done for a module), 11 (Targets) and 12 (Tier 1, the rows
 T-PASS-1, T-DELAY-1 and T-LOSS-1 of the catalog); the tc-netem manual page for `loss` and its
 `correlation`; and the reports of tasks M1-01 and M1-02.
@@ -180,8 +189,9 @@ Implement in badwire-core, each as a Module behind the settings of M1-01:
 2. `loss`, random: each packet is dropped with probability `rate`; `correlation` has the meaning
    it has in netem. State the formula in the doc comment and in the spec if it is not there.
 3. `blackhole`: every packet is dropped.
-All three: a live parameter change through `set_param`, counters through `stats`, and no
-allocation per packet.
+All three: a live parameter change through `set_param`, and no allocation per packet. The
+engine counts (decision Q37), so `stats` returns the default; replace the pass-through modules
+and the test that names them (decision Q43).
 
 Tests, written first:
 - Deterministic unit tests on the virtual clock for each module, including rates of 0 and 1, a
