@@ -29,6 +29,10 @@ pub(super) enum Act {
     /// `HoldUntil(t)` for exactly this `t`, written into the packet as
     /// `Hold` does.
     HoldUntil(u64),
+    /// `HoldUntil(arrived + d)`: the hold counts from the time the packet
+    /// reached the module (`Ctx::arrived`), not from the time of the call.
+    /// The deadline is written into the packet as `Hold` does.
+    HoldFromArrival(u64),
     /// Draws one number: drops the packet if its low byte is below
     /// `drop_below`, and otherwise holds it for the rest modulo `max_hold`
     /// nanoseconds (zero: no hold), writing the deadline as `Hold` does.
@@ -125,6 +129,11 @@ impl Module for TestModule {
                 stamp_deadline(pkt, Nanos::new(at));
                 Verdict::HoldUntil(Nanos::new(at))
             }
+            Act::HoldFromArrival(after) => {
+                let at = ctx.arrived().saturating_add(Nanos::new(after));
+                stamp_deadline(pkt, at);
+                Verdict::HoldUntil(at)
+            }
             Act::Random { drop_below, max_hold } => {
                 let draw = ctx.random_u64();
                 if (draw & 0xFF) < u64::from(drop_below) {
@@ -162,6 +171,7 @@ impl Module for TestModule {
 
     fn on_timer(&mut self, ctx: &mut Ctx<'_>) {
         let before = self.timers.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(ctx.arrived(), ctx.now(), "a timer call is for no packet");
         match self.act {
             Act::Wake { after, rearm: true } => {
                 ctx.wake_at(ctx.now().saturating_add(Nanos::new(after)));

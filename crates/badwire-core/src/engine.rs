@@ -352,6 +352,17 @@ impl Wire<'_> {
             Wire::Out(_, at) => (*at).min(now),
         }
     }
+
+    /// The time a packet reached the module it is at (`Ctx::arrived`): the
+    /// time it was captured at, or during a poll the deadline it resumed
+    /// at. A module that passes a packet on moves no time, so this is the
+    /// same at every module one call takes the packet through.
+    fn arrived(&self, now: Nanos, captured: Nanos) -> Nanos {
+        match self {
+            Wire::Due => captured.min(now),
+            Wire::Out(..) => self.time(now),
+        }
+    }
 }
 
 /// The holds that the commands of one call end, and how.
@@ -573,6 +584,7 @@ impl Engine {
     /// is held. Duplicates it makes on the way are queued in `work`.
     fn run_one(&mut self, slot: usize, instance: u64, work: Work, now: Nanos, wire: &mut Wire<'_>) {
         let Work { mut packet, mut place, direction, captured } = work;
+        let arrived = wire.arrived(now, captured);
         loop {
             let Some(rule) = self.table.get_mut(slot, instance) else {
                 // The rule is gone. No command runs inside a call, so this
@@ -587,7 +599,7 @@ impl Engine {
                 return;
             };
             module.stats.counters_mut(direction).matched.add_packet(packet.len());
-            let (verdict, wake) = module.on_packet(&mut packet, now);
+            let (verdict, wake) = module.on_packet(&mut packet, now, arrived);
             if let Some(at) = wake {
                 self.timers.arm(module, at, slot, instance, place);
             }

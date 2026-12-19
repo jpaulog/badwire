@@ -236,6 +236,8 @@ impl Stream {
 // to `Ctx::new`.
 pub struct Ctx<'a> {
     now: Nanos,
+    /// When the packet of the call reached the module; `now` for a timer.
+    arrived: Nanos,
     wake_at: Option<Nanos>,
     /// The stream of the module instance.
     stream: &'a mut Stream,
@@ -248,6 +250,7 @@ impl fmt::Debug for Ctx<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ctx")
             .field("now", &self.now)
+            .field("arrived", &self.arrived)
             .field("wake_at", &self.wake_at)
             .finish_non_exhaustive()
     }
@@ -255,23 +258,71 @@ impl fmt::Debug for Ctx<'_> {
 
 impl<'a> Ctx<'a> {
     /// A context for a call made at `now`, over the surroundings `env`.
-    /// This is how a module's own tests make one.
+    /// This is how a module's own tests make one. The packet of the call
+    /// arrives at `now`; [`arrived_at`](Ctx::arrived_at) gives it an
+    /// earlier arrival.
     #[must_use]
     pub fn new(now: Nanos, env: &'a mut ModuleEnv) -> Self {
-        Self::from_parts(now, &mut env.stream, &env.stats)
+        Self::from_parts(now, now, &mut env.stream, &env.stats)
     }
 
-    /// A context for a call made at `now`, from parts the engine keeps in
-    /// different places: the stream of the module instance and the
-    /// counters of the scope instance (decision Q43).
-    pub(crate) fn from_parts(now: Nanos, stream: &'a mut Stream, stats: &'a ModuleStats) -> Self {
-        Self { now, wake_at: None, stream, stats }
+    /// The same context for a packet that reached the module at `at`. A
+    /// packet cannot arrive after the call that hands it over, so a later
+    /// `at` is the time of the call. A module's own tests use this to play
+    /// a packet captured before the call, or one that resumes from a hold
+    /// during a late poll.
+    #[must_use]
+    pub fn arrived_at(mut self, at: Nanos) -> Self {
+        self.arrived = at.min(self.now);
+        self
     }
 
-    /// The current time on the engine clock.
+    /// A context for a call made at `now` for a packet that reached the
+    /// module at `arrived`, from parts the engine keeps in different
+    /// places: the stream of the module instance and the counters of the
+    /// scope instance (decision Q43).
+    pub(crate) fn from_parts(
+        now: Nanos,
+        arrived: Nanos,
+        stream: &'a mut Stream,
+        stats: &'a ModuleStats,
+    ) -> Self {
+        Self { now, arrived: arrived.min(now), wake_at: None, stream, stats }
+    }
+
+    /// The time of the call on the engine clock: the `now` of the
+    /// `ingest` or `poll` that makes it. From one call into a module to the
+    /// next it never runs backwards.
+    ///
+    /// It is not the time a packet's hold should count from: the engine
+    /// may see a packet some time after its capture, and a poll may come
+    /// after the deadline of the hold a packet resumes from. A module that
+    /// holds a packet for a duration counts from
+    /// [`arrived`](Ctx::arrived).
     #[must_use]
     pub fn now(&self) -> Nanos {
         self.now
+    }
+
+    /// The time the packet of this call reached the module on its own
+    /// course, never after [`now`](Ctx::now):
+    ///
+    /// - its capture time, while no module has held it;
+    /// - after a hold, the deadline it resumed at, however late the poll
+    ///   that resumes it.
+    ///
+    /// A module that holds a packet for a duration returns
+    /// `HoldUntil(arrived + duration)`. A delay then runs from the capture
+    /// timestamp (specification, section 2, Time), the holds of a chain add
+    /// up, and neither depends on when the host called. A hold counted
+    /// from `now` instead would add the lateness of the call to every
+    /// delay.
+    ///
+    /// In [`on_timer`](Module::on_timer), which is for no packet, this is
+    /// `now`.
+    #[must_use]
+    pub fn arrived(&self) -> Nanos {
+        self.arrived
     }
 
     /// The next 64 random bits of this module's stream, each bit 0 or 1
@@ -514,7 +565,7 @@ mod tests {
     fn module_stream(run: u64, rule: u64, offset: u64, place: usize, count: usize) -> Vec<u64> {
         let mut stream = Stream::for_module(run, RuleId(rule), offset, place);
         let stats = ModuleStats::default();
-        let mut ctx = Ctx::from_parts(Nanos::ZERO, &mut stream, &stats);
+        let mut ctx = Ctx::from_parts(Nanos::ZERO, Nanos::ZERO, &mut stream, &stats);
         (0..count).map(|_| ctx.random_u64()).collect()
     }
 
@@ -603,6 +654,17 @@ mod tests {
         }
         assert_eq!(interleaved, alone);
         assert!(alone.contains(&true) && alone.contains(&false));
+    }
+
+    #[test]
+    fn a_context_outside_an_engine_arrives_at_its_own_time_unless_told() {
+        let mut env = ModuleEnv::new(1);
+        let at = Nanos::new(70);
+        assert_eq!(Ctx::new(at, &mut env).arrived(), at);
+        assert_eq!(Ctx::new(at, &mut env).arrived_at(Nanos::new(40)).arrived(), Nanos::new(40));
+        // A packet cannot have arrived after the call that hands it over.
+        assert_eq!(Ctx::new(at, &mut env).arrived_at(Nanos::new(90)).arrived(), at);
+        assert_eq!(Ctx::new(at, &mut env).arrived_at(Nanos::new(40)).now(), at);
     }
 
     #[test]

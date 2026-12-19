@@ -44,14 +44,16 @@ impl ModuleState {
         }
     }
 
-    /// Calls the module for one packet, at `now`. Returns its verdict and
-    /// the deadline it asked for during the call, if any.
+    /// Calls the module at `now` for one packet, which reached it at
+    /// `arrived`. Returns its verdict and the deadline it asked for during
+    /// the call, if any.
     pub(super) fn on_packet(
         &mut self,
         packet: &mut Packet,
         now: Nanos,
+        arrived: Nanos,
     ) -> (Verdict, Option<Nanos>) {
-        let mut ctx = Ctx::from_parts(now, &mut self.stream, &self.stats);
+        let mut ctx = Ctx::from_parts(now, arrived, &mut self.stream, &self.stats);
         let verdict = self.module.on_packet(packet, &mut ctx);
         (verdict, ctx.requested_wake())
     }
@@ -59,7 +61,7 @@ impl ModuleState {
     /// Calls the module's timer, at `now`. Returns the deadline it asked
     /// for during the call, if any.
     pub(super) fn on_timer(&mut self, now: Nanos) -> Option<Nanos> {
-        let mut ctx = Ctx::from_parts(now, &mut self.stream, &self.stats);
+        let mut ctx = Ctx::from_parts(now, now, &mut self.stream, &self.stats);
         self.module.on_timer(&mut ctx);
         ctx.requested_wake()
     }

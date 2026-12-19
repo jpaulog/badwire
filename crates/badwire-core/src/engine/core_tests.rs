@@ -302,6 +302,15 @@ fn queued_passes_on_until_modules_can_release_from_a_queue() {
     assert_eq!(rig.stats().modules(0)[1].up.passed.packets, 1);
 }
 
+#[test]
+fn the_engine_can_move_to_the_thread_that_runs_it() {
+    // The host builds the engine and hands it to the thread that owns it
+    // (section 2, Threads in `badwired`). This fails to compile if a field stops being
+    // `Send`.
+    fn is_send<T: Send>() {}
+    is_send::<crate::Engine>();
+}
+
 // --- 3. The scheduler --------------------------------------------------
 
 #[test]
@@ -346,6 +355,97 @@ fn a_packet_held_again_in_a_late_poll_leaves_in_its_place() {
     assert_eq!(first[1].up.held, count(1, LEN), "the second hold is a hold");
     assert_eq!(first[1].up.passed, count(1, LEN));
     assert_eq!(first[1].held_packets, 0);
+}
+
+/// Three rules by port: port 53 holds for 100 and then for 50, both from
+/// the packet's arrival; ports 54 and 55 hold until 140 and until 160.
+/// One packet for each, captured and ingested at 0.
+fn two_holds_from_arrival() -> Rig {
+    let mut rig = Rig::new();
+    let chain = [Act::HoldFromArrival(100), Act::HoldFromArrival(50)];
+    rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &chain);
+    rig.add(Rule { predicate: port(54), ..rule(2, 0) }, &[Act::HoldUntil(140)]);
+    rig.add(Rule { predicate: port(55), ..rule(3, 0) }, &[Act::HoldUntil(160)]);
+    send_to(&mut rig, 53, 1, 0);
+    send_to(&mut rig, 54, 2, 0);
+    send_to(&mut rig, 55, 3, 0);
+    rig
+}
+
+#[test]
+fn a_hold_counted_from_arrival_runs_from_the_capture_time() {
+    // Captured at 40 and ingested at 60: a hold of 100 ends at 140, not at
+    // 160 (section 2, Time: "A delay runs from the capture timestamp").
+    // A module that passes the packet on moves no time.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::Pass, Act::HoldFromArrival(100)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 40), 60);
+    assert_eq!(rig.next_deadline(), Some(140));
+    // A capture time after the call is the time of the call.
+    rig.ingest(packet(&udp4(5_000, 53, 2), Direction::Outbound, 900), 70);
+    assert_eq!(rig.poll(169), (vec![1], vec![]));
+    assert_eq!(rig.poll(170), (vec![2], vec![]));
+}
+
+#[test]
+fn a_hold_from_a_capture_time_long_past_holds_nothing() {
+    // Captured at 0 and ingested at 500: a hold of 100 from the capture
+    // time ended before the engine saw the packet.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::HoldFromArrival(100)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 0), 500);
+    assert_eq!(rig.poll(500), (vec![1], vec![]));
+    assert_eq!(rig.stats().modules(0)[0].up.held, Count::default());
+}
+
+#[test]
+fn holds_counted_from_arrival_add_up_when_the_host_polls_on_time() {
+    let mut rig = two_holds_from_arrival();
+    assert_eq!(rig.poll(100), (vec![], vec![]), "the second hold began at 100");
+    assert_eq!(rig.poll(145), (vec![2], vec![]));
+    assert_eq!(rig.next_deadline(), Some(150));
+    assert_eq!(rig.poll(150), (vec![1], vec![]));
+}
+
+#[test]
+fn holds_counted_from_arrival_add_up_however_late_the_poll() {
+    // One poll, late for every deadline: the second hold still counts from
+    // 100, the deadline the packet resumed at, so the packet is due at 150
+    // and leaves between the packets due at 140 and at 160.
+    let mut rig = two_holds_from_arrival();
+    rig.engine.poll(Nanos::new(1_000), &mut rig.outbox);
+    let sent: Vec<(u8, u64)> = rig
+        .outbox
+        .drain_packets()
+        .map(|entry| (tag(entry.packet()), deadline_of(entry.packet())))
+        .collect();
+    assert_eq!(sent, [(2, 140), (1, 150), (3, 160)]);
+}
+
+#[test]
+fn the_clock_a_module_reads_is_the_time_of_the_call_in_a_late_poll_too() {
+    // `Hold` counts from `ctx.now()`. In a poll at 1,000 that is late for
+    // the first hold, the second counts from 1,000, not from 100: the clock
+    // a module reads never runs backwards, and only the packet's arrival
+    // (`ctx.arrived()`) is the earlier time.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::Hold(100), Act::Hold(50)]);
+    rig.send(1, 0);
+    assert_eq!(rig.poll(1_000), (vec![], vec![]));
+    assert_eq!(rig.next_deadline(), Some(1_050));
+}
+
+#[test]
+fn a_duplicate_arrives_when_its_original_did() {
+    // The duplicate `Emit` makes continues at the next module, with the
+    // arrival of the packet it copies: both are held until 40 + 100.
+    let mut rig = Rig::new();
+    rig.add(rule(1, 0), &[Act::Emit, Act::HoldFromArrival(100)]);
+    rig.ingest(packet(&udp4(5_000, 53, 1), Direction::Outbound, 40), 60);
+    rig.engine.poll(Nanos::new(60), &mut rig.outbox);
+    let _ = rig.outbox.drain_packets();
+    assert_eq!(rig.next_deadline(), Some(140));
+    assert_eq!(rig.poll(140), (vec![1, 1], vec![]));
 }
 
 #[test]
