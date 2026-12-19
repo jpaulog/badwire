@@ -93,7 +93,7 @@ Clients send JSON-RPC to the service. Only the service opens WinDivert handles t
 
 | Crate | Contents | Builds on |
 | --- | --- | --- |
-| `badwire-core` | Engine: rule matching, impairment modules, scheduler, PRNG streams, statistics. Depends on `badwire-packet` and `chacha20` | Any OS |
+| `badwire-core` | Engine: rule matching, impairment modules, scheduler, PRNG streams, statistics. Depends on `badwire-packet`, `smallvec` and `chacha20` | Any OS |
 | `badwire-packet` | IPv4, IPv6, TCP, UDP, ICMP and DNS parsing, mutation and checksums | Any OS |
 | `badwire-scenario` | Scenario schema, parser, validator, timeline compiler | Any OS |
 | `badwire-script` | Lua host and the script API | Any OS |
