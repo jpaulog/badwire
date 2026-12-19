@@ -1092,7 +1092,7 @@ impl Engine {
     /// command carries one (the API's `rule.set_param`, M3): the hook
     /// through which the engine's tests reach
     /// [`Module::set_param`](crate::Module::set_param), which no
-    /// [`Command`] reaches in M1 (interface-questions, Q56). `None` if the
+    /// [`Command`] reaches in M1 (interface-questions, Q55). `None` if the
     /// engine has no such rule or module.
     #[cfg(test)]
     pub(crate) fn set_param_with(

@@ -19,7 +19,8 @@ use crate::{Ctx, DelaySettings, Module, ModuleStats, Nanos, Packet, ParamError, 
 ///   host polls.
 ///
 /// The sum saturates at [`Nanos::MAX`]: a delay at the limit holds the
-/// packet until the rule ends, and never wraps a deadline into the past.
+/// packet until the rule ends or the engine clock reaches `Nanos::MAX`, and
+/// never wraps a deadline into the past.
 ///
 /// A delay of zero asks for a hold that is already over, so it holds
 /// nothing. The module draws no random number; `jitter`, `distribution`,

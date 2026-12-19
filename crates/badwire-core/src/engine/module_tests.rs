@@ -247,18 +247,21 @@ fn index_of(packet: &crate::Packet) -> u64 {
     u64::from_be_bytes(bytes[bytes.len() - 8..].try_into().unwrap())
 }
 
+/// One packet that left: its index, capture time, ingest time and the
+/// time of the poll that sent it.
+type Departure = (u64, u64, u64, u64);
+
 /// Runs `PACKETS` packets through an engine with one rule of `chain`, on
 /// the virtual clock. Packet `n` is captured at a random time and ingested
 /// up to `max_late` nanoseconds after its capture, in capture order. When
 /// `on_time`, the host polls at every ingest and at every deadline the
-/// engine names; otherwise only at random times, up to 3 ms apart. Returns, for each packet
-/// in the order sent, its index, capture time, ingest time and the time of
-/// the poll that sent it.
+/// engine names; otherwise only at random times, up to 3 ms apart. Returns
+/// the packets in the order sent, and the time of every poll.
 fn delay_run(
     chain: Vec<ModuleSettings>,
     max_late: u64,
     on_time: bool,
-) -> Vec<(u64, u64, u64, u64)> {
+) -> (Vec<Departure>, Vec<u64>) {
     use chacha20::ChaCha8Rng;
     use chacha20::rand_core::{Rng, SeedableRng};
 
@@ -276,7 +279,7 @@ fn delay_run(
         times.push((captured, ingested));
     }
     let mut out = Vec::with_capacity(100_000);
-    let send = |rig: &mut Rig, now: u64, out: &mut Vec<(u64, u64, u64, u64)>| {
+    let send = |rig: &mut Rig, now: u64, out: &mut Vec<Departure>| {
         rig.engine.poll(Nanos::new(now), &mut rig.outbox);
         for entry in rig.outbox.drain_packets() {
             let index = index_of(entry.packet());
@@ -285,6 +288,7 @@ fn delay_run(
         }
         assert_eq!(rig.outbox.drain_spent().count(), 0, "a delay drops nothing");
     };
+    let mut polls = Vec::new();
     let mut next = 0_usize;
     let mut next_poll = 0_u64;
     loop {
@@ -301,13 +305,14 @@ fn delay_run(
         }
         if on_time || now >= next_poll {
             send(&mut rig, now, &mut out);
+            polls.push(now);
             // A late host wakes up to 3 ms after its last poll, at random,
             // whatever the engine's deadlines; it ingests in between.
             next_poll = now + 1 + random.next_u64() % 3_000_000;
         }
     }
     assert_eq!(out.len(), 100_000, "every packet leaves once");
-    out
+    (out, polls)
 }
 
 #[test]
@@ -317,7 +322,7 @@ fn over_100_000_packets_every_delayed_packet_leaves_at_its_deadline_when_polled_
     // delay. Every packet leaves at the later of its capture time plus the
     // delay and the time it was ingested, exactly.
     const DELAY: u64 = 50_000;
-    let out = delay_run(vec![delay(DELAY)], 2 * DELAY, true);
+    let (out, _) = delay_run(vec![delay(DELAY)], 2 * DELAY, true);
     let mut late = 0;
     for &(index, captured, ingested, sent) in &out {
         let deadline = captured + DELAY;
@@ -328,22 +333,18 @@ fn over_100_000_packets_every_delayed_packet_leaves_at_its_deadline_when_polled_
 }
 
 #[test]
-fn over_100_000_packets_two_delays_never_release_early_and_keep_deadline_order_however_late_the_poll()
- {
-    // Two delays in a chain; the host polls late, at random. No packet
-    // leaves before its capture time plus both delays, and packets leave
-    // in the order of that time.
-    let out = delay_run(vec![delay(30_000), delay(20_000)], 60_000, false);
-    // The time a packet may leave: its capture time plus both delays, or
-    // the time it was ingested if that is later. Packets leave in the
-    // order of that time, and never before it.
-    let mut last = 0;
+fn over_100_000_packets_two_delays_leave_at_the_first_poll_after_their_deadline_however_late() {
+    // Two delays in a chain; the host polls late, at random, up to 3 ms
+    // apart. A packet may leave once its capture time plus both delays has
+    // come, or once it was ingested if that is later. It leaves in the
+    // first poll at or after that time: never before, and never in a later
+    // poll, which a hold counted from the time of the call would cause.
+    let (out, polls) = delay_run(vec![delay(30_000), delay(20_000)], 60_000, false);
     let mut late = 0;
     for &(index, captured, ingested, sent) in &out {
         let due = (captured + 50_000).max(ingested);
-        assert!(sent >= due, "packet {index} left at {sent}, due at {due}");
-        assert!(due >= last, "packet {index}, due at {due}, left after one due at {last}");
-        last = due;
+        let first = polls[polls.partition_point(|&poll| poll < due)];
+        assert_eq!(sent, first, "packet {index}, due at {due}");
         late += usize::from(sent > due);
     }
     assert!(late > 90_000, "the host was late for most packets: {late}");
@@ -446,4 +447,44 @@ fn equal_seeds_give_equal_losses_and_other_seeds_other_losses() {
     };
     assert_eq!(run(5), run(5));
     assert_ne!(run(5), run(6));
+}
+
+// --- no growth once warm -----------------------------------------------
+
+#[test]
+fn the_real_modules_do_not_grow_the_packet_path_once_warm() {
+    // As `the_packet_path_does_not_grow_once_warm`, with the modules the
+    // factory builds: `delay` then `loss` on port 53, `blackhole` on port
+    // 80, one packet in eight to port 80. Buffers are reused as a host
+    // reuses them. The engine's containers keep their capacity and their
+    // buffers' addresses over 100,000 packets after a warm-up.
+    let mut rig = rig_with(vec![delay(1_000_000), loss(0.25, 0.5)], 9);
+    let blackhole =
+        Rule { predicate: port(80), chain: vec![ModuleSettings::Blackhole], ..rule(2, 1) };
+    assert!(rig.apply(Command::RuleAdd(blackhole), 0).is_ok());
+    let mut spares: Vec<crate::Packet> =
+        (0..4_096).map(|_| crate::Packet::with_capacity(64)).collect();
+    let mut run = |rig: &mut Rig, from: u64, packets: u64| {
+        for step in from..from + packets {
+            let now = step * 10_000;
+            let mut spare = spares.pop().expect("a spare");
+            let dport = if step % 8 == 0 { 80 } else { 53 };
+            spare.set_bytes(&udp4(1, dport, 0)).unwrap();
+            spare.meta_mut().captured_at = Nanos::new(now);
+            rig.engine.ingest(spare, Nanos::new(now));
+            rig.engine.poll(Nanos::new(now), &mut rig.outbox);
+            spares.extend(rig.outbox.drain_packets().map(|entry| entry.into_packet()));
+            spares.extend(rig.outbox.drain_spent().map(|entry| entry.into_packet()));
+        }
+    };
+    run(&mut rig, 0, 20_000);
+    let warm = rig.engine.footprint();
+    run(&mut rig, 20_000, 100_000);
+    assert_eq!(rig.engine.footprint(), warm, "no container of the packet path grew or moved");
+    // The blackhole's rule has the higher priority, so it is checked, and
+    // listed, first.
+    let stats = rig.stats();
+    assert!(stats.rules()[0].up.dropped.packets > 10_000, "the blackhole dropped packets");
+    assert!(stats.rules()[1].up.held.packets > 100_000, "the delay held packets");
+    assert!(stats.modules(1)[1].up.dropped.packets > 1_000, "the loss dropped packets");
 }

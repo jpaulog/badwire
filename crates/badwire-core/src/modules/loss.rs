@@ -26,12 +26,12 @@ const ONE: u128 = 1 << 64;
 /// - A `correlation` above 0 makes the value of one packet depend on the
 ///   one before, which is netem's meaning (tc-netem(8): "each successive
 ///   probability depends is biased by 25% of the previous one" for a
-///   correlation of 25%; "This isn't a true statistical correlation, but
-///   an approximation"). Losses then come in bursts, and **the share of
-///   packets dropped is no longer `rate`**: the mixed values crowd towards
-///   the middle, so a rate below one half drops fewer packets than `rate`
-///   says, and one above it more. At rate 5% and correlation 25% about
-///   0.2% are dropped. This is netem's behaviour and an open question
+///   correlation of 25%, wording as in the page; "This isn't a true
+///   statistical correlation, but an approximation"). Losses then come in
+///   bursts, and **the share of packets dropped is no longer `rate`**: the
+///   mixed values crowd towards the middle, so a rate below one half drops
+///   fewer packets than `rate` says, and one above it more. At rate 5% and
+///   correlation 25%, a simulation dropped about 0.2%. This is netem's behaviour and an open question
 ///   (interface-questions, Q56).
 /// - A `correlation` of 1 never changes the value again after the first
 ///   packet: the module then drops every packet, with probability `rate`,

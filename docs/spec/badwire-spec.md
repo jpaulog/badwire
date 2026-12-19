@@ -303,7 +303,7 @@ A rule applies an ordered chain of modules to every packet it claims. The catalo
 - **Condition.** `when:` takes a filter expression evaluated per packet, for example `tcp.Syn and not tcp.Ack`.
 - **State scope.** `scope: rule | process | host | flow` decides whether state such as a token bucket or a loss-model state is shared or kept per process, remote host or flow.
 - **Randomness.** Every probability accepts `correlation`, with the meaning it has in Linux netem. Each module instance has its own PRNG stream.
-  - netem's meaning, as random `loss` builds it: for each packet the module draws a value `u` from 0 to 1 and mixes it with the value of the packet before, `x(n) = (1 - correlation) * u(n) + correlation * x(n - 1)`, with `x(1) = u(1)`; a packet is dropped when `x(n) < rate`. Exactly one value is drawn for each packet whatever the settings, so a live change does not move the stream. With `correlation` 0 each packet is dropped with probability `rate`, independently. Above 0 losses come in bursts and the share dropped is no longer `rate`: below a rate of one half it is smaller (at 5% and a correlation of 25%, about 0.2%), above it larger. At `correlation` 1 the first value never changes, so every packet or none is dropped. The formula is netem's `get_crandom` as recalled; the manual page gives none, and whether badwire keeps it is open (interface-questions, Q56).
+  - netem's meaning, as random `loss` builds it: for each packet the module draws a value `u` from 0 to 1 and mixes it with the value of the packet before, `x(n) = (1 - correlation) * u(n) + correlation * x(n - 1)`, with `x(1) = u(1)`; a packet is dropped when `x(n) < rate`. Exactly one value is drawn for each packet whatever the settings, so a live change does not move the stream. With `correlation` 0 each packet is dropped with probability `rate`, independently. Above 0 losses come in bursts and the share dropped is no longer `rate`: below a rate of one half it is smaller (at 5% and a correlation of 25%, about 0.2% in a simulation), above it larger. At `correlation` 1 the first value never changes, so every packet or none is dropped. The formula is netem's `get_crandom` as recalled; the manual page gives none, and whether badwire keeps it is open (interface-questions, Q56).
 - **Units.** Durations `250us`, `150ms`, `1.5s`. Rates in decimal bits per second: `256kbit`, `5mbit`, `1gbit`. Sizes `1500b`, `64kB`, `1MiB`. Probabilities `2.5%` or `0.025`.
 - **Distributions.** Any duration can be `{dist, mean, stddev, min, max}`. `100ms±20ms` is shorthand for a mean with jitter in the module's distribution.
 - **Live change.** Every parameter can be changed while packets flow; scenarios can ramp numeric parameters over time.
@@ -322,7 +322,7 @@ Parameter names and model definitions follow [tc-netem](https://man7.org/linux/m
 
 | Module | Effect | Parameters |
 | --- | --- | --- |
-| `loss` (random) | Drops each packet with probability `rate`, independently while `correlation` is 0; see Randomness above for `correlation` | `rate`, `correlation` |
+| `loss` (random) | At `correlation` 0, drops each packet with probability `rate`, independently. Above 0, losses come in bursts and the share dropped differs from `rate` (Randomness, above) | `rate`, `correlation` |
 | `loss` (gilbert) | Gilbert-Elliott burst loss | `p`, `r`, `loss_bad`, `loss_good` |
 | `loss` (state) | Four-state Markov loss | `p13`, `p31`, `p32`, `p23`, `p14` |
 | `loss` (pattern) | Deterministic loss | `every: N`, `burst: M`, or an explicit bit string; `first: N` per flow |
@@ -1041,7 +1041,7 @@ The numbers below are design targets for the reference VM in section 12, not mea
 | Traffic no rule can match | Never diverted; throughput within 2% of a run without the tool | iperf3 with a rule on another port |
 | Latency added to diverted but unimpaired packets | p50 at most 100 µs, p99 at most 1 ms | `user_mode_latency` |
 | Delay accuracy for delays of 5 ms or more | Mean error at most 0.5 ms; p99 `release_lateness` at most 2 ms | `badwire-probe` over loopback |
-| Loss accuracy, random model | Observed rate within 4 standard errors of the configured rate over 100,000 packets | `badwire-probe` |
+| Loss accuracy, random model | Observed rate within 4 standard errors of the configured rate over 100,000 packets, at `correlation` 0 (above 0 netem's correlation moves the rate: section 4, Randomness; interface-questions, Q56) | `badwire-probe` |
 | Bandwidth accuracy | Within 3% of the configured rate over any 10 s window after the first second | `badwire-probe`, iperf3 |
 | Throughput through an impairing chain | At least 500 Mbit/s TCP and 100,000 packets/s UDP | iperf3, `badwire-probe` |
 | Per-packet Lua hook | At least 50,000 packets/s with a trivial hook | `badwire-probe` |
@@ -1219,7 +1219,7 @@ How the tool behaves (task M0-07):
 | T-FILT-1 | `badwire-core` filter evaluator against `WinDivertHelperEvalFilter` on one million random packet and filter pairs | Zero disagreements |
 | T-PASS-1 | Diverted traffic with an empty chain | No loss or reordering; latency target met |
 | T-DELAY-1 | Fixed delay of 5, 50 and 500 ms; each jitter distribution | Accuracy targets met; distribution test passes |
-| T-LOSS-1 | Random loss at 1%, 5% and 30% | Within 4 standard errors |
+| T-LOSS-1 | Random loss at 1%, 5% and 30%, `correlation` 0 | Within 4 standard errors |
 | T-LOSS-2 | Gilbert-Elliott and four-state models | Stationary loss and mean burst length within tolerance |
 | T-BW-1 | Bandwidth at 256 kbit/s, 5 Mbit/s and 100 Mbit/s, TCP and UDP, each direction | Within 3% |
 | T-BW-2 | Queue limits and AQM modes | Drops begin at the limit; queueing delay matches `queue` |
