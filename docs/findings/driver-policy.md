@@ -480,7 +480,8 @@ was changed here.
 
   `enforcement` is the `8F9CB695` policy listed with `IsEnforced` and `IsAuthorized` true.
   This is the rule `spikes/driver-probe/policy-report.ps1` applies, which a run of T-DRV-2
-  uses for its gate.
+  uses for its gate. The script block was run as written in the guest on 19 December 2026
+  (Windows PowerShell 5.1) and listed the `784c4414` policy with both values true.
 
 **When it reads `enforcement`.** With the VM running: `Checkpoint-VM -Name badwire-enforcing
 -SnapshotName enforcing`, then `cargo xtask vm-test --filter T-DRV-2 --config
