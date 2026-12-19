@@ -162,7 +162,9 @@ Rules for `badwire-core`:
 - **Buffer flow.** The host owns the spare buffers; `badwire-core` has no shared pool. Every buffer the engine no longer needs comes back through `Outbox` as a spent packet, whether its packet was dropped, discarded or replaced. The engine keeps a small reserve of spares for duplicates and forged packets, sized in `EngineConfig` and refilled from its own spent packets. With the reserve empty a module cannot emit, and a counter says so. The host returns buffers from the engine thread to the capture thread over the return ring (Threads, below).
 - **Requests.** Where the engine needs something only the host can do, `poll` hands a request to the host in `Outbox`, and the host answers through `notify`. The first kind asks for the owner of an endpoint (section 5). The engine never waits for an answer without a time limit of its own.
 - **Commands.** `Command` is a typed enum with one variant per engine-level change, and `Reply` carries the new generation number.
-  - `Batch` holds several commands. They are validated first and applied whole or not at all; it carries `rule.transaction`.
+  - `RuleAdd` adds one rule (`rule.add`) and `RuleRemove` removes one (`rule.remove`). The engine names a rule by an identity that the host chooses: a number, so that naming a rule on the packet path and in a statistics snapshot allocates nothing. The rule's name is for people, and the host maps the identity back to it. Adding a rule whose identity is in use is refused, and so is removing one that does not exist. `RuleRemove` releases the rule's held packets (section 10).
+  - `Batch` holds several commands. They are validated first and applied whole or not at all; it carries `rule.transaction`. Each command is validated against the rules as the commands before it in the batch leave them.
+  - **Generation.** It advances by one for each command applied that changes the rules: `RuleAdd`, `RuleRemove` and `StopAll`. `Pause`, `Resume` and `ReleaseHeld` change no rule and leave it. A batch replies with the generation after all of it, and a refused command or batch changes nothing but the engine's time.
   - `Pause`: every packet passes unmodified, held packets are released at once in order, and rules, their state and their `ttl` stay. The `ttl` keeps running, so a paused rule still expires.
   - `ReleaseHeld` releases every held packet at once, in order, straight to the wire, and keeps rules and state. `Pause` includes it. Before the system suspends the host sends `Pause`, so that nothing is held again before sleep (section 10).
   - `StopAll { discard }` removes every rule. `discard` applies to packets still held; a packet that has left its chain and only waits for the next `poll` is sent in either case.
@@ -444,7 +446,7 @@ rules:
     ttl: 10m
 ```
 
-- Rules are checked in descending `priority`. The first match claims the packet.
+- Rules are checked in descending `priority`. The first match claims the packet. Rules of equal priority are checked in the order they were added.
 - `continue: true` lets lower rules also apply; their chains run in priority order.
 - A packet no rule claims is reinjected at once, unmodified.
 - Each rule has `enabled`, `ttl`, `tags` and its own `seed` offset.

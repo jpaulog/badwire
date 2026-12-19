@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The engine API of the specification, section 2 (Engine contract).
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
+use alloc::vec::Vec;
 use core::fmt;
 
-use crate::{Command, EngineError, Nanos, Outbox, Packet, Reply, SideEvent};
+use crate::{Command, EngineError, Nanos, Outbox, Packet, Reply, Rule, RuleId, SideEvent};
 
 /// What the engine does with packets while it is behind (specification,
 /// section 10, "Engine falls behind").
@@ -30,8 +31,8 @@ pub enum OverloadPolicy {
 /// assert_eq!(cfg.held_cap_bytes, 256 * 1024 * 1024);
 /// ```
 ///
-/// The engine of this draft has no rules and reads none of these settings
-/// yet.
+/// The engine of this change matches no rule and reads none of these
+/// settings yet.
 ///
 /// The type has no equality: comparing two values would compare their hash
 /// keys, and not in constant time.
@@ -128,12 +129,13 @@ pub struct Stats {}
 /// (specification, section 2, Time). The engine of this draft reads
 /// neither, so that last rule has no effect yet.
 ///
-/// # What this draft does
+/// # What the engine does today
 ///
-/// This draft has the API of the specification and the behaviour of an
-/// engine with no rules: "a packet no rule claims is reinjected at once,
-/// unmodified" (section 5, Rule model). Rules, flows, module chains, the
-/// PRNG streams and statistics arrive in M1.
+/// It has the API of the specification and passes every packet through:
+/// "a packet no rule claims is reinjected at once, unmodified" (section 5,
+/// Rule model). It keeps the rules it is given, in the order it will check
+/// them, and matches no packet against them yet. The rule table, the module
+/// chains, the scheduler and the PRNG streams are the next changes of M1.
 ///
 /// ```
 /// use badwire_core::{Engine, EngineConfig, Nanos, Outbox, Packet, PacketMeta};
@@ -177,6 +179,10 @@ pub struct Engine {
     next_seq: u64,
     /// Grows whenever rules or target groups change.
     generation: u64,
+    /// The rules, in the order they are checked: descending priority, and
+    /// rules of equal priority in the order they were added. No two have
+    /// the same identity.
+    rules: Vec<Rule>,
 }
 
 impl Engine {
@@ -185,7 +191,15 @@ impl Engine {
     /// the same decisions.
     #[must_use]
     pub fn new(cfg: EngineConfig, seed: u64) -> Self {
-        Self { cfg, seed, due: VecDeque::new(), now: Nanos::ZERO, next_seq: 1, generation: 0 }
+        Self {
+            cfg,
+            seed,
+            due: VecDeque::new(),
+            now: Nanos::ZERO,
+            next_seq: 1,
+            generation: 0,
+            rules: Vec::new(),
+        }
     }
 
     /// Moves the engine's time forward to `now`, if that is forward, and
@@ -243,10 +257,10 @@ impl Engine {
 
     /// Applies one control-plane change, atomically, between packets.
     ///
-    /// An engine with no rules has nothing to pause, remove or release, so
-    /// every command succeeds and changes no packet. Packets waiting for
-    /// the next poll have left their chain and are sent whatever the
-    /// command.
+    /// The engine of this change matches no packet against its rules and
+    /// holds none, so a command changes the rules and no packet. Packets
+    /// waiting for the next poll have left their chain and are sent
+    /// whatever the command.
     ///
     /// # Errors
     ///
@@ -256,31 +270,103 @@ impl Engine {
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError> {
         let _ = self.advance(now);
         // Validate everything before anything changes, so that a batch is
-        // applied whole or not at all.
-        let bumps = match &cmd {
+        // applied whole or not at all. Once a command has validated, it
+        // cannot fail to apply.
+        self.validate(&cmd)?;
+        match cmd {
             Command::Batch(commands) => {
-                let mut bumps: u64 = 0;
                 for command in commands {
-                    if matches!(command, Command::Batch(_)) {
-                        return Err(EngineError::NestedBatch);
-                    }
-                    bumps = bumps.saturating_add(Self::generations(command));
+                    self.apply_one(command);
                 }
-                bumps
             }
-            single => Self::generations(single),
-        };
-        self.generation = self.generation.saturating_add(bumps);
+            single => self.apply_one(single),
+        }
         Ok(Reply::Done { generation: self.generation })
     }
 
-    /// By how much one command, not a batch, advances the generation.
-    fn generations(cmd: &Command) -> u64 {
+    /// Where the rule with this identity is in the table.
+    fn rule_position(&self, id: RuleId) -> Option<usize> {
+        self.rules.iter().position(|rule| rule.id == id)
+    }
+
+    /// Checks a command against the rules as they are. Nothing of the
+    /// engine changes.
+    fn validate(&self, cmd: &Command) -> Result<(), EngineError> {
         match cmd {
-            // The rule set changes, so cached verdicts are stale.
-            Command::StopAll { .. } => 1,
-            Command::Pause | Command::Resume | Command::ReleaseHeld | Command::Batch(_) => 0,
+            Command::Batch(commands) => self.validate_batch(commands),
+            Command::RuleAdd(rule) => match self.rule_position(rule.id) {
+                Some(_) => Err(EngineError::DuplicateRule(rule.id)),
+                None => Ok(()),
+            },
+            Command::RuleRemove(id) => match self.rule_position(*id) {
+                Some(_) => Ok(()),
+                None => Err(EngineError::UnknownRule(*id)),
+            },
+            Command::Pause | Command::Resume | Command::ReleaseHeld | Command::StopAll { .. } => {
+                Ok(())
+            }
         }
+    }
+
+    /// Checks the commands of a batch, each against the rules as the
+    /// commands before it leave them. Nothing of the engine changes.
+    fn validate_batch(&self, commands: &[Command]) -> Result<(), EngineError> {
+        // Only the identities decide whether a rule command is valid, so
+        // the batch is played on a copy of them.
+        let mut ids: BTreeSet<RuleId> = self.rules.iter().map(|rule| rule.id).collect();
+        for command in commands {
+            match command {
+                Command::RuleAdd(rule) => {
+                    if !ids.insert(rule.id) {
+                        return Err(EngineError::DuplicateRule(rule.id));
+                    }
+                }
+                Command::RuleRemove(id) => {
+                    if !ids.remove(id) {
+                        return Err(EngineError::UnknownRule(*id));
+                    }
+                }
+                Command::StopAll { .. } => ids.clear(),
+                // Refused without descending into it.
+                Command::Batch(_) => return Err(EngineError::NestedBatch),
+                Command::Pause | Command::Resume | Command::ReleaseHeld => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies one command that has validated. A command that changes the
+    /// rules advances the generation, so that cached verdicts go stale.
+    fn apply_one(&mut self, cmd: Command) {
+        match cmd {
+            Command::RuleAdd(rule) => {
+                // After every rule of the same or a higher priority: ties
+                // are checked in the order they were added.
+                let at = self.rules.partition_point(|other| other.priority >= rule.priority);
+                self.rules.insert(at, rule);
+                self.advance_generation();
+            }
+            Command::RuleRemove(id) => {
+                if let Some(at) = self.rule_position(id) {
+                    self.rules.remove(at);
+                }
+                self.advance_generation();
+            }
+            Command::StopAll { .. } => {
+                self.rules.clear();
+                self.advance_generation();
+            }
+            // Nothing is held and nothing is impaired yet, so there is
+            // nothing to pause or release. A validated command is never a
+            // batch.
+            Command::Pause | Command::Resume | Command::ReleaseHeld | Command::Batch(_) => {}
+        }
+    }
+
+    /// One more generation. The count saturates: 2^64 rule changes do not
+    /// happen, and a generation must never go back to an earlier value.
+    fn advance_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
     }
 
     /// Fills `out` with the engine's statistics as they stand. It
@@ -311,8 +397,8 @@ mod tests {
 
     use super::{Engine, EngineConfig, OverloadPolicy};
     use crate::{
-        Command, Direction, Endpoint, EngineError, FlowOperation, Nanos, Outbox, Packet,
-        PacketMeta, ProcessKey, Reply, SideEvent,
+        Command, Direction, Endpoint, EngineError, FlowOperation, ModuleSettings, Nanos, Outbox,
+        Packet, PacketMeta, ProcessKey, Reply, Rule, RuleId, SideEvent,
     };
 
     fn engine() -> Engine {
@@ -561,6 +647,162 @@ mod tests {
 
         // Nothing else changed: the generation is where it was.
         assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), Ok(Reply::Done { generation: 0 }));
+    }
+
+    fn rule(id: u64) -> Rule {
+        Rule { id: RuleId(id), ..Rule::default() }
+    }
+
+    fn add(id: u64) -> Command {
+        Command::RuleAdd(rule(id))
+    }
+
+    fn remove(id: u64) -> Command {
+        Command::RuleRemove(RuleId(id))
+    }
+
+    fn done(generation: u64) -> Result<Reply, EngineError> {
+        Ok(Reply::Done { generation })
+    }
+
+    /// The identities of the engine's rules, in the order it checks them.
+    fn rule_ids(engine: &Engine) -> Vec<u64> {
+        engine.rules.iter().map(|rule| rule.id.0).collect()
+    }
+
+    #[test]
+    fn adding_and_removing_a_rule_each_advance_the_generation() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
+        assert_eq!(engine.apply(add(2), Nanos::ZERO), done(2));
+        assert_eq!(rule_ids(&engine), [1, 2]);
+
+        assert_eq!(engine.apply(remove(1), Nanos::ZERO), done(3));
+        assert_eq!(rule_ids(&engine), [2]);
+
+        // The identity is free again once its rule is gone.
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(4));
+        assert_eq!(rule_ids(&engine), [2, 1]);
+    }
+
+    #[test]
+    fn a_rule_added_twice_is_refused() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(add(7), Nanos::ZERO), done(1));
+
+        // The identity decides, whatever else differs.
+        let other = Rule { name: "another".into(), priority: 9, ..rule(7) };
+        assert_eq!(
+            engine.apply(Command::RuleAdd(other), Nanos::ZERO),
+            Err(EngineError::DuplicateRule(RuleId(7)))
+        );
+        assert_eq!(rule_ids(&engine), [7]);
+        assert!(engine.rules[0].name.is_empty(), "the first rule is untouched");
+        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(1), "no generation was used");
+    }
+
+    #[test]
+    fn removing_an_unknown_rule_is_refused() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(remove(3), Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(3))));
+        assert_eq!(engine.apply(add(3), Nanos::ZERO), done(1));
+        assert_eq!(engine.apply(remove(3), Nanos::ZERO), done(2));
+        assert_eq!(
+            engine.apply(remove(3), Nanos::ZERO),
+            Err(EngineError::UnknownRule(RuleId(3))),
+            "a rule is removed once"
+        );
+        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(2));
+    }
+
+    #[test]
+    fn rules_are_kept_in_descending_priority_and_ties_in_the_order_added() {
+        let mut engine = engine();
+        let priorities =
+            [(1, 0), (2, 100), (3, 0), (4, i32::MAX), (5, i32::MIN), (6, 100), (7, -1)];
+        for (id, priority) in priorities {
+            let rule = Rule { priority, ..rule(id) };
+            assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
+        }
+        assert_eq!(rule_ids(&engine), [4, 2, 6, 1, 3, 7, 5]);
+
+        assert!(engine.apply(remove(2), Nanos::ZERO).is_ok());
+        assert_eq!(rule_ids(&engine), [4, 6, 1, 3, 7, 5], "removal keeps the order of the rest");
+    }
+
+    #[test]
+    fn stop_all_removes_every_rule() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
+        assert_eq!(engine.apply(add(2), Nanos::ZERO), done(2));
+
+        assert_eq!(engine.apply(Command::StopAll { discard: false }, Nanos::ZERO), done(3));
+        assert_eq!(rule_ids(&engine), [0_u64; 0]);
+        assert_eq!(engine.apply(remove(1), Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(1))));
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(4));
+    }
+
+    #[test]
+    fn pausing_resuming_and_releasing_keep_the_rules_and_the_generation() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
+        for command in [Command::Pause, Command::ReleaseHeld, Command::Resume] {
+            assert_eq!(engine.apply(command, Nanos::ZERO), done(1));
+        }
+        assert_eq!(rule_ids(&engine), [1]);
+    }
+
+    #[test]
+    fn a_batch_sees_its_own_earlier_commands() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
+
+        // Remove and add again; add and remove a second rule; stop and
+        // start over. Each command is checked against the rules as the
+        // commands before it leave them.
+        let batch = Command::Batch(vec![remove(1), add(1), add(2), remove(2), add(3)]);
+        assert_eq!(engine.apply(batch, Nanos::ZERO), done(6));
+        assert_eq!(rule_ids(&engine), [1, 3]);
+
+        let restart = Command::Batch(vec![Command::StopAll { discard: false }, add(3), add(1)]);
+        assert_eq!(engine.apply(restart, Nanos::ZERO), done(9));
+        assert_eq!(rule_ids(&engine), [3, 1]);
+    }
+
+    #[test]
+    fn a_batch_with_a_refused_rule_command_changes_nothing() {
+        let mut engine = engine();
+        assert_eq!(engine.apply(add(1), Nanos::ZERO), done(1));
+
+        let twice = Command::Batch(vec![add(2), add(3), add(2)]);
+        assert_eq!(engine.apply(twice, Nanos::ZERO), Err(EngineError::DuplicateRule(RuleId(2))));
+        let existing = Command::Batch(vec![add(2), add(1)]);
+        assert_eq!(engine.apply(existing, Nanos::ZERO), Err(EngineError::DuplicateRule(RuleId(1))));
+        let gone = Command::Batch(vec![remove(1), add(2), remove(1)]);
+        assert_eq!(engine.apply(gone, Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(1))));
+        let stopped = Command::Batch(vec![Command::StopAll { discard: true }, remove(1)]);
+        assert_eq!(engine.apply(stopped, Nanos::ZERO), Err(EngineError::UnknownRule(RuleId(1))));
+        let nested = Command::Batch(vec![remove(1), Command::Batch(Vec::new())]);
+        assert_eq!(engine.apply(nested, Nanos::ZERO), Err(EngineError::NestedBatch));
+
+        assert_eq!(rule_ids(&engine), [1], "no command of a refused batch was applied");
+        assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(1));
+    }
+
+    #[test]
+    fn a_rule_does_not_impair_yet() {
+        // The engine of this change keeps rules and matches none: the rule
+        // table and the modules arrive with the next ones. Until then even
+        // a rule that would drop everything changes no packet.
+        let mut engine = engine();
+        let mut outbox = Outbox::new();
+        let blackhole = Rule { chain: vec![ModuleSettings::Blackhole], ..rule(1) };
+        assert!(engine.apply(Command::RuleAdd(blackhole), Nanos::ZERO).is_ok());
+
+        ingest(&mut engine, 1, 10);
+        engine.poll(Nanos::new(10), &mut outbox);
+        assert_eq!(first_bytes(&outbox), [1]);
+        assert!(outbox.spent().is_empty());
     }
 
     #[test]
