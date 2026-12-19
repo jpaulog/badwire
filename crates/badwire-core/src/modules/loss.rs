@@ -31,16 +31,15 @@ const ONE: u128 = 1 << 64;
 ///   bursts, and **the share of packets dropped is no longer `rate`**: the
 ///   mixed values crowd towards the middle, so a rate below one half drops
 ///   fewer packets than `rate` says, and one above it more. At rate 5% and
-///   correlation 25%, a simulation dropped about 0.2%. This is netem's behaviour and an open question
-///   (interface-questions, Q56).
+///   correlation 25%, a simulation dropped about 0.2%. This is netem's
+///   behaviour and an open question (interface-questions, Q56).
 /// - A `correlation` of 1 never changes the value again after the first
 ///   packet: the module then drops every packet, with probability `rate`,
 ///   or none.
 ///
-/// The formula is taken from netem's source (`get_crandom` in the Linux
-/// kernel's `sch_netem.c`) as recalled, not from the manual page, which
-/// gives no formula; it was not checked against the source (Q56). Two
-/// details are this module's: the first packet uses its own draw, and the
+/// The formula is that of netem's source (`get_crandom` and `loss_event`
+/// in the Linux kernel's `sch_netem.c`), not of the manual page, which
+/// gives none (Q56). Two details are this module's: the first packet uses its own draw, and the
 /// previous value is kept also while the correlation is 0, so that a live
 /// change of `correlation` is defined at every packet.
 ///
