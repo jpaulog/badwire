@@ -1003,7 +1003,7 @@ The decisions add no dependency. `Verdict::Replace` uses `smallvec`, which the f
 
 ## Questions from M1's interface freeze (task M1-01)
 
-Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met eleven places where the spec is silent or where a decision could not be applied as written. None is decided here. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
+Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met twelve places where the spec is silent or where a decision could not be applied as written. None is decided here. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
 
 Everything in this section is an interface change under `AGENTS.md` ("Needs human review"). Q40 and Q41 touch §10.
 
@@ -1020,6 +1020,7 @@ Everything in this section is an interface change under `AGENTS.md` ("Needs huma
 | Q40 | Who removes the "pass only" mark, and which counter counts such a packet? | `Engine::ingest` removes it, and no packet leaves the engine with it; only `buffer_bypass` counts it | Yes |
 | Q41 | Where do the engine's exemption list and `--allow-protected` go? | `EngineConfig` and a field of `Rule`, with the standalone host | No |
 | Q42 | What range has `correlation`, and can settings be read back? | 0 to 1; no getters until something outside the crate reads them | Yes |
+| Q43 | How does a chain entry become a module, and how is the engine tested before the modules exist? | A private factory; a test-only module through a private hook | No: task M1-02 |
 
 ### Q32. What names a rule to the engine?
 
@@ -1188,6 +1189,22 @@ This is a §10 matter.
 - `ModuleSettings` is not `#[non_exhaustive]` (Q30): a new module must fail to compile wherever settings are matched.
 
 **What the code does.** As proposed. `LossSettings` is `Eq`, which a NaN would make unsound; the type cannot hold one. A negative zero is stored as zero.
+
+**Decision: open.**
+
+### Q43. How does a chain entry become a module, and how is the engine tested before the modules exist?
+
+**Task text.** M1-02 tests "using a test-only module", may not add `delay`, `loss` or `blackhole`, and may change no public signature. M1-03 writes the three modules "each as a `Module` behind the settings of M1-01".
+
+**The problem.** `Rule::chain` is a `Vec<ModuleSettings>`, and `ModuleSettings` is a closed enum of the three modules. Nothing public turns an entry into a `Module`, and nothing public puts another `Module` into a chain. That is intended: a public way to add any `Module` to a rule would be one more frozen interface, and M1 has no user for it. But it leaves two things unsaid for M1-02.
+
+**Proposed answer.**
+- The engine builds a module from each entry when the rule is added, in a private factory. Task M1-02 writes the factory and task M1-03 the three modules behind it.
+- M1-02 puts its test-only module into a chain through a hook that is private to the crate and compiled for tests only, a way to add a rule with the module instances given, for example. Its unit and property tests therefore live inside `crates/badwire-core/src`, not in `tests/`. No public signature changes.
+- Until M1-03, the factory gives each of the three entries a private module that passes every packet, marked with a `TODO`, and a test says so. M1-03 replaces the three and that test. Refusing such a rule instead would need a new `EngineError`, which is a public change, and would be removed again one task later.
+- The private parts that Q36 and Q37 speak of do not exist yet, and M1-02 adds them, all `pub(crate)` or private: a constructor of `Ctx` from separately borrowed parts, the visibility of the stream type, and the place where the engine keeps each module instance's stream and each scope instance's counters.
+
+**What the code does.** Nothing: the engine of M1-01 keeps the chain as settings and builds no module.
 
 **Decision: open.**
 
