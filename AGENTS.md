@@ -89,6 +89,11 @@ cargo xtask vm-test --filter T-DRV-2
 - `--variant` loads another official WinDivert release that `xtask.toml` names under
   `[windivert.variants]`. It takes no doctor report, and a `summary.json` whose `variant` is
   set does not show that T-DRV-1 passed (§12).
+- `xtask.enforcing.toml` names a second VM, `badwire-enforcing`, left running until its policy
+  enforces (`docs/findings/driver-policy.md`, The enforcement VM). Until its mode reads
+  `enforcement`, never restore it, load a driver in it or give it a checkpoint, even where the
+  setup check's refusal prints the commands to take one. After that it is a test VM, for
+  T-DRV-2 only.
 - T-DRV-2 runs only in a run of its own, never with `--variant`. In any selection that holds
   another test it is an error, so `--suite full` alone does not pass; how that fits M9's exit
   gate is open (§12, Selection).
