@@ -26,7 +26,8 @@ pub(super) enum Act {
     /// `HoldUntil(now + d)`, and the deadline is written into the last
     /// eight bytes of the packet, so a test can read it on the way out.
     Hold(u64),
-    /// `HoldUntil(t)` for exactly this `t`.
+    /// `HoldUntil(t)` for exactly this `t`, written into the packet as
+    /// `Hold` does.
     HoldUntil(u64),
     /// Draws one number: drops the packet if its low byte is below
     /// `drop_below`, and otherwise holds it for the rest modulo `max_hold`
@@ -41,9 +42,14 @@ pub(super) enum Act {
     Replace,
     /// `Queued`.
     Queued,
-    /// `Pass`, and asks to be woken `start - n` nanoseconds later for its
-    /// `n`th packet: each request is earlier than the one pending.
+    /// `Pass`, and asks to be woken at the time `start - n` for its `n`th
+    /// packet: each request is earlier than the one pending, and replaces
+    /// it.
     WakeSooner { start: u64 },
+    /// `Pass`, and asks to be woken at the time `packets[n - 1]` for its
+    /// `n`th packet; its `n`th timer call asks for `timers[n - 1]`. Past the
+    /// end of a list it asks for nothing.
+    WakeAt { packets: &'static [u64], timers: &'static [u64] },
 }
 
 /// The test-only module: it does what its [`Act`] says, counts its timer
@@ -77,14 +83,18 @@ impl TestModule {
     }
 }
 
-/// Writes a deadline into the last eight bytes of a packet.
+/// Writes a deadline into the last eight bytes of a packet, unless the
+/// packet carries a later one already: after several holds the packet
+/// carries the latest deadline it was given, the one it leaves no earlier
+/// than.
 fn stamp_deadline(packet: &mut Packet, at: Nanos) {
+    let at = at.as_u64().max(deadline_of(packet));
     let bytes = packet.bytes_mut();
     let start = bytes.len().saturating_sub(8);
     if let Some(tail) = bytes.get_mut(start..)
         && tail.len() == 8
     {
-        tail.copy_from_slice(&at.as_u64().to_be_bytes());
+        tail.copy_from_slice(&at.to_be_bytes());
     }
 }
 
@@ -111,7 +121,10 @@ impl Module for TestModule {
                 stamp_deadline(pkt, at);
                 Verdict::HoldUntil(at)
             }
-            Act::HoldUntil(at) => Verdict::HoldUntil(Nanos::new(at)),
+            Act::HoldUntil(at) => {
+                stamp_deadline(pkt, Nanos::new(at));
+                Verdict::HoldUntil(Nanos::new(at))
+            }
             Act::Random { drop_below, max_hold } => {
                 let draw = ctx.random_u64();
                 if (draw & 0xFF) < u64::from(drop_below) {
@@ -134,17 +147,32 @@ impl Module for TestModule {
             Act::Replace => Verdict::Replace(SmallVec::from_iter([copy(pkt)])),
             Act::Queued => Verdict::Queued,
             Act::WakeSooner { start } => {
-                let after = start.saturating_sub(self.calls);
-                ctx.wake_at(ctx.now().saturating_add(Nanos::new(after)));
+                ctx.wake_at(Nanos::new(start.saturating_sub(self.calls)));
+                Verdict::Pass
+            }
+            Act::WakeAt { packets, .. } => {
+                let index = usize::try_from(self.calls).unwrap_or(usize::MAX).saturating_sub(1);
+                if let Some(&at) = packets.get(index) {
+                    ctx.wake_at(Nanos::new(at));
+                }
                 Verdict::Pass
             }
         }
     }
 
     fn on_timer(&mut self, ctx: &mut Ctx<'_>) {
-        self.timers.fetch_add(1, Ordering::Relaxed);
-        if let Act::Wake { after, rearm: true } = self.act {
-            ctx.wake_at(ctx.now().saturating_add(Nanos::new(after)));
+        let before = self.timers.fetch_add(1, Ordering::Relaxed);
+        match self.act {
+            Act::Wake { after, rearm: true } => {
+                ctx.wake_at(ctx.now().saturating_add(Nanos::new(after)));
+            }
+            Act::WakeAt { timers, .. } => {
+                let index = usize::try_from(before).unwrap_or(usize::MAX);
+                if let Some(&at) = timers.get(index) {
+                    ctx.wake_at(Nanos::new(at));
+                }
+            }
+            _ => {}
         }
     }
 

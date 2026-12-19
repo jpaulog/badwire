@@ -8,6 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use super::held::Timer;
 use crate::module::Stream;
 use crate::{
     Counters, Ctx, Module, ModuleSettings, ModuleStats, Nanos, Packet, ParamError, Rule, RuleId,
@@ -24,9 +25,11 @@ pub(super) struct ModuleState {
     pub(super) stream: Stream,
     /// What the engine has counted for the module (decision Q37).
     pub(super) stats: ModuleStats,
-    /// The module's pending deadline: one for each module instance and
-    /// scope instance (decision Q12).
-    pub(super) wake: Option<Nanos>,
+    /// The module's pending deadline, one for each module instance and
+    /// scope instance (decision Q12), with the order number of the timer
+    /// entry that stands for it. Only that entry is valid: an older entry
+    /// for the same time, left from a request that was replaced, is not.
+    pub(super) wake: Option<(Nanos, u64)>,
 }
 
 impl ModuleState {
@@ -144,13 +147,14 @@ impl Table {
         self.slots.get_mut(slot).and_then(Option::as_mut).filter(|rule| rule.instance == instance)
     }
 
-    /// Whether the slot holds the instance named and its module at `place`
-    /// waits for a deadline at `at`.
-    pub(super) fn is_armed(&self, slot: usize, instance: u64, place: usize, at: Nanos) -> bool {
-        self.get(slot)
-            .filter(|rule| rule.instance == instance)
-            .and_then(|rule| rule.modules.get(place))
-            .is_some_and(|module| module.wake == Some(at))
+    /// Whether a timer entry is the one that stands for its module's
+    /// pending deadline: its rule is the instance named, and the module at
+    /// its place waits for this very entry.
+    pub(super) fn is_armed(&self, timer: &Timer) -> bool {
+        self.get(timer.slot)
+            .filter(|rule| rule.instance == timer.instance)
+            .and_then(|rule| rule.modules.get(timer.place))
+            .is_some_and(|module| module.wake == Some((timer.at, timer.order)))
     }
 
     /// The rules in checking order. Call [`Table::finish`] first after a

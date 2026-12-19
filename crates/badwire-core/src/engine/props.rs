@@ -26,7 +26,9 @@ fn act() -> impl Strategy<Value = Act> {
         Just(Act::Pass),
         Just(Act::Drop),
         (1_u64..5_000).prop_map(Act::Hold),
-        (0_u64..3_000).prop_map(Act::HoldUntil),
+        // Times around the host's clock, which starts at 1_000_000: some
+        // holds are already over, most are not.
+        (999_000_u64..1_050_000).prop_map(Act::HoldUntil),
         (any::<u8>(), 0_u64..5_000)
             .prop_map(|(drop_below, max_hold)| Act::Random { drop_below, max_hold }),
         (0_u64..3_000, any::<bool>()).prop_map(|(after, rearm)| Act::Wake { after, rearm }),
@@ -151,11 +153,36 @@ struct Host {
     ingested: u64,
     /// Every packet that has left, by sequence number.
     left: BTreeMap<u64, bool>,
-    /// Grows with every command that can end a hold early.
+    /// Grows with every command applied that can end a hold early: a
+    /// pause, a release, a stop, a removal, or a batch with one of them.
     epoch: u64,
-    /// The epoch each packet was ingested in.
-    ingested_in: BTreeMap<u64, u64>,
+    /// The epoch each packet was ingested in, and the engine's time then.
+    ingested_in: BTreeMap<u64, (u64, u64)>,
+    /// The time and sequence number of the last packet sent that no
+    /// command released.
+    last_sent: (u64, u64),
+    /// The time and sequence number of the last packet sent from a hold
+    /// that no command ended.
+    last_held: (u64, u64),
     log: Log,
+}
+
+/// Whether a command can end a hold before its deadline.
+fn ends_holds(op: &Op) -> bool {
+    match op {
+        Op::Pause | Op::ReleaseHeld | Op::StopAll(_) | Op::Remove(_) => true,
+        Op::Batch(ops) => ops.iter().any(ends_holds),
+        _ => false,
+    }
+}
+
+/// Whether a command ends every hold.
+fn ends_all_holds(op: &Op) -> bool {
+    match op {
+        Op::Pause | Op::ReleaseHeld | Op::StopAll(_) => true,
+        Op::Batch(ops) => ops.iter().any(ends_all_holds),
+        _ => false,
+    }
 }
 
 impl Host {
@@ -168,6 +195,8 @@ impl Host {
             left: BTreeMap::new(),
             epoch: 0,
             ingested_in: BTreeMap::new(),
+            last_sent: (0, 0),
+            last_held: (0, 0),
             log: Vec::new(),
         }
     }
@@ -186,7 +215,7 @@ impl Host {
                 let bytes = if *inbound { udp4(*port, 5_000, 0) } else { udp4(5_000, *port, 0) };
                 self.rig.ingest(packet(&bytes, direction, now.saturating_sub(*lag)), now);
                 self.ingested += 1;
-                self.ingested_in.insert(self.ingested, self.epoch);
+                self.ingested_in.insert(self.ingested, (self.epoch, self.engine_time));
             }
             Op::Advance(by) => self.clock += by,
             Op::Poll { back } => {
@@ -205,9 +234,9 @@ impl Host {
             other => {
                 let now = self.time(0);
                 let reply = self.rig.engine.apply(command(other).unwrap(), Nanos::new(now));
-                if reply.is_ok() {
+                if reply.is_ok() && ends_holds(other) {
                     self.epoch += 1;
-                    if matches!(other, Op::Pause | Op::ReleaseHeld | Op::StopAll(_)) {
+                    if ends_all_holds(other) {
                         prop_assert_eq!(
                             self.rig.engine.held_len(),
                             0,
@@ -221,8 +250,11 @@ impl Host {
         self.check()
     }
 
-    /// Takes what a poll handed out, and checks that nothing left twice and
-    /// nothing left before its deadline.
+    /// Takes what a poll handed out, and checks that nothing left twice,
+    /// and that a packet no command released left no earlier than its
+    /// deadline and in the order of the times it was due: the time it left
+    /// its chain, or the deadline it was held to, with equal deadlines in
+    /// arrival order.
     fn drain(&mut self) -> Result<(), TestCaseError> {
         let sent: Vec<_> =
             self.rig.outbox.drain_packets().map(|e| (true, e.into_packet())).collect();
@@ -231,14 +263,30 @@ impl Host {
         for (was_sent, packet) in sent.into_iter().chain(spent) {
             let seq = packet.seq();
             prop_assert!(self.left.insert(seq, was_sent).is_none(), "packet {seq} left twice");
-            let early_release = self.ingested_in.get(&seq) != Some(&self.epoch);
-            if was_sent && !early_release {
+            let ingested = self.ingested_in.get(&seq).copied();
+            let untouched = ingested.filter(|&(epoch, _)| epoch == self.epoch);
+            if let (true, Some((_, at_ingest))) = (was_sent, untouched) {
                 let deadline = deadline_of(&packet);
                 prop_assert!(
                     self.engine_time >= deadline,
                     "packet {seq} left at {} before its deadline {deadline}",
                     self.engine_time
                 );
+                let due = deadline.max(at_ingest);
+                prop_assert!(
+                    due >= self.last_sent.0,
+                    "packet {seq}, due at {due}, left after one due at {}",
+                    self.last_sent.0
+                );
+                self.last_sent = (due, seq);
+                if deadline > at_ingest {
+                    prop_assert!(
+                        (due, seq) > self.last_held,
+                        "held packet {seq}, due at {due}, left after {:?}",
+                        self.last_held
+                    );
+                    self.last_held = (due, seq);
+                }
             }
             self.log.push((seq, was_sent, packet.bytes().to_vec()));
         }

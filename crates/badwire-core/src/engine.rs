@@ -182,7 +182,11 @@ impl fmt::Debug for EngineConfig {
 /// - `Drop`: the packet is dropped.
 /// - `HoldUntil(t)`: the engine holds the packet until `t` and then
 ///   continues it at the next module. A time that is not after `now`
-///   holds nothing: the packet continues at once. A hold that would take
+///   holds nothing: the packet continues at once. A packet that resumes
+///   from a hold during a late [`poll`](Engine::poll) is on its own course
+///   at the deadline it resumed at, not at `now`: a time after that
+///   deadline holds it again, so that it leaves in its place among the
+///   packets of that poll. A hold that would take
 ///   the held packets above [`EngineConfig::held_cap_bytes`] is refused,
 ///   and the packet is dropped and counted as `held_cap_dropped`.
 /// - `Emit(packets)`: as `Pass`, and each packet a module marked as
@@ -299,18 +303,15 @@ impl Timers {
         instance: u64,
         place: usize,
     ) {
-        let next = match module.wake {
-            None => {
-                self.armed = self.armed.saturating_add(1);
-                at
-            }
-            Some(pending) if pending <= at => return,
-            Some(_) => at,
-        };
-        module.wake = Some(next);
+        match module.wake {
+            None => self.armed = self.armed.saturating_add(1),
+            Some((pending, _)) if pending <= at => return,
+            Some(_) => {}
+        }
         let order = self.next_order;
         self.next_order = self.next_order.wrapping_add(1);
-        self.heap.push(Timer { at: next, order, slot, instance, place });
+        module.wake = Some((at, order));
+        self.heap.push(Timer { at, order, slot, instance, place });
     }
 }
 
@@ -328,14 +329,27 @@ struct Work {
 /// that a poll hands packets out in the order of their times.
 enum Wire<'o> {
     Due,
-    Out(&'o mut Outbox),
+    /// During a poll, for a held packet that resumes at its deadline, the
+    /// time of that deadline.
+    Out(&'o mut Outbox, Nanos),
 }
 
 impl Wire<'_> {
     fn send(&mut self, due: &mut VecDeque<(Nanos, Packet)>, now: Nanos, packet: Packet) {
         match self {
             Wire::Due => due.push_back((now, packet)),
-            Wire::Out(out) => out.push_packet(packet),
+            Wire::Out(out, _) => out.push_packet(packet),
+        }
+    }
+
+    /// The time on the packet's own course: `now`, or during a poll the
+    /// deadline the packet resumed at. A hold until a time not after this
+    /// one is over; a later one is held, even if it is not after `now`,
+    /// so that the poll hands the packet out in its place among the others.
+    fn time(&self, now: Nanos) -> Nanos {
+        match self {
+            Wire::Due => now,
+            Wire::Out(_, at) => (*at).min(now),
         }
     }
 }
@@ -586,7 +600,9 @@ impl Engine {
                 // the methods to release it (M2). Until then nothing could
                 // ever release it, so it passes on.
                 Verdict::Pass | Verdict::Queued => module_counts.passed.add_packet(len),
-                Verdict::HoldUntil(at) if at <= now => module_counts.passed.add_packet(len),
+                Verdict::HoldUntil(at) if at <= wire.time(now) => {
+                    module_counts.passed.add_packet(len);
+                }
                 Verdict::HoldUntil(at) => {
                     let total = self
                         .held_bytes
@@ -753,7 +769,7 @@ impl Engine {
                 break;
             }
             self.timers.heap.pop();
-            if self.table.is_armed(timer.slot, timer.instance, timer.place, timer.at) {
+            if self.table.is_armed(&timer) {
                 self.firing.push(timer);
             }
         }
@@ -764,7 +780,7 @@ impl Engine {
     fn fire(&mut self, timer: Timer, now: Nanos) {
         let Some(rule) = self.table.get_mut(timer.slot, timer.instance) else { return };
         let Some(module) = rule.modules.get_mut(timer.place) else { return };
-        if module.wake != Some(timer.at) {
+        if module.wake != Some((timer.at, timer.order)) {
             return;
         }
         module.wake = None;
@@ -782,12 +798,10 @@ impl Engine {
         let timers = &mut self.timers;
         let limit = timers.armed.saturating_mul(2).saturating_add(TIMER_SLACK);
         if timers.heap.len() > limit {
-            timers
-                .heap
-                .retain(|timer| table.is_armed(timer.slot, timer.instance, timer.place, timer.at));
+            timers.heap.retain(|timer| table.is_armed(timer));
         }
         while let Some(timer) = timers.heap.peek() {
-            if table.is_armed(timer.slot, timer.instance, timer.place, timer.at) {
+            if table.is_armed(timer) {
                 break;
             }
             timers.heap.pop();
@@ -816,7 +830,7 @@ impl Engine {
             direction: held.direction,
             captured: held.captured,
         };
-        self.run(held.slot, held.instance, work, now, &mut Wire::Out(out));
+        self.run(held.slot, held.instance, work, now, &mut Wire::Out(out, held.at));
     }
 
     /// Ends the holds the commands of one call decided on: the packets
@@ -886,8 +900,11 @@ impl Engine {
     /// What each command does with held packets (specification, sections
     /// 2 and 10):
     ///
-    /// - [`Command::RuleRemove`] releases the rule's held packets, in
-    ///   order, straight to the wire, before anything after it in a batch.
+    /// - [`Command::RuleRemove`] releases the rule's held packets, which
+    ///   skip the rest of their chain. In a batch, a removal that comes
+    ///   before a `StopAll { discard: true }` decides that its rule's
+    ///   packets are released, and they leave with everything else the
+    ///   batch lets go of, in one capture order.
     /// - [`Command::Pause`] and [`Command::ReleaseHeld`] release every held
     ///   packet in the same way. While paused, every packet passes and no
     ///   module's timer runs.

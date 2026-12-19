@@ -331,6 +331,24 @@ fn nothing_leaves_before_its_deadline() {
 }
 
 #[test]
+fn a_packet_held_again_in_a_late_poll_leaves_in_its_place() {
+    // Packet 1 is held until 100, and its next module holds it until 150.
+    // Packet 2 is held until 120. A poll at 200 is late for all three
+    // times: packet 1 must still leave after packet 2.
+    let mut rig = Rig::new();
+    rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &[Act::Hold(100), Act::HoldUntil(150)]);
+    rig.add(Rule { predicate: port(54), ..rule(2, 0) }, &[Act::Hold(120)]);
+    send_to(&mut rig, 53, 1, 0);
+    send_to(&mut rig, 54, 2, 0);
+    assert_eq!(rig.poll(200), (vec![2, 1], vec![]));
+    let modules = rig.stats();
+    let first = modules.modules(0);
+    assert_eq!(first[1].up.held, count(1, LEN), "the second hold is a hold");
+    assert_eq!(first[1].up.passed, count(1, LEN));
+    assert_eq!(first[1].held_packets, 0);
+}
+
+#[test]
 fn a_hold_that_is_already_over_holds_nothing() {
     let mut rig = Rig::new();
     rig.add(rule(1, 0), &[Act::HoldUntil(5), Act::Pass]);
@@ -420,14 +438,58 @@ fn a_timer_that_asks_for_now_runs_at_the_next_poll_and_not_in_a_loop() {
 
 #[test]
 fn stale_deadlines_do_not_pile_up() {
+    let timers = Arc::new(AtomicU64::new(0));
     let mut rig = Rig::new();
-    rig.add(rule(1, 0), &[Act::WakeSooner { start: 1_000_000 }]);
+    add_module(
+        &mut rig,
+        rule(1, 0),
+        TestModule::counting(Act::WakeSooner { start: 1_000_000 }, &timers),
+    );
+    let mut most = 0;
     for now in 0..10_000 {
         rig.send(1, now);
         let _ = rig.poll(now);
         let (entries, armed) = rig.engine.timer_entries();
+        assert_eq!(armed, 1, "one pending deadline");
         assert!(entries <= 2 * armed + 64 + 1, "{entries} entries for {armed}");
+        most = most.max(entries);
     }
+    assert!(most > 60, "each request replaced the pending one and left a stale entry: {most}");
+    // Every request was earlier than the one before: the last one stands.
+    assert_eq!(rig.next_deadline(), Some(1_000_000 - 10_000));
+    let _ = rig.poll(1_000_000);
+    assert_eq!(timers.load(Ordering::Relaxed), 1, "only the pending deadline runs");
+    assert_eq!(rig.next_deadline(), None);
+}
+
+#[test]
+fn a_replaced_deadline_asked_for_again_runs_once() {
+    // The module asks for 100, then for 50, which replaces it. Its timer at
+    // 50 asks for 100 again, and its timer at 100 asks for 100 once more.
+    // The entry of the first request for 100 must not run the timer a
+    // second time in the poll at 100: a request for `now` runs at the next
+    // poll.
+    let timers = Arc::new(AtomicU64::new(0));
+    let mut rig = Rig::new();
+    add_module(
+        &mut rig,
+        rule(1, 0),
+        TestModule::counting(Act::WakeAt { packets: &[100, 50], timers: &[100, 100] }, &timers),
+    );
+    rig.send(1, 1);
+    rig.send(2, 2);
+    assert_eq!(rig.poll(2), (vec![1, 2], vec![]));
+    assert_eq!(rig.next_deadline(), Some(50));
+    let _ = rig.poll(50);
+    assert_eq!(timers.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.next_deadline(), Some(100));
+    let _ = rig.poll(100);
+    assert_eq!(timers.load(Ordering::Relaxed), 2, "one call at 100");
+    assert_eq!(rig.next_deadline(), Some(100), "the request for now waits for the next poll");
+    let _ = rig.poll(100);
+    assert_eq!(timers.load(Ordering::Relaxed), 3);
+    assert_eq!(rig.next_deadline(), None);
+    assert_eq!(rig.engine.timer_entries(), (0, 0));
 }
 
 #[test]
@@ -618,6 +680,29 @@ fn in_a_batch_the_first_command_that_ends_a_hold_decides() {
 }
 
 #[test]
+fn a_batch_lets_go_of_the_packets_of_several_rules_in_one_capture_order() {
+    let mut rig = Rig::new();
+    rig.add(Rule { predicate: port(53), ..rule(1, 0) }, &[Act::Hold(1_000_000)]);
+    rig.add(Rule { predicate: port(54), ..rule(2, 0) }, &[Act::Hold(1_000_000)]);
+    rig.add(Rule { predicate: port(55), ..rule(3, 0) }, &[Act::Hold(1_000_000)]);
+    // Captured in this order, alternating between the rules; packet 4 is
+    // ingested after packet 5 but was captured before it.
+    send_to(&mut rig, 54, 1, 0);
+    send_to(&mut rig, 53, 2, 1);
+    send_to(&mut rig, 55, 3, 2);
+    send_to(&mut rig, 54, 6, 5);
+    rig.ingest(packet(&udp4(5_000, 53, 5), Direction::Outbound, 4), 6);
+    rig.ingest(packet(&udp4(5_000, 55, 4), Direction::Outbound, 3), 7);
+    let batch = Command::Batch(vec![
+        Command::RuleRemove(RuleId(3)),
+        Command::RuleRemove(RuleId(1)),
+        Command::RuleRemove(RuleId(2)),
+    ]);
+    assert!(rig.apply(batch, 10).is_ok());
+    assert_eq!(rig.poll(10), (vec![1, 2, 3, 4, 5, 6], vec![]));
+}
+
+#[test]
 fn released_packets_are_counted_for_their_rule_and_module() {
     let mut rig = holding();
     rig.send(1, 0);
@@ -727,8 +812,10 @@ fn the_pass_only_mark_comes_before_pause_overload_and_rules() {
     let mut marked = packet(&udp4(1, 53, 1), Direction::Outbound, 0);
     marked.mark_pass_only();
     rig.ingest(marked, 1_000);
-    // It was not even measured: the next packet, with no lag, is held.
-    late(&mut rig, 53, 2, 0);
+    // It was not even measured. Had its lag of 1000 put the engine behind,
+    // the next packet's lag of 60, not below half the threshold, would keep
+    // it behind, and the packet would be dropped. It is held.
+    late(&mut rig, 53, 2, 60);
     assert_eq!(rig.poll(1_000), (vec![1], vec![]));
     assert_eq!(rig.health(), Health { buffer_bypass: 1, ..Health::default() });
 

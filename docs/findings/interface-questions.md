@@ -1260,7 +1260,9 @@ This is a §10 matter.
 
 ## Questions from M1's engine core (task M1-02)
 
-Task M1-02 built the engine core behind the interfaces of task M1-01: the rule table, the chain, the scheduler of held packets, the ChaCha8 streams, what each control change does to held packets, the held-packet cap, the overload rule, the statistics and the factory of Q43. It met eight places where the spec is silent. None changes a public signature. Each has a proposed answer and no decision: they are **open for the maintainer**. Where the answer is behaviour, the spec says the same in the same commit, and where it touches the fail-open rules of §10 the code takes the form that passes more traffic. Q44, Q45 and Q47 touch §10, as do the overload reading of Q37 and the open layer of Q34 above.
+Task M1-02 built the engine core behind the interfaces of task M1-01: the rule table, the chain, the scheduler of held packets, the ChaCha8 streams, what each control change does to held packets, the held-packet cap, the overload rule, the statistics and the factory of Q43. It met eight places where the spec is silent. None of the eight changes a public signature. Each has a proposed answer and no decision: they are **open for the maintainer**. Where the answer is behaviour, §2, §8 or §10 says the same, and where it touches the fail-open rules of §10 the code takes the form that passes more traffic.
+
+The task changed the public interface in two ways, both for human review: `Reply` and `EngineError` are no longer `Copy` (its own commit, asked for in review, so that a variant that owns memory can join either type later), and `Engine` is no longer `Sync`, because it now holds `Box<dyn Module>` and §13 declares `Module: Send` only. Nothing in the workspace copied either type or needed `Engine: Sync`. Q44, Q45 and Q47 touch §10, as do the overload reading of Q37 and the open layer of Q34 above.
 
 | # | Question | Proposed answer | §10 |
 | --- | --- | --- | --- |
@@ -1281,7 +1283,7 @@ Task M1-02 built the engine core behind the interfaces of task M1-01: the rule t
 
 **Proposed answer.** Until the queues exist, `Queued` is taken as `Pass`: the packet continues at once and the module's `passed` counts it. No module of M1 returns it. This passes traffic that a stuck queue would keep.
 
-**What the code does.** As proposed, with a `TODO(interface-questions Q10)` at the verdict, and a test (`queued_passes_on_until_modules_can_release_from_a_queue`). The documentation of `Engine` says so.
+**What the code does.** As proposed, with a `TODO(interface-questions Q10)` at the verdict, and a test (`queued_passes_on_until_modules_can_release_from_a_queue`). The documentation of `Engine` and §2, Packet path, step 4 say so.
 
 ### Q45. While the engine is paused, are packets counted, and do module timers run?
 
@@ -1289,7 +1291,7 @@ Task M1-02 built the engine core behind the interfaces of task M1-01: the rule t
 
 **The problem.** The spec does not say whether a packet that passes during a pause counts as `matched` for the rule that would have claimed it, nor whether the wake-ups modules asked for still run.
 
-**Proposed answer.** A paused engine does not match: a packet passes and counts for no rule and no module, and no health counter counts it, since the pause was asked for. A module's wake-up does not run while paused, and `next_deadline` leaves it out, so a paused engine wakes the host only for packets; the wake-ups that came due run at the first `poll` after `Resume`. Counting paused packets as matched would make `matched` say a rule saw traffic it did not impair. Running timers while paused would let a module send forged packets, or (from M2) release queued ones, while the user asked it to stop.
+**Proposed answer.** A paused engine does not match: a packet passes and counts for no rule and no module, and pausing adds no counter of its own, since the pause was asked for. The checks ahead of the pause still count: a "pass only" packet as `buffer_bypass`, one that does not parse as `unparsed_passed`. A module's wake-up does not run while paused, and `next_deadline` leaves it out, so a paused engine wakes the host only for packets; the wake-ups that came due run at the first `poll` after `Resume`. Counting paused packets as matched would make `matched` say a rule saw traffic it did not impair. Running timers while paused would let a module send forged packets, or (from M2) release queued ones, while the user asked it to stop.
 
 **What the code does.** As proposed, with tests (`no_timer_runs_while_paused` and the pause tests of item 5). §2's `Pause` bullet says both.
 
@@ -1301,7 +1303,9 @@ Task M1-02 built the engine core behind the interfaces of task M1-01: the rule t
 
 **Proposed answer.** It holds nothing: the packet continues at the next module at once, the module's `passed` counts it, and `held` does not. It takes no room under the cap and cannot be tail-dropped there.
 
-**What the code does.** As proposed, with a test (`a_hold_that_is_already_over_holds_nothing`). §2, Packet path, step 4 says so.
+A packet that resumes from a hold during a late `poll` is on its own course at the deadline it resumed at. A later module's hold is compared with that deadline, not with `now`: a hold after it holds the packet again, even if it is not after `now`, and the poll hands the packet out in its place among the others. Comparing with `now` would send it at once, ahead of packets due before its new deadline.
+
+**What the code does.** As proposed, with tests (`a_hold_that_is_already_over_holds_nothing`, `a_packet_held_again_in_a_late_poll_leaves_in_its_place`). §2, Packet path, step 4 says so.
 
 ### Q47. Several commands of one batch end the same held packet
 
@@ -1313,7 +1317,7 @@ This is a §10 matter.
 
 **Proposed answer.** The first command of the batch that ends a hold decides whether that packet is released or discarded. Every packet the batch lets go of leaves in one capture order, after the whole batch is applied. This follows the order the user wrote, and in the example passes the packets of rule 1.
 
-**What the code does.** As proposed. The engine records each command's decision for each rule and the decision for all held packets, keeps the first, and ends the holds once, at the end of `apply`. Tests: `in_a_batch_the_first_command_that_ends_a_hold_decides`, and the property test of conservation across commands. §2 (Commands, `Batch`) says so.
+**What the code does.** As proposed. The engine records each command's decision for each rule and the decision for all held packets, keeps the first, and ends the holds once, at the end of `apply`. Tests: `in_a_batch_the_first_command_that_ends_a_hold_decides`, `a_batch_lets_go_of_the_packets_of_several_rules_in_one_capture_order`, and the property test of conservation across commands. §2 (Commands, `Batch`) says so.
 
 ### Q48. A module asks for a wake-up at or before the time of the call that fires it
 
@@ -1331,9 +1335,9 @@ This is a §10 matter.
 
 **The problem.** With a threshold of zero, any lag above zero puts the engine behind, and no lag is below zero, so it never returns to normal.
 
-**Proposed answer.** Take the rule as written and document it: zero suits tests only. Refusing it would need an error from `Engine::new`, which returns no `Result`. Under the default policy a stuck "behind" passes traffic.
+**Proposed answer.** Take the rule as written and document it: zero suits tests only. Refusing it would need an error from `Engine::new`, which returns no `Result`. Under the default policy a stuck "behind" passes traffic. **Under `overload: drop` it drops every packet a rule claims, for good**, which is a §10 matter: the user chose both settings, but the maintainer may prefer that zero means "never behind", or that the host refuses zero. The code takes the rule as written.
 
-**What the code does.** As proposed: the documentation of `EngineConfig::overload_lag` says so, and the comparison is exact (`2 * lag < threshold`) so that an odd threshold loses no half nanosecond.
+**What the code does.** As proposed: the documentation of `EngineConfig::overload_lag` and §10 say so, and the comparison is exact (`2 * lag < threshold`) so that an odd threshold loses no half nanosecond.
 
 ### Q50. How are the packets a module adds counted, and how are they numbered?
 
@@ -1346,7 +1350,7 @@ This is a §10 matter.
 - `Replace`: the original counts as `dropped` for the module and the rule, its buffer is spent, and the replacements are marked forged and go to the wire.
 - The extra packets keep the sequence number the module gave them. Q4 and Q28 decided that they come from the engine's reserve and are numbered by the engine from M2 on; the `TODO(interface-questions Q4, Q28)` stays at the verdict.
 
-**What the code does.** As proposed, with tests (`emit_*` and `replace_*` in the chain tests). The counter of §2 for an empty reserve ("a counter says so") arrives with the reserve.
+**What the code does.** As proposed, with tests (`emit_*` and `replace_*` in the chain tests). §8 says how such packets are counted. The counter of §2 for an empty reserve ("a counter says so") arrives with the reserve.
 
 ### Q51. Which packets does the lag measurement see?
 
@@ -1356,7 +1360,7 @@ This is a §10 matter.
 
 **Proposed answer.** Every packet except a "pass only" one is measured, before it is parsed: the lag is a property of the capture path, not of the rules. A "pass only" packet is not measured, because Q40 puts its check ahead of everything. A capture time after `now` is a lag of zero.
 
-**What the code does.** As proposed, with tests (`a_capture_time_after_now_is_no_lag`, the overload tests of item 6).
+**What the code does.** As proposed, with tests (`a_capture_time_after_now_is_no_lag`, `the_pass_only_mark_comes_before_pause_overload_and_rules`, the overload tests of item 6). §10's row "Engine falls behind" says so, with the threshold of zero of Q49.
 
 ### Smaller choices of task M1-02
 
@@ -1364,7 +1368,10 @@ This is a §10 matter.
 | --- | --- | --- |
 | The order of packets a command lets go | Capture time (clamped to the time of ingest), then sequence number, then the order the holds began, which separates duplicates that share a number. This is §10's "in order" | §10 |
 | What a packet released early does | It skips the rest of its chain and leaves at once. It counts as `passed` for its module and its rule; discarded, as `dropped` for both. A packet whose rule no longer exists after the command (`StopAll`) is counted for no rule, since the rule's counters went with it | Q37 |
-| Equal times in one `poll` | Packets that had left their chain first, then held packets, then module wake-ups | §2 |
+| Equal times in one `poll` | Packets that had left their chain first, then held packets, then module wake-ups. §2, Packet path, step 4 says so | §2 |
+| Which timer entry is valid | Each module keeps the order number of the one entry that stands for its pending deadline. An entry left from a replaced request is stale even when the module later asks for the same time again, so a timer never runs twice in one poll. Test: `a_replaced_deadline_asked_for_again_runs_once` | Q12, Q48 |
+| `Reply` and `EngineError` | No longer `Copy`; still `Clone`, `Debug`, `PartialEq` and `Eq`. An interface change, for human review | Q15 |
+| A module sees the capture time as captured | The engine clamps a capture time after `now` for its own use only; `meta().captured_at` stays as the backend gave it. A module that runs a delay from the capture time (§2, Time) must clamp it to `ctx.now()` itself: task M1-03's `delay` | §2 |
 | A hold refused at the cap | `dropped` for the module and the rule and `held_cap_dropped`; `held` does not count it. The cap compares the sum of the buffer capacities of the held packets with `held_cap_bytes`; a hold that would take the sum above it is refused | Q38, §10 |
 | How the rules are kept | A sorted map from identity to a slot, a list of slots in checking order rebuilt once for each call to `apply`, and an instance number for each rule added, which orders equal priorities and tells a held packet or a wake-up of a removed rule from those of a rule added again under its identity. No hash map: Q9's hasher still waits for the flow table | Q32, Q33 |
 | Stale wake-ups | A removed rule's wake-ups stay in the timer heap and are skipped; the heap is compacted when it holds more than twice the valid ones plus 64 | Q12 |
@@ -1385,4 +1392,5 @@ This is a §10 matter.
 - Each SIMD backend of `chacha20` gives the same numbers: two tests pin the first numbers of two streams, which shows it for the backend this machine picks and the one CI's machines pick, not for every backend.
 - No rule ran on live traffic, and none may until the exemption list of Q41 exists. Nothing was run in the VM.
 - No cost was measured. The costs in the documentation of `Engine` are by construction.
+- The property `packets_are_conserved_and_never_leave_early` exempts from its deadline and order checks every packet ingested before a command that can end a hold, the removal of any rule included, since the test host does not track which rule claimed a packet. The unit tests of item 5 check the released packets exactly.
 - The commit gate ran on Windows only; CI runs the Linux build.
