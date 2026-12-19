@@ -67,6 +67,7 @@ cargo xtask vm-setup --check
 cargo xtask vm-test --suite smoke|full|soak
 cargo xtask vm-test --filter <test-id>
 cargo xtask vm-test --filter T-DRV-1 --variant <name>
+cargo xtask vm-test --filter T-DRV-2
 ```
 
 - `vm-setup --check` reports what is missing and changes nothing; `vm-test` runs it first and
@@ -78,9 +79,19 @@ cargo xtask vm-test --filter T-DRV-1 --variant <name>
   the host, and without it the run is refused before the VM is touched. Such a run takes a
   `badwire doctor` report before and after the tests, stops before any test when the first is
   not clean, and ends with a second restore of the checkpoint (§12).
+- A run of T-DRV-2 needs all five official archives, those of `[windivert]` and
+  `[windivert.variants]`. It takes no doctor report, restores the checkpoint before each release
+  and once more at the end, and loads a release only when the VM's Windows Driver Policy reads
+  `enforcement`; in any other mode nothing is copied or loaded (§12). So it needs a VM whose
+  policy enforces, named with `--config`: on the test VM of `xtask.toml` it ends as an error,
+  not run under enforcement. When Windows blocks all five it fails, and the fallback decision
+  is a person's.
 - `--variant` loads another official WinDivert release that `xtask.toml` names under
   `[windivert.variants]`. It takes no doctor report, and a `summary.json` whose `variant` is
   set does not show that T-DRV-1 passed (§12).
+- T-DRV-2 runs only in a run of its own, never with `--variant`. In any selection that holds
+  another test it is an error, so `--suite full` alone does not pass; how that fits M9's exit
+  gate is open (§12, Selection).
 - Runs write to `target/vm-results/<timestamp>/`; `latest/` is the last run that finished. There
   is no `latest` during a run or after an interrupted one, and a `latest is STALE` warning means
   it shows another run (§12). Failures exit non-zero.
@@ -88,6 +99,9 @@ cargo xtask vm-test --filter T-DRV-1 --variant <name>
   `duration_s`, `result`, `reason`, `windows_build`, `vm`, `variant`, `warnings`, `steps[]`,
   `artefacts` and `tests[]` (`id`, `result`, `duration_s`, `message`, `artefacts`: paths relative
   to the run folder; open them to diagnose a failure). Retries follow §12's flake policy.
+- In a run of T-DRV-2, each step of a round names its release under `steps[].variant`, and
+  `t_drv_2` holds the `verdict` and one entry in `rounds[]` for each release. `t_drv_2` is null
+  in every other run (§12).
 
 ## Safety rules
 
