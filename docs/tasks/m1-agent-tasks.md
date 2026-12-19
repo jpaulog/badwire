@@ -173,7 +173,8 @@ statistics.
 
 ```text
 Task M1-03: the delay, loss and blackhole modules, with golden traces.
-Read first: AGENTS.md; docs/findings/interface-questions.md, Q32 to Q43;
+Read first: AGENTS.md; docs/findings/interface-questions.md, Q32 to Q52, with "Smaller choices
+of task M1-02" and "Not verified in task M1-02";
 docs/spec/badwire-spec.md sections 4 (Behaviour common to all modules,
 Timing, Loss, Definition of done for a module), 11 (Targets) and 12 (Tier 1, the rows
 T-PASS-1, T-DELAY-1 and T-LOSS-1 of the catalog); the tc-netem manual page for `loss` and its
@@ -184,14 +185,26 @@ crates/badwire-divert/src/sim/** for a pcap writer if the golden traces need one
 docs/findings/, Cargo.lock.
 
 Implement in badwire-core, each as a Module behind the settings of M1-01:
-1. `delay` with a constant `time`: the delay runs from the capture timestamp, and a packet
-   captured late is not delayed twice.
+1. `delay` with a constant `time`: the verdict is `HoldUntil(ctx.arrived() + time)` (Q52). The
+   delay then runs from the capture timestamp, a packet captured late is not delayed twice, and
+   two delays in one chain add up however late the host polls. Never count a hold from
+   `ctx.now()`.
 2. `loss`, random: each packet is dropped with probability `rate`; `correlation` has the meaning
    it has in netem. State the formula in the doc comment and in the spec if it is not there.
 3. `blackhole`: every packet is dropped.
 All three: a live parameter change through `set_param`, and no allocation per packet. The
 engine counts (decision Q37), so `stats` returns the default; replace the pass-through modules
-and the test that names them (decision Q43).
+and the test that names them (decision Q43). Remove the two
+`cfg_attr(not(test), expect(dead_code))` attributes, on the accessors of `LossSettings` and on
+`Packet::recycle`, once the code uses what they cover; leave one in place if it still covers
+nothing. Draw random numbers only through `ctx.random_u64`.
+
+What the engine does with a verdict, which the modules rely on (Q44, Q46, Q52):
+- A hold until a time that is not after the time it is compared with holds nothing. At ingest
+  that time is `now`; for a packet that resumes from a hold it is the deadline it resumed at, so
+  in a late poll a hold that is not after `now` can still hold the packet.
+- `Queued` passes the packet on.
+- No rule may run on live traffic until the exemption list of Q41 exists.
 
 Tests, written first:
 - Deterministic unit tests on the virtual clock for each module, including rates of 0 and 1, a
@@ -199,16 +212,22 @@ Tests, written first:
 - A statistical test for each of `loss` and `delay`, over at least 100,000 packets with a fixed
   seed: the loss rate within 4 standard errors at 1%, 5% and 30%; the correlation of successive
   loss decisions; every delayed packet released at its deadline and never before.
-- A chain test: `delay` then `loss` runs `loss` after the hold.
+- Chain tests: `delay` then `loss` runs `loss` after the hold; `delay` then `delay` releases at
+  the capture time plus both times, with a poll on time and with one poll late for both.
 - Golden traces in crates/badwire-divert/tests: a pcap in, a rule and a seed, and the pcap that
   comes out through SimBackend, compared with a committed snapshot; one for each module and one
-  for an empty chain (the tier 1 form of T-PASS-1). The input captures are synthetic, built by
-  the test code or committed as small files; no capture of real traffic is committed.
+  for an empty chain (the tier 1 form of T-PASS-1). Section 12 defines a golden trace as "pcap
+  and event log out": the snapshot also holds the events the engine put in the outbox. The
+  engine of M1 emits none; keep the snapshot's form and say so in the report, and add no event.
+  The input captures are synthetic, built by the test code or committed as small files; no
+  capture of real traffic is committed.
 
 Rules:
 - A test pump that moves packets from SimBackend to the engine and back belongs to the tests. It
   is not the host loop: no watchdog, no protected ports, no threads.
 - Tolerances are computed from the sample size, never tuned until the test passes.
+- Section 13 lists "seeded streams; golden traces" under M2. This task brings the traces of
+  three modules forward; say so in the report, and change no milestone row.
 - Do not claim a module done: the VM test, the schema, the CLI flag, the Lua binding and the
   reference page are not part of this task. List them as open for each module.
 
