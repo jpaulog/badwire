@@ -1003,7 +1003,7 @@ The decisions add no dependency. `Verdict::Replace` uses `smallvec`, which the f
 
 ## Questions from M1's interface freeze (task M1-01)
 
-Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met twelve places where the spec is silent or where a decision could not be applied as written. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Each now ends with a decision, taken on 19 December 2026 by Claude in the way the maintainer asked for the questions above, so that the engine work can go on; like those, they take effect when the maintainer approves the pull request, and until then they are proposals the code is built on. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
+Task M1-01 turned the decisions that name M1 into types in `badwire-core`. It met twelve places where the spec is silent or where a decision could not be applied as written. Each has a proposed answer, and the code takes the smallest form of it, so that tasks M1-02 and M1-03 can build. Each now ends with a provisional decision, recorded on 19 December 2026 by Claude without being asked, so that the engine work could go on. The maintainer asked Claude to decide the 31 questions above, not these twelve. They are proposals the code is built on, and none takes effect until the maintainer approves the pull request. In Q36, the part about a rule's identity entering the derivation is Claude's addition to the proposal. Where that form is behaviour, the spec says the same, in the same commit; those sentences take effect when the maintainer approves the change, as the decisions above did.
 
 Everything in this section is an interface change under `AGENTS.md` ("Needs human review"). Q40 and Q41 touch §10.
 
@@ -1125,7 +1125,13 @@ The meaning of each counter is in the documentation of `Counters`, and §8 gains
 
 **What the code does.** The types, and `Ctx::stats`. The engine of this task matches nothing, so every rule and module counter is zero. `ModuleStats` and `RuleStats` are `Clone` and not `Copy`, so that the histograms of §8 can join them later; `Count`, `Counters` and `Health` are `Copy`.
 
-**Decision: as proposed.** A packet that bypasses its chain because the engine is behind is not matched against the rules at all: the bypass comes before matching, which is the cheapest path when the engine is late, and only `overload_bypass` counts it.
+**Decision: as proposed.**
+
+**Open for the maintainer: does the overload bypass come before or after rule matching?** This is a §10 matter. §10 says that above `overload_lag` "packets bypass the chain unmodified and `overload_bypass` counts them". Two readings:
+- **Before matching.** Every packet that arrives while the engine is behind skips matching and is counted. It is the cheapest path when the engine is late, but `overload_bypass` then also counts traffic that no rule wanted, which had no chain to bypass.
+- **After matching.** Matching still runs. A packet no rule claims passes as always and is not counted. A packet a rule claims bypasses that rule's chain: it passes unmodified at once, `overload_bypass` counts it, and it counts as `matched` and `passed` for the rule, so `matched = passed + dropped + held_packets` still holds; no module counter moves. Under `overload: drop` such a packet is dropped instead, `overload_dropped` counts it, and it counts as `matched` and `dropped` for the rule. `overload_bypass` then means "packets a rule should have impaired and did not".
+
+The code of task M1-02 takes the second reading, in one place (`Engine::overload_fate`), so the first is a small change. An earlier form of this decision took the first; it was withdrawn before task M1-02 built either.
 
 ### Q38. Two counters §8 requires and does not name
 
