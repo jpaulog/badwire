@@ -11,6 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The engine parses each packet once and keeps what it found (specification,
+# section 2, Packet path). `badwire-packet` is `no_std` and never allocates.
+badwire-packet = { path = "../badwire-packet" }
 # `Verdict::Emit` and `Verdict::Replace` carry up to two packets inline
 # (specification, section 13).
 smallvec = { version = "1.16.6", default-features = false }

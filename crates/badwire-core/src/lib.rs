@@ -35,12 +35,16 @@
 
 extern crate alloc;
 
+/// The IP version of a packet, for [`Predicate::ip_version`].
+pub use badwire_packet::IpVersion;
+
 mod command;
 mod engine;
 mod event;
 mod module;
 mod outbox;
 mod packet;
+mod rule;
 mod time;
 
 pub use command::{Command, EngineError, Reply};
@@ -50,5 +54,9 @@ pub use module::{Ctx, Module, ModuleStats, ParamError, Value, Verdict};
 pub use outbox::{OutPacket, Outbox, Request};
 pub use packet::{
     Checksums, Direction, MAX_PACKET_LEN, Packet, PacketError, PacketMeta, SMALL_PACKET_LEN,
+};
+pub use rule::{
+    AddrRange, DelaySettings, LossSettings, ModuleSettings, PortRange, Predicate, PredicateError,
+    Rule, RuleId,
 };
 pub use time::Nanos;
