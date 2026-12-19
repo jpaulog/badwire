@@ -134,9 +134,11 @@ impl core::error::Error for PacketError {}
 /// packet, so that a packet is parsed once (specification, section 2,
 /// Packet path, step 2).
 ///
-/// Both offsets were inside the packet when it was parsed. Whatever reads
-/// at them still checks the length: a module may have changed the packet
-/// in place since.
+/// The layout describes the packet as it was captured. The engine matches
+/// rules against it before any module runs. A module that changes the
+/// packet in place keeps the length, so both offsets stay inside the
+/// packet, but the other fields may no longer describe the bytes: whatever
+/// reads the layout after a module has run checks what it reads.
 // TODO(interface-questions Q39): this is the engine's own, private summary,
 // taken from the public getters of `badwire_packet::IpPacket`. Decision Q6
 // asks `badwire-packet` to make its layout public, with a way to build a
@@ -446,10 +448,15 @@ impl Packet {
     /// spare buffer it keeps in reserve, because its pool had no other.
     /// The buffer then comes back with the next poll, so a shortage of
     /// buffers lets traffic through unimpaired and never blocks it. The
-    /// host may set the mark before or after it fills the buffer: nothing
-    /// but [`Engine::ingest`](crate::Engine::ingest) removes it. Ingest
-    /// takes the mark off and counts the packet as `buffer_bypass`, so a
-    /// buffer never carries the mark into its next use.
+    /// host may set the mark before or after it fills the buffer: on the
+    /// way in, nothing but [`Engine::ingest`](crate::Engine::ingest)
+    /// removes it. Ingest takes the mark off and counts the packet as
+    /// `buffer_bypass`.
+    ///
+    /// Only the host's mark has an effect. The engine reads the mark at
+    /// ingest and nowhere else, and it hands no packet back with the mark
+    /// on, so a module that sets it changes nothing, and a buffer never
+    /// carries the mark from the engine into its next use.
     pub fn mark_pass_only(&mut self) {
         self.pass_only = true;
     }
@@ -575,6 +582,14 @@ mod tests {
         assert!(packet.is_empty());
         assert_eq!(packet.set_bytes(&[]), Ok(()));
         assert_eq!(packet.set_bytes(&[1]), Err(PacketError::TooLarge { len: 1, capacity: 0 }));
+    }
+
+    #[test]
+    fn a_packet_value_stays_small() {
+        // The engine moves packets by value between its queues and the
+        // outbox, so what a packet carries beside its buffer is kept to a
+        // few words.
+        assert!(size_of::<Packet>() <= 12 * size_of::<u64>(), "{}", size_of::<Packet>());
     }
 
     #[test]

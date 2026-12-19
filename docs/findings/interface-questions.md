@@ -977,9 +977,9 @@ These parts of the decisions are not in the draft: the task builds no behaviour,
 
 Three points for M1's interface-freeze change. They are recorded here only; the draft is not changed:
 
-- **`'static` on the parts.** The associated types of `PacketBackend` (`Receiver`, `Sender`, `Control`) have no `'static` bound. A host that moves the parts to threads it spawns needs one. `SimBackend`'s parts are `'static`; the trait does not say so.
+- **`'static` on the parts.** The associated types of `PacketBackend` (`Receiver`, `Sender`, `Control`) have no `'static` bound. A host that moves the parts to threads it spawns needs one. `SimBackend`'s parts are `'static`; the trait does not say so. **Still open:** task M1-01 may not touch `badwire-divert`.
 - **`Outbox::drain_*`.** They return `alloc::vec::Drain`, which ties the frozen API to `Vec`. `impl Iterator<Item = ...> + '_` would not. **Done in task M1-01:** the four methods return `impl Iterator`, and a `compile_fail` doc test shows that a caller cannot name the collection.
-- **How backend-level VM tests run.** §12's harness steps install the service and drive it through `badwire-client` (steps 3 and 4). M1 has no service: it has `badwire apply --standalone`, and `badwired` arrives in M3. This holds for T-PASS-1 as much as for T-SAFE-4 and T-SEND-1. M0-08 or M1 must define how a VM test runs against the backend or the standalone process.
+- **How backend-level VM tests run.** §12's harness steps install the service and drive it through `badwire-client` (steps 3 and 4). M1 has no service: it has `badwire apply --standalone`, and `badwired` arrives in M3. This holds for T-PASS-1 as much as for T-SAFE-4 and T-SEND-1. M0-08 or M1 must define how a VM test runs against the backend or the standalone process. **Still open:** it is not part of task M1-01.
 
 ## Dependencies added
 
@@ -1013,11 +1013,11 @@ Everything in this section is an interface change under `AGENTS.md` ("Needs huma
 | Q33 | In what order are rules of equal priority checked? | In the order they were added; a priority is an `i32` | Yes |
 | Q34 | How much of a target does the minimal predicate hold? | One optional value for each of seven keys | Yes |
 | Q35 | Where are the input limits on rules enforced? | By whatever decodes rules from a client, not by the engine | Yes: the engine has none |
-| Q36 | How does a module read random numbers? | `Ctx::random_u64`, from a scope the engine keeps | Yes, over a stand-in generator |
+| Q36 | How does a module read random numbers? | `Ctx::random_u64`, from the stream of its module instance | Yes, over a stand-in generator |
 | Q37 | Who counts: the engine or each module? | The engine counts what a verdict shows; a module only what the engine cannot see | The types only; nothing counts yet |
 | Q38 | Two counters §8 requires and does not name | `held_cap_dropped` and `overload_dropped` | Yes, both zero until M1-02 |
 | Q39 | Q6 asks `badwire-packet` to make its layout public | Later, with the first module that needs a view (M2) | A private layout in `badwire-core` |
-| Q40 | Who removes the "pass only" mark, and which counter counts such a packet? | `Engine::ingest` removes it; only `buffer_bypass` counts it | Yes |
+| Q40 | Who removes the "pass only" mark, and which counter counts such a packet? | `Engine::ingest` removes it, and no packet leaves the engine with it; only `buffer_bypass` counts it | Yes |
 | Q41 | Where do the engine's exemption list and `--allow-protected` go? | `EngineConfig` and a field of `Rule`, with the standalone host | No |
 | Q42 | What range has `correlation`, and can settings be read back? | 0 to 1; no getters until something outside the crate reads them | Yes |
 
@@ -1064,7 +1064,7 @@ Everything in this section is an interface change under `AGENTS.md` ("Needs huma
 
 **Proposed answer.**
 1. One optional value for each key: `direction`, `ip_version`, `protocol`, `local_addrs`, `remote_addrs`, `local_ports`, `remote_ports`. `None` means "any", and the set constraints combine with AND. M1's tests need no list: a rule for TCP and one for UDP do what `protocol: [tcp, udp]` does. `Predicate` has public fields and a `Default`, as Q30 decided for `EngineConfig`, so a field added in M3 breaks no caller, and lists, `not` and groups can be built as types around it.
-2. The local end is the source of an outbound packet and the destination of an inbound one. A loopback packet is captured once, as outbound (§5, Direction and loopback), so its source is its local end. The flow table changes that in M4, when the engine knows which end began the connection.
+2. The local end is the source of an outbound packet and the destination of an inbound one. A loopback packet is captured once, as outbound, and until the flow table arrives (M4) the engine takes it as that: its source is its local end, and a predicate for the inbound direction does not match it. **This is narrower than §5**, where `up` on a loopback flow means from the connection's initiator to its listener: the engine cannot know the initiator without the flow table. The user documentation of M1 must say so.
 3. No. A constraint on ports matches only a packet whose TCP or UDP header was parsed. A packet of another protocol and a later IP fragment do not match and pass unimpaired. A rule with a port therefore impairs only the first fragment of a fragmented datagram, which the user documentation must say until the flow table can follow fragments.
 4. Any first and last address of one family, both included. A prefix and a single address are such ranges, and a WinDivert filter can state one with two comparisons. An IPv4-mapped IPv6 address is an IPv6 address. `AddrRange::new` refuses two families and a reversed range; `PortRange::new` refuses a reversed range.
 
@@ -1091,9 +1091,9 @@ The predicate is read from outside the crate through its public fields and the `
 **Spec text.** §2: "Randomness comes from per-rule, per-module ChaCha8 streams derived from the run seed." §4: "Each module instance has its own PRNG stream." §13: "`ctx` gives the time, this module's PRNG stream". Task M1-01: "Decide how a module reads random numbers so that no module can reach another's stream."
 
 **Proposed answer.**
-- `ModuleScope` is what the engine keeps for one module instance in one scope instance. It holds the stream, and later the pending deadline (Q12), the per-scope state and the queue (Q10). `Ctx` borrows exactly one for a call.
+- The stream belongs to the module instance, as §4 says, whatever the module's `scope`: with `scope: flow` the flows of a rule share the module's stream, so that "the nth packet of each rule" (§6) gets the same decision in every run. The counters and the per-scope state belong to the scope instance (Q12). A `Ctx` therefore borrows its parts separately: the stream from the module instance, the counters from the scope instance, and from M2 a spare from the engine's reserve (Q4) and the queue (Q10).
 - `Ctx::random_u64` returns the next 64 bits of that stream. `Ctx` gives out numbers and never the stream or its type, so no generator crate is in the public interface, and a module has nothing through which to reach another stream.
-- `Ctx::new(now, &mut scope)` replaces `Ctx::new(now)`. With the old form a context made for each call would start its stream again each time, so a module's own tests could not draw a sequence. `ModuleScope::new(seed)` is for those tests. `Ctx::new` and `Ctx::requested_wake` stay public, as Q14 and Q30 decided; only the parameter is new.
+- `ModuleEnv` holds one part of each kind in one value, for a module's own tests, which have no engine. `Ctx::new(now, &mut env)` replaces `Ctx::new(now)`. With the old form a context made for each call would start its stream again each time, so a test could not draw a sequence. `Ctx::new` and `Ctx::requested_wake` stay public, as Q14 and Q30 decided; only the parameter is new. Because `Ctx` borrows the parts separately, `ModuleEnv` can gain a reserve and a queue in M2 with no change to `Ctx::new`, and the engine builds its contexts through a private constructor of its own.
 - One method only. A module derives what it needs from 64 bits. A helper for a fraction from 0 to 1 can be added in task M1-03 if `loss` wants one, as an addition.
 
 **Still open for task M1-02, which builds the streams.**
@@ -1122,7 +1122,7 @@ The meaning of each counter is in the documentation of `Counters`, and §8 gains
 
 **Alternatives.** Each module counts its own verdicts and the engine counts only for rules: nothing in the engine per module, but the counters are wrong for every held packet that does not leave at its deadline, and every module repeats the same counting.
 
-**What the code does.** The types, and `Ctx::stats`. The engine of this task matches nothing, so every rule and module counter is zero.
+**What the code does.** The types, and `Ctx::stats`. The engine of this task matches nothing, so every rule and module counter is zero. `ModuleStats` and `RuleStats` are `Clone` and not `Copy`, so that the histograms of §8 can join them later; `Count`, `Counters` and `Health` are `Copy`.
 
 **Decision: open.**
 
@@ -1156,9 +1156,9 @@ This is a §10 matter.
 
 **The problem.** A mark that stays on a buffer makes every later packet in that buffer bypass the rules, unseen. A mark that is removed too early, by `set_bytes` when the backend fills the spare for example, lets the engine hold the packet in the host's last spare, and capture then stalls. The spec also does not say what counts a pass-only packet that does not parse.
 
-**Proposed answer.** Only `Engine::ingest` removes the mark, and it always does. The host may set the mark before or after it fills the buffer. The engine looks at the mark before anything else: a marked packet is not parsed, is counted as `buffer_bypass` and by no other health counter, and is due at once. Task M1-02 keeps this check ahead of pause, overload and rule matching.
+**Proposed answer.** On the way in, only `Engine::ingest` removes the mark, and it always does. The host may set the mark before or after it fills the buffer. The engine reads the mark at `ingest` and nowhere else, and it hands no packet back with the mark on: `Outbox` clears it on every packet to send and every spent one. A module can call `mark_pass_only` on a packet it is lent, because the method is public for the host; that changes nothing. The engine looks at the mark before anything else: a marked packet is not parsed, is counted as `buffer_bypass` and by no other health counter, and is due at once. Task M1-02 keeps this check ahead of pause, overload and rule matching.
 
-**What the code does.** As proposed: `Packet::mark_pass_only` is public and nothing public reads or clears the mark. §3 gains the sentence. A host that marks a packet and never ingests it leaves the mark on the buffer; the next packet in it then bypasses the rules and is counted, which errs on the side of passing traffic.
+**What the code does.** As proposed: `Packet::mark_pass_only` is public and nothing public reads or clears the mark. §3 gains the sentences. One path is left to the host: if it marks a packet and never ingests it, after a failed receive or at shutdown for example, the mark stays on the buffer, and the next packet in it bypasses the rules and is counted. That errs on the side of passing traffic. The capture loop of M1 must ingest every packet it marks, or drop the buffer.
 
 **Decision: open.**
 
@@ -1172,7 +1172,7 @@ This is a §10 matter.
 
 **Proposed answer.** Both arrive with the standalone host of M1, as additions: a field of `EngineConfig` for the list and a field of `Rule` for the override. `EngineConfig` and `Rule` have public fields and a `Default`, so neither addition breaks a caller.
 
-**What the code does.** Nothing. The engine of this task impairs no packet. **Until the list exists, the engine has no second line of defence for the protected ports**, so no host may run rules from task M1-02 or M1-03 on live traffic before it does.
+**What the code does.** Nothing but a `TODO(interface-questions Q41)` on `EngineConfig` and on `Rule`. The engine of this task impairs no packet. **Until the list exists, the engine has no second line of defence for the protected ports**, so no host may run rules from task M1-02 or M1-03 on live traffic before it does.
 
 **Decision: open.**
 
@@ -1198,10 +1198,11 @@ This is a §10 matter.
 | Which commands advance the generation | `RuleAdd`, `RuleRemove` and `StopAll`, each by one; `StopAll` also when the engine has no rule, as the M0 draft did. `Pause`, `Resume` and `ReleaseHeld` do not: they change no rule. The count saturates | Q15 |
 | A batch that names one rule twice | Each command is validated against the rules as the earlier commands of the batch leave them. Remove and add again is valid; add twice is refused, and nothing is applied | Q15 |
 | The error of a refused batch | That of its first command that does not validate. It names the rule, not the position in the batch | Q15 |
-| A snapshot that allocates | `snapshot` reuses the buffers of the value it is given. It allocates only when the engine has more rules or modules than that value ever held. §2's comment on `snapshot` says so; it said "Allocates nothing" | Q27 |
-| The shape of `Stats` | Private fields. `health()`, `rules()` in checking order, and `modules(&RuleStats)`, over two flat lists, so that filling it never frees a buffer | Q27 |
+| A snapshot that allocates | `snapshot` reuses the buffers of the value it is given. It allocates only when the engine has more rules or modules than that value ever held, so each of the host's two values allocates when it is first filled. §2's comment on `snapshot` says so; it said "Allocates nothing" | Q27 |
+| The shape of `Stats` | Private fields. `health()`, `rules()` in checking order, and `modules(n)` for the rule at place `n` of `rules()`, over flat lists, so that filling it never frees a buffer. `RuleStats` holds counters only, so two entries compare by what they count | Q27 |
+| How a command's packets leave | `apply` takes no `Outbox`. What a command releases is due at once, what it discards is spent, and both leave through the next `poll`; `next_deadline` is then not in the future. Before the system suspends the host polls after `Pause`. §2 (Commands) says so; task M1-02 builds it | Q15, Q29, Q31 |
 | `Outbox::drain_*` | `impl Iterator`, as parked above | Q28 |
-| A layout after the packet changes | `set_bytes` and `set_len` forget it; `bytes_mut` keeps it, since the length is the same. Whatever reads at a stored offset still checks the length | Q6 |
+| A layout after the packet changes | `set_bytes` and `set_len` forget it; `bytes_mut` keeps it, since the length is the same. The layout describes the packet as captured and serves rule matching, which runs before any module; whatever reads it after a module has run checks what it reads | Q6 |
 | `IpVersion` | `badwire-core` re-exports `badwire_packet::IpVersion` for `Predicate::ip_version` | Q6 |
 | Where `scope` and a module's own `direction` arrive | The milestone table of §13 does not say. The documentation of `Rule` says M2, with the first module that keeps state for each scope | Q14 |
 
@@ -1211,3 +1212,6 @@ This is a §10 matter.
 - `badwire-core` was built as `no_std` for the host target, not for a target that has no `std` at all.
 - `MAX_PACKET_LEN` against the pinned WinDivert release (Q5) and the default of `overload_lag` against a baseline (Q29) need the driver; their `TODO`s stay.
 - Nothing measures the cost of parsing at `ingest`. Q6's figures are estimates until M1's baseline.
+- Whether every packet WinDivert delivers parses. If a large segment arrives with an IP length field that does not state its real length (§3, Large segments), `badwire-packet` refuses it, and it would pass unimpaired as `unparsed_passed`. Only the VM can show this; M1's VM tests should read that counter.
+- That a refilled snapshot allocates nothing is shown by the buffers staying where they are and as large as they were, not by counting allocations: a counting allocator needs `unsafe` code, which `badwire-core` forbids.
+- The generator behind `Ctx::random_u64` is not ChaCha8 until task M1-02 replaces it (Q36). `AGENTS.md` allows no other source of randomness, so the stand-in must not outlive that task.

@@ -98,50 +98,48 @@ pub enum Verdict {
     Replace(SmallVec<[Packet; 2]>),
 }
 
-/// What the engine keeps for one module instance in one scope instance,
-/// and lends to the module through [`Ctx`]: its PRNG stream and its
-/// counters, and from later changes its pending deadline, its per-scope
-/// state and its queue.
+/// What a [`Ctx`] borrows: the surroundings of one module, which the
+/// engine keeps and lends to the module for each call. It holds the
+/// module's PRNG stream and its counters, and from later changes its
+/// pending deadline, its per-scope state, its queue and a spare buffer.
 ///
-/// In M1 a module has one scope, the rule, so the engine keeps one of
-/// these for each module in a rule's chain. With `scope: process`, `host`
-/// or `flow` it keeps one for each process, host or flow as well.
+/// Inside an engine these parts are not kept in one place. The stream
+/// belongs to the module instance: every module of every rule has one of
+/// its own, derived from the run seed and the rule's seed offset
+/// (specification, sections 2 and 4), whatever the module's `scope`. The
+/// counters and the state belong to the scope instance the packet is in,
+/// which in M1 is always the rule. A context borrows each part from where
+/// it is kept, and a module sees only the context. It cannot reach the
+/// surroundings of another module: `Ctx` gives out numbers, never the
+/// stream.
 ///
-/// Every module instance of every rule has a stream of its own, derived
-/// from the run seed and the rule's seed offset (specification,
-/// section 2); the derivation arrives with the engine's rule table. A
-/// module cannot reach a scope of the engine: it is handed a [`Ctx`] that
-/// borrows exactly one, and `Ctx` gives out numbers, never the stream.
-///
-/// A module's own tests make one with [`ModuleScope::new`] and keep it for
-/// as many calls as the test makes:
+/// This type is the same set of parts in one value, for a module's own
+/// tests, which have no engine. A test makes one with [`ModuleEnv::new`]
+/// and keeps it for as many calls as it makes:
 ///
 /// ```
-/// use badwire_core::{Ctx, ModuleScope, Nanos};
+/// use badwire_core::{Ctx, ModuleEnv, Nanos};
 ///
-/// let mut scope = ModuleScope::new(42);
-/// let first = Ctx::new(Nanos::ZERO, &mut scope).random_u64();
-/// let second = Ctx::new(Nanos::from_millis(1), &mut scope).random_u64();
+/// let mut env = ModuleEnv::new(42);
+/// let first = Ctx::new(Nanos::ZERO, &mut env).random_u64();
+/// let second = Ctx::new(Nanos::from_millis(1), &mut env).random_u64();
 ///
-/// // The stream belongs to the scope: a second run with the same seed
+/// // The stream outlives the context: a second run with the same seed
 /// // draws the same numbers, in the same order.
-/// let mut again = ModuleScope::new(42);
+/// let mut again = ModuleEnv::new(42);
 /// let mut ctx = Ctx::new(Nanos::ZERO, &mut again);
 /// assert_eq!([ctx.random_u64(), ctx.random_u64()], [first, second]);
 /// ```
-pub struct ModuleScope {
+pub struct ModuleEnv {
     stream: Stream,
-    /// What the engine has counted for this module instance in this
-    /// scope instance.
+    /// What the engine has counted for the module. Nothing counts outside
+    /// an engine.
     stats: ModuleStats,
 }
 
-impl ModuleScope {
-    /// A scope whose stream starts from `seed`. Equal seeds give equal
-    /// streams.
-    ///
-    /// This is for tests of a module outside an engine. An engine makes
-    /// its own scopes, from the run seed.
+impl ModuleEnv {
+    /// The surroundings of a module in a test: a stream that starts from
+    /// `seed`, and counters at zero. Equal seeds give equal streams.
     #[must_use]
     pub fn new(seed: u64) -> Self {
         Self { stream: Stream::new(seed), stats: ModuleStats::default() }
@@ -149,9 +147,9 @@ impl ModuleScope {
 }
 
 /// Shows nothing of the stream: its state is of no use in a log.
-impl fmt::Debug for ModuleScope {
+impl fmt::Debug for ModuleEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModuleScope").finish_non_exhaustive()
+        f.debug_struct("ModuleEnv").finish_non_exhaustive()
     }
 }
 
@@ -186,26 +184,39 @@ impl Stream {
 /// request, the module's PRNG stream and its counters, and later a spare
 /// buffer and the module's queue.
 ///
-/// A context borrows the [`ModuleScope`] the engine keeps for this module
-/// instance and the scope instance the packet belongs to. The engine makes
-/// one for each call into a module; a module's own tests make one the same
-/// way.
+/// The engine makes one for each call into a module, from the parts it
+/// keeps for that module instance and for the scope instance the packet
+/// belongs to. A module's own tests make one from a [`ModuleEnv`].
 // TODO(interface-questions Q14): decided; the spare buffer (Q4) and the
 // queue (Q10) arrive in M2, and state for each scope instance with the
-// first module that keeps any. All of them are additions.
-#[derive(Debug)]
+// first module that keeps any. All of them are additions: a context
+// borrows each part separately, so `ModuleEnv` can grow without a change
+// to `Ctx::new`.
 pub struct Ctx<'a> {
     now: Nanos,
     wake_at: Option<Nanos>,
-    scope: &'a mut ModuleScope,
+    /// The stream of the module instance.
+    stream: &'a mut Stream,
+    /// The counters of the module instance in the scope instance.
+    stats: &'a ModuleStats,
+}
+
+/// Shows the time and the timer request, and nothing of the stream.
+impl fmt::Debug for Ctx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ctx")
+            .field("now", &self.now)
+            .field("wake_at", &self.wake_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Ctx<'a> {
-    /// A context for a call made at `now`, for the module instance and
-    /// scope instance that `scope` belongs to.
+    /// A context for a call made at `now`, over the surroundings `env`.
+    /// This is how a module's own tests make one.
     #[must_use]
-    pub fn new(now: Nanos, scope: &'a mut ModuleScope) -> Self {
-        Self { now, wake_at: None, scope }
+    pub fn new(now: Nanos, env: &'a mut ModuleEnv) -> Self {
+        Self { now, wake_at: None, stream: &mut env.stream, stats: &env.stats }
     }
 
     /// The current time on the engine clock.
@@ -218,23 +229,24 @@ impl<'a> Ctx<'a> {
     /// with equal probability.
     ///
     /// This is the only source of randomness a module has, and it reaches
-    /// one stream only: that of the module instance and scope instance the
-    /// call is for. The draw advances the stream, so the number of draws a
-    /// module makes for a packet is part of what a seed reproduces.
+    /// one stream only: that of the module instance the call is for. The
+    /// draw advances the stream, so the number of draws a module makes for
+    /// a packet is part of what a seed reproduces.
     pub fn random_u64(&mut self) -> u64 {
-        self.scope.stream.next_u64()
+        self.stream.next_u64()
     }
 
-    /// This module's counters for the scope the call is for, as the engine
-    /// has counted them up to this call: the packets that reached the
-    /// module, and what became of them. In M1 the scope is the rule, so
-    /// these are the module's counters as a snapshot shows them.
+    /// This module's counters for the scope instance the call is for, as
+    /// the engine has counted them up to this call: the packets that
+    /// reached the module, and what became of them. In M1 the scope is
+    /// always the rule, so these are the module's counters as a snapshot
+    /// shows them.
     ///
     /// The counters are the engine's and a module only reads them. Outside
     /// an engine nothing counts, and they stay at zero.
     #[must_use]
     pub fn stats(&self) -> &ModuleStats {
-        &self.scope.stats
+        self.stats
     }
 
     /// Asks the engine to call this module's
@@ -307,7 +319,7 @@ impl core::error::Error for ParamError {}
 mod tests {
     use smallvec::smallvec;
 
-    use super::{Ctx, Module, ModuleScope, ModuleStats, ParamError, Value, Verdict};
+    use super::{Ctx, Module, ModuleEnv, ModuleStats, ParamError, Value, Verdict};
     use crate::{Count, Counters, Nanos, Packet, PacketMeta};
 
     /// A module that queues every packet and asks to be woken after a fixed
@@ -368,14 +380,14 @@ mod tests {
         let mut module: Box<dyn Module> = Box::new(QueueAll::default());
         assert_eq!(module.set_param("hold", &Value::Duration(Nanos::new(300))), Ok(()));
 
-        let mut scope = ModuleScope::new(0);
+        let mut env = ModuleEnv::new(0);
         let mut packet = Packet::from_bytes(&[1, 2, 3], PacketMeta::default());
-        let mut ctx = Ctx::new(Nanos::new(1_000), &mut scope);
+        let mut ctx = Ctx::new(Nanos::new(1_000), &mut env);
         assert!(matches!(module.on_packet(&mut packet, &mut ctx), Verdict::Queued));
         assert_eq!(packet.bytes(), [1, 2, 3], "the packet stays with the engine");
         assert_eq!(ctx.requested_wake(), Some(Nanos::new(1_300)));
 
-        let mut ctx = Ctx::new(Nanos::new(1_300), &mut scope);
+        let mut ctx = Ctx::new(Nanos::new(1_300), &mut env);
         module.on_timer(&mut ctx);
         assert_eq!(ctx.requested_wake(), Some(Nanos::new(1_600)), "it asks again from its timer");
         assert_eq!(module.stats(), ModuleStats::default());
@@ -396,16 +408,16 @@ mod tests {
     #[test]
     fn the_default_timer_does_nothing() {
         let mut module = PassAll;
-        let mut scope = ModuleScope::new(0);
-        let mut ctx = Ctx::new(Nanos::ZERO, &mut scope);
+        let mut env = ModuleEnv::new(0);
+        let mut ctx = Ctx::new(Nanos::ZERO, &mut env);
         module.on_timer(&mut ctx);
         assert_eq!(ctx.requested_wake(), None);
     }
 
     #[test]
     fn the_earliest_wake_request_wins() {
-        let mut scope = ModuleScope::new(0);
-        let mut ctx = Ctx::new(Nanos::new(10), &mut scope);
+        let mut env = ModuleEnv::new(0);
+        let mut ctx = Ctx::new(Nanos::new(10), &mut env);
         assert_eq!(ctx.requested_wake(), None);
         ctx.wake_at(Nanos::new(50));
         ctx.wake_at(Nanos::new(30));
@@ -413,19 +425,18 @@ mod tests {
         assert_eq!(ctx.requested_wake(), Some(Nanos::new(30)));
     }
 
-    /// The next `count` numbers of a scope's stream, drawn through one
-    /// context.
-    fn draw(scope: &mut ModuleScope, count: usize) -> Vec<u64> {
-        let mut ctx = Ctx::new(Nanos::ZERO, scope);
+    /// The next `count` numbers of a stream, drawn through one context.
+    fn draw(env: &mut ModuleEnv, count: usize) -> Vec<u64> {
+        let mut ctx = Ctx::new(Nanos::ZERO, env);
         (0..count).map(|_| ctx.random_u64()).collect()
     }
 
     #[test]
     fn equal_seeds_give_equal_streams_and_other_seeds_other_streams() {
-        let first = draw(&mut ModuleScope::new(42), 16);
-        assert_eq!(first, draw(&mut ModuleScope::new(42), 16));
-        assert_ne!(first, draw(&mut ModuleScope::new(43), 16));
-        assert_ne!(first, draw(&mut ModuleScope::new(0), 16));
+        let first = draw(&mut ModuleEnv::new(42), 16);
+        assert_eq!(first, draw(&mut ModuleEnv::new(42), 16));
+        assert_ne!(first, draw(&mut ModuleEnv::new(43), 16));
+        assert_ne!(first, draw(&mut ModuleEnv::new(0), 16));
 
         // Not a constant, and not a counter.
         let mut distinct = first.clone();
@@ -436,14 +447,14 @@ mod tests {
 
     #[test]
     fn a_stream_goes_on_where_the_last_context_left_it() {
-        let whole = draw(&mut ModuleScope::new(7), 6);
+        let whole = draw(&mut ModuleEnv::new(7), 6);
 
         // The engine makes a context for every call. The stream belongs to
-        // the scope, so it does not start again with each one.
-        let mut scope = ModuleScope::new(7);
-        let mut in_parts = draw(&mut scope, 2);
-        in_parts.extend(draw(&mut scope, 1));
-        in_parts.extend(draw(&mut scope, 3));
+        // the module, so it does not start again with each one.
+        let mut env = ModuleEnv::new(7);
+        let mut in_parts = draw(&mut env, 2);
+        in_parts.extend(draw(&mut env, 1));
+        in_parts.extend(draw(&mut env, 3));
         assert_eq!(in_parts, whole);
     }
 
@@ -463,22 +474,23 @@ mod tests {
             }
         }
 
-        /// The decisions of a `Coin` for `count` packets on this scope.
-        fn decisions(scope: &mut ModuleScope, count: usize) -> Vec<bool> {
+        /// The decisions of a `Coin` for `count` packets in these
+        /// surroundings.
+        fn decisions(env: &mut ModuleEnv, count: usize) -> Vec<bool> {
             let mut module: Box<dyn Module> = Box::new(Coin);
             let mut packet = Packet::from_bytes(&[1], PacketMeta::default());
             (0..count)
                 .map(|_| {
-                    let mut ctx = Ctx::new(Nanos::ZERO, scope);
+                    let mut ctx = Ctx::new(Nanos::ZERO, env);
                     matches!(module.on_packet(&mut packet, &mut ctx), Verdict::Drop)
                 })
                 .collect()
         }
 
-        // Two module instances, each with the scope the engine keeps for
+        // Two module instances, each with the stream the engine keeps for
         // it. What one draws does not move the other's stream.
-        let alone = decisions(&mut ModuleScope::new(1), 64);
-        let (mut one, mut other) = (ModuleScope::new(1), ModuleScope::new(2));
+        let alone = decisions(&mut ModuleEnv::new(1), 64);
+        let (mut one, mut other) = (ModuleEnv::new(1), ModuleEnv::new(2));
         let mut interleaved = Vec::new();
         for _ in 0..64 {
             interleaved.extend(decisions(&mut one, 1));
@@ -489,14 +501,14 @@ mod tests {
     }
 
     #[test]
-    fn a_context_shows_the_counters_of_its_scope() {
-        let mut scope = ModuleScope::new(0);
-        assert_eq!(*Ctx::new(Nanos::ZERO, &mut scope).stats(), ModuleStats::default());
+    fn a_context_shows_the_counters_it_was_lent() {
+        let mut env = ModuleEnv::new(0);
+        assert_eq!(*Ctx::new(Nanos::ZERO, &mut env).stats(), ModuleStats::default());
 
-        // The engine counts into the scope; the module reads it there.
-        scope.stats.up.matched = Count { packets: 3, bytes: 180 };
-        scope.stats.held_packets = 2;
-        let ctx = Ctx::new(Nanos::ZERO, &mut scope);
+        // The engine counts; the module reads the counts through `ctx`.
+        env.stats.up.matched = Count { packets: 3, bytes: 180 };
+        env.stats.held_packets = 2;
+        let ctx = Ctx::new(Nanos::ZERO, &mut env);
         assert_eq!(ctx.stats().up.matched, Count { packets: 3, bytes: 180 });
         assert_eq!(ctx.stats().held_packets, 2);
         assert_eq!(ctx.stats().down, Counters::default());
@@ -504,10 +516,10 @@ mod tests {
 
     #[test]
     fn debug_output_shows_nothing_of_a_stream() {
-        let mut scope = ModuleScope::new(0x1234_5678_9ABC_DEF0);
-        let mut text = format!("{scope:?}");
-        text.push_str(&format!("{:?}", Ctx::new(Nanos::ZERO, &mut scope)));
-        assert!(text.contains("ModuleScope"), "{text}");
+        let mut env = ModuleEnv::new(0x1234_5678_9ABC_DEF0);
+        let mut text = format!("{env:?}");
+        text.push_str(&format!("{:?}", Ctx::new(Nanos::ZERO, &mut env)));
+        assert!(text.contains("ModuleEnv"), "{text}");
         assert!(!text.contains("1311768467463790320") && !text.contains("stream"), "{text}");
     }
 
@@ -550,9 +562,9 @@ mod tests {
             }
         }
 
-        let mut scope = ModuleScope::new(0);
+        let mut env = ModuleEnv::new(0);
         let mut packet = Packet::from_bytes(&[0x0F], PacketMeta::default());
-        let verdict = Tamper.on_packet(&mut packet, &mut Ctx::new(Nanos::ZERO, &mut scope));
+        let verdict = Tamper.on_packet(&mut packet, &mut Ctx::new(Nanos::ZERO, &mut env));
         assert_eq!(packet.bytes(), [0xF0]);
         assert!(packet.is_modified(), "the engine learns of the change from the mark");
         assert!(!packet.is_forged());

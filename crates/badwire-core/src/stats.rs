@@ -31,9 +31,10 @@ pub struct Count {
 /// direction: the counters of the specification, section 8, named as it
 /// names them.
 ///
-/// The fields are public and the type has a [`Default`], so a counter
-/// added in a later milestone (`duplicated`, `reordered`, `corrupted`,
-/// `forged`, `resets_sent`) breaks no reader.
+/// The fields are public and the type has a [`Default`]. Code that names
+/// the fields it reads, and writes `..Counters::default()` for the rest,
+/// is not broken by a counter added in a later milestone (`duplicated`,
+/// `reordered`, `corrupted`, `forged`, `resets_sent`).
 ///
 /// A packet that was matched is, at any moment, passed, dropped or still
 /// held. While no module adds packets of its own, which none does before
@@ -69,10 +70,14 @@ pub struct Counters {
 /// [`Module::stats`](crate::Module::stats) returns.
 ///
 /// `up` counts the packets captured as outbound and `down` those captured
-/// as inbound. A loopback packet is captured once, as outbound, and counts
-/// as `up` until the flow table can tell which end began the connection
-/// (specification, section 5, Direction and loopback).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// as inbound. A loopback packet is captured once, as outbound, so until
+/// the flow table arrives (M4) it counts as `up`. The specification's
+/// meaning of `up` for a loopback flow, from the connection's initiator to
+/// its listener (section 5, Direction and loopback), needs that table.
+///
+/// The type is not `Copy`: the histograms of section 8 may join it, and a
+/// reader should borrow it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModuleStats {
     /// The packets leaving this machine.
     pub up: Counters,
@@ -85,7 +90,7 @@ pub struct ModuleStats {
 
 /// The counters of one rule in a [`Stats`] snapshot. The counters of the
 /// modules of its chain are read with [`Stats::modules`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleStats {
     /// Which rule.
     pub id: RuleId,
@@ -96,17 +101,14 @@ pub struct RuleStats {
     /// `held_packets`: how many of the rule's packets the engine holds or
     /// queues now, in both directions.
     pub held_packets: u64,
-    /// Where the rule's modules are in the snapshot's list of modules:
-    /// from the first index up to, not including, the second.
-    modules: (usize, usize),
 }
 
 /// The engine's health counters (specification, section 8). Each counts
 /// packets, and any value above zero is worth a warning: it means packets
 /// went past the rules, or were lost, for a reason no rule asked for.
 ///
-/// The fields are public and the type has a [`Default`], so a counter
-/// added later (`unclassified_passed`, `script_errors`) breaks no reader.
+/// The fields are public and the type has a [`Default`], as for
+/// [`Counters`]; `unclassified_passed` and `script_errors` join it later.
 /// `oversize_dropped`, `send_refused` and `tap_dropped` are counted by the
 /// backend and the host, not by the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,8 +138,22 @@ pub struct Health {
 /// The host keeps two values. It lets the engine fill the spare one, on
 /// the engine thread, and swaps it with the published one, so readers
 /// never lock the data path. Filling reuses the value's buffers: it
-/// allocates only when the engine has more rules or modules than the value
-/// has ever held.
+/// allocates only when the engine has more rules or modules than this
+/// value has ever held.
+///
+/// ```
+/// use badwire_core::{Engine, EngineConfig, Nanos, Stats};
+///
+/// let engine = Engine::new(EngineConfig::default(), 1);
+/// let mut stats = Stats::default();
+/// engine.snapshot(Nanos::ZERO, &mut stats);
+///
+/// for (index, rule) in stats.rules().iter().enumerate() {
+///     let held: u64 = stats.modules(index).iter().map(|module| module.held_packets).sum();
+///     assert_eq!(held, rule.held_packets);
+/// }
+/// assert_eq!(stats.health().unparsed_passed, 0);
+/// ```
 ///
 /// The flow table is not part of a snapshot; it is read through a paged
 /// query of its own.
@@ -149,6 +165,9 @@ pub struct Stats {
     health: Health,
     /// One entry for each rule, in the order the engine checks them.
     rules: Vec<RuleStats>,
+    /// For each rule, in the same order, where its modules end in
+    /// `modules`. They start where those of the rule before it end.
+    chain_ends: Vec<usize>,
     /// The modules of all rules, rule after rule, each chain in order.
     modules: Vec<ModuleStats>,
 }
@@ -168,13 +187,16 @@ impl Stats {
         &self.rules
     }
 
-    /// The counters of the modules of `rule`, in the order of its chain.
-    /// `rule` is an entry of this snapshot's [`rules`](Stats::rules); for
-    /// an entry of another snapshot the result has no meaning, and may be
-    /// empty.
+    /// The counters of the modules of one rule, in the order of its chain.
+    /// `rule` is the rule's place in [`rules`](Stats::rules). Empty if the
+    /// snapshot has no rule at that place.
     #[must_use]
-    pub fn modules(&self, rule: &RuleStats) -> &[ModuleStats] {
-        let (first, end) = rule.modules;
+    pub fn modules(&self, rule: usize) -> &[ModuleStats] {
+        let Some(&end) = self.chain_ends.get(rule) else { return &[] };
+        let first = match rule.checked_sub(1) {
+            Some(before) => self.chain_ends.get(before).copied().unwrap_or(end),
+            None => 0,
+        };
         self.modules.get(first..end).unwrap_or_default()
     }
 
@@ -183,6 +205,7 @@ impl Stats {
     pub(crate) fn begin(&mut self, health: Health) {
         self.health = health;
         self.rules.clear();
+        self.chain_ends.clear();
         self.modules.clear();
     }
 
@@ -196,15 +219,9 @@ impl Stats {
         held_packets: u64,
         modules: impl IntoIterator<Item = ModuleStats>,
     ) {
-        let first = self.modules.len();
         self.modules.extend(modules);
-        self.rules.push(RuleStats {
-            id,
-            up,
-            down,
-            held_packets,
-            modules: (first, self.modules.len()),
-        });
+        self.chain_ends.push(self.modules.len());
+        self.rules.push(RuleStats { id, up, down, held_packets });
     }
 }
 
@@ -281,44 +298,68 @@ mod tests {
         assert_eq!(first.up.passed, count(4, 400));
         assert_eq!(first.down, Counters::default());
         assert_eq!(first.held_packets, 5);
-        assert_eq!(stats.modules(first), [module(1), module(2)]);
-        assert!(stats.modules(second).is_empty());
+        assert_eq!(stats.modules(0), [module(1), module(2)]);
+        assert_eq!(second.id, RuleId(3));
+        assert!(stats.modules(1).is_empty());
         assert_eq!(third.down.matched, count(9, 900));
-        assert_eq!(stats.modules(third), [module(3)]);
+        assert_eq!(stats.modules(2), [module(3)]);
     }
 
     #[test]
     fn filling_again_replaces_everything_and_keeps_the_buffers() {
         let mut stats = Stats::default();
         filled(&mut stats);
-        let buffers = (stats.rules.as_ptr(), stats.modules.as_ptr());
+        let buffers = |stats: &Stats| {
+            let places = (stats.rules.as_ptr(), stats.chain_ends.as_ptr(), stats.modules.as_ptr());
+            let sizes =
+                (stats.rules.capacity(), stats.chain_ends.capacity(), stats.modules.capacity());
+            (places, sizes)
+        };
+        let before = buffers(&stats);
         let first = stats.clone();
 
         // The same rules again: nothing is left over and nothing moves.
         filled(&mut stats);
         assert_eq!(stats, first);
-        assert_eq!((stats.rules.as_ptr(), stats.modules.as_ptr()), buffers, "no new allocation");
+        assert_eq!(buffers(&stats), before, "no new allocation");
 
         // Fewer rules: the rest is gone, and the buffers are still there.
         stats.begin(Health::default());
         stats.push_rule(RuleId(1), Counters::default(), Counters::default(), 0, [module(9)]);
         assert_eq!(stats.rules().len(), 1);
-        assert_eq!(stats.modules(&stats.rules()[0]), [module(9)]);
+        assert_eq!(stats.modules(0), [module(9)]);
+        assert!(stats.modules(1).is_empty(), "the modules of a rule that is gone");
         assert_eq!(*stats.health(), Health::default());
-        assert_eq!((stats.rules.as_ptr(), stats.modules.as_ptr()), buffers);
+        assert_eq!(buffers(&stats), before);
     }
 
     #[test]
-    fn a_rule_of_another_snapshot_never_panics() {
-        let mut large = Stats::default();
-        filled(&mut large);
-        let last: RuleStats = large.rules()[2];
+    fn the_modules_of_a_rule_that_is_not_there_are_none() {
+        let mut stats = Stats::default();
+        assert!(stats.modules(0).is_empty());
+        filled(&mut stats);
+        for index in [3, 4, usize::MAX] {
+            assert!(stats.modules(index).is_empty(), "{index}");
+        }
+    }
 
-        // The rule's modules lie past the end of a smaller snapshot.
-        let mut small = Stats::default();
-        small.begin(Health::default());
-        small.push_rule(RuleId(1), Counters::default(), Counters::default(), 0, [module(1)]);
-        assert!(small.modules(&last).is_empty());
-        assert!(Stats::default().modules(&last).is_empty());
+    #[test]
+    fn rule_statistics_compare_by_what_they_count() {
+        // Two snapshots list a rule at different places; its entry is the
+        // same when its counters are.
+        let mut one = Stats::default();
+        one.begin(Health::default());
+        one.push_rule(RuleId(1), Counters::default(), Counters::default(), 0, [module(1)]);
+        one.push_rule(RuleId(2), Counters::default(), Counters::default(), 4, [module(2)]);
+        let mut other = Stats::default();
+        other.begin(Health::default());
+        other.push_rule(RuleId(2), Counters::default(), Counters::default(), 4, [module(2)]);
+
+        assert_eq!(one.rules()[1], other.rules()[0]);
+        assert_eq!(
+            one.rules()[1],
+            RuleStats { id: RuleId(2), held_packets: 4, ..RuleStats::default() }
+        );
+        assert_ne!(one.rules()[0], other.rules()[0]);
     }
 }

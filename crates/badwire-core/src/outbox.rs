@@ -123,13 +123,17 @@ impl Outbox {
     }
 
     /// Queues a packet for sending, after those already queued.
-    pub(crate) fn push_packet(&mut self, packet: Packet) {
+    pub(crate) fn push_packet(&mut self, mut packet: Packet) {
+        // No buffer leaves the engine with the "pass only" mark, whoever
+        // set it since ingest.
+        let _ = packet.take_pass_only();
         self.packets.push(OutPacket { packet });
     }
 
     /// Hands back a packet the engine no longer needs.
     #[cfg_attr(not(test), expect(dead_code, reason = "used from M1 on, when the engine can drop"))]
-    pub(crate) fn push_spent(&mut self, packet: Packet) {
+    pub(crate) fn push_spent(&mut self, mut packet: Packet) {
+        let _ = packet.take_pass_only();
         self.spent.push(OutPacket { packet });
     }
 
@@ -271,6 +275,26 @@ mod tests {
         assert!(!outbox.is_empty());
         assert_eq!(outbox.drain_requests().count(), 1);
         assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn no_packet_leaves_the_engine_with_the_pass_only_mark() {
+        // The engine reads the mark at ingest only. A module that sets it
+        // on a packet it was lent, or on one it made, must not make the
+        // host's next packet in that buffer bypass the rules.
+        let mut outbox = Outbox::new();
+        let mut sent = packet(1);
+        sent.mark_pass_only();
+        let mut dropped = packet(2);
+        dropped.mark_pass_only();
+        outbox.push_packet(sent);
+        outbox.push_spent(dropped);
+
+        let mut sent = outbox.drain_packets().next().unwrap().into_packet();
+        let mut dropped = outbox.drain_spent().next().unwrap().into_packet();
+        assert!(!sent.take_pass_only());
+        assert!(!dropped.take_pass_only());
+        assert_eq!((sent.bytes(), dropped.bytes()), (&[1_u8][..], &[2_u8][..]));
     }
 
     #[test]

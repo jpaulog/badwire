@@ -72,6 +72,10 @@ pub struct EngineConfig {
     /// (specification, section 2).
     ///
     /// The default is all zeroes, which is right for tests only.
+    // TODO(interface-questions Q41): the list of exempted ports, which no
+    // rule may impair (specification, section 10, Blast-radius limits),
+    // is not here yet. It is a field of this type, added before any host
+    // runs rules on live traffic.
     // TODO(interface-questions Q9): decided; the hasher that takes this
     // key arrives with the first hash map in `badwire-core`, which also
     // confirms the key's width.
@@ -270,6 +274,13 @@ impl Engine {
 
     /// Applies one control-plane change, atomically, between packets.
     ///
+    /// A command hands no packet back itself. The packets it releases are
+    /// due at once and the ones it discards are spent, and both leave
+    /// through the next [`poll`](Engine::poll):
+    /// [`next_deadline`](Engine::next_deadline) is then not in the future.
+    /// A host that needs them out, before the system suspends for example,
+    /// polls after the command.
+    ///
     /// The engine of this change matches no packet against its rules and
     /// holds none, so a command changes the rules and no packet. Packets
     /// waiting for the next poll have left their chain and are sent
@@ -388,8 +399,9 @@ impl Engine {
     /// readers never lock the data path (specification, section 2).
     ///
     /// The call reuses the buffers of `out`. It allocates only when the
-    /// engine has more rules or modules than `out` has ever held, which a
-    /// second snapshot of the same rules never has.
+    /// engine has more rules or modules than `out` has ever held: once
+    /// each of the host's two values has held a snapshot of the rules,
+    /// taking another allocates nothing.
     ///
     /// The call does not change the engine, its time included.
     ///
@@ -841,13 +853,13 @@ mod tests {
         engine.snapshot(Nanos::ZERO, &mut stats);
         let ids: Vec<u64> = stats.rules().iter().map(|rule| rule.id.0).collect();
         assert_eq!(ids, [20, 10, 30]);
-        let chains: Vec<usize> = stats.rules().iter().map(|r| stats.modules(r).len()).collect();
+        let chains: Vec<usize> = (0..3).map(|rule| stats.modules(rule).len()).collect();
         assert_eq!(chains, [2, 1, 0], "one entry for each module of a chain");
 
         // Nothing is matched yet, so every counter is zero.
-        for rule in stats.rules() {
+        for (index, rule) in stats.rules().iter().enumerate() {
             assert_eq!((rule.up, rule.down, rule.held_packets), Default::default());
-            assert!(stats.modules(rule).iter().all(|module| *module == ModuleStats::default()));
+            assert!(stats.modules(index).iter().all(|module| *module == ModuleStats::default()));
         }
     }
 
@@ -872,20 +884,20 @@ mod tests {
     }
 
     #[test]
-    fn a_second_snapshot_of_the_same_rules_allocates_nothing() {
+    fn a_value_that_has_held_the_rules_is_filled_again_in_place() {
         let mut engine = engine();
         for id in 1..=8 {
             let chain = vec![ModuleSettings::Blackhole; 3];
             let rule = Rule { chain, ..rule(id) };
             assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
         }
-        // The host keeps two values and swaps them.
+        // The host keeps two values and swaps them. Each allocates when it
+        // is first filled, and not again while the rules stay.
         let (mut published, mut spare) = (Stats::default(), Stats::default());
         engine.snapshot(Nanos::ZERO, &mut spare);
         core::mem::swap(&mut published, &mut spare);
         engine.snapshot(Nanos::ZERO, &mut spare);
-        let buffers =
-            |stats: &Stats| (stats.rules().as_ptr(), stats.modules(&stats.rules()[0]).as_ptr());
+        let buffers = |stats: &Stats| (stats.rules().as_ptr(), stats.modules(0).as_ptr());
         let before = (buffers(&published), buffers(&spare));
 
         for _ in 0..4 {
@@ -893,6 +905,7 @@ mod tests {
             engine.snapshot(Nanos::ZERO, &mut spare);
             assert_eq!(spare, published);
         }
+        // After four swaps each value is where it started.
         assert_eq!((buffers(&published), buffers(&spare)), before, "the buffers are reused");
     }
 

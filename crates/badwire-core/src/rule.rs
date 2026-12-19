@@ -85,6 +85,9 @@ pub struct RuleId(pub u64);
 /// - The override of the protected ports for one rule
 ///   (`--allow-protected`): with the engine's list of exempted ports
 ///   (specification, section 10), which is not built yet.
+// TODO(interface-questions Q41): the override of the protected ports for
+// one rule is a field of this type, added with the engine's exemption list
+// and before any host runs rules on live traffic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     /// The rule's identity, chosen by the host.
@@ -141,10 +144,15 @@ impl Default for Rule {
 /// # Local and remote
 ///
 /// The local end of a packet is the one on this machine: the source of an
-/// outbound packet and the destination of an inbound one. A loopback
-/// packet is captured once, as outbound (specification, section 5,
-/// Direction and loopback), so its source is its local end and its
-/// destination its remote end.
+/// outbound packet and the destination of an inbound one.
+///
+/// A loopback packet is captured once, as outbound. Until the flow table
+/// arrives (M4) the engine takes it as that: its source is its local end,
+/// its destination its remote end, and a predicate for
+/// [`Direction::Inbound`] does not match it. This is narrower than the
+/// specification, where `up` on a loopback flow means from the
+/// connection's initiator to its listener (section 5, Direction and
+/// loopback): the engine cannot know the initiator without that table.
 ///
 /// # Packets a constraint cannot be checked on
 ///

@@ -145,8 +145,8 @@ impl Engine {
     /// Apply one control-plane change, atomically, between packets.
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError>;
 
-    /// Fill `out` with the current statistics, reusing its buffers. A
-    /// second snapshot of the same rules allocates nothing.
+    /// Fill `out` with the current statistics, reusing its buffers: no
+    /// allocation once `out` has held a snapshot of the same rules.
     pub fn snapshot(&self, now: Nanos, out: &mut Stats);
 }
 ```
@@ -165,10 +165,11 @@ Rules for `badwire-core`:
 - **Commands.** `Command` is a typed enum with one variant per engine-level change, and `Reply` carries the new generation number.
   - `RuleAdd` adds one rule (`rule.add`) and `RuleRemove` removes one (`rule.remove`). The engine names a rule by an identity that the host chooses: a number, so that naming a rule on the packet path and in a statistics snapshot allocates nothing. The rule's name is for people, and the host maps the identity back to it. Adding a rule whose identity is in use is refused, and so is removing one that does not exist. `RuleRemove` releases the rule's held packets (section 10).
   - `Batch` holds several commands. They are validated first and applied whole or not at all; it carries `rule.transaction`. Each command is validated against the rules as the commands before it in the batch leave them.
-  - **Generation.** It advances by one for each command applied that changes the rules: `RuleAdd`, `RuleRemove` and `StopAll`. `Pause`, `Resume` and `ReleaseHeld` change no rule and leave it. A batch replies with the generation after all of it, and a refused command or batch changes nothing but the engine's time.
+  - **Generation.** It advances by one for each `RuleAdd`, `RuleRemove` and `StopAll` applied; for `StopAll` also when the engine had no rule. `Pause`, `Resume` and `ReleaseHeld` change no rule and leave it. A batch replies with the generation after all of it, and a refused command or batch changes nothing but the engine's time.
   - `Pause`: every packet passes unmodified, held packets are released at once in order, and rules, their state and their `ttl` stay. The `ttl` keeps running, so a paused rule still expires.
   - `ReleaseHeld` releases every held packet at once, in order, straight to the wire, and keeps rules and state. `Pause` includes it. Before the system suspends the host sends `Pause`, so that nothing is held again before sleep (section 10).
   - `StopAll { discard }` removes every rule. `discard` applies to packets still held; a packet that has left its chain and only waits for the next `poll` is sent in either case.
+  - A command hands no packet back itself. What it releases is due at once and what it discards is spent, and both leave through the next `poll`; `next_deadline` is then not in the future. A host that needs them out, before the system suspends for example, polls after the command.
 - `EngineConfig` holds `classify_grace`, the held-packet cap, the overload policy and threshold, the size of the reserve and the hash key.
 
 ### Threads in `badwired`
@@ -264,7 +265,7 @@ A `PacketBackend` is used through three parts, so the compiler enforces that one
 - The held-packet cap (section 11) counts buffer capacity.
 - The capture loop receives into small buffers. A receive reports a buffer as too small only if it is smaller than `MAX_PACKET_LEN`; the loop then retries with a large one. The retry costs no system call, because the packet waits in the backend's own batch buffer. With offload on, large packets are routine (Large segments, below), so M1's baseline measures this path.
 - The host's pool grows in chunks, never per packet, up to a limit a little above the held-packet cap, so the cap is normally reached first. M1 fixes the numbers.
-- **Last spare.** The capture thread keeps one spare of each size in reserve. When the pool cannot supply another, because it is at its limit or memory is short, the thread receives into the reserved spare and marks the packet "pass only". The engine never holds, queues or drops such a packet: it passes it unmodified at once, `buffer_bypass` counts it, and the buffer returns with the next `poll`. The engine looks at the mark before anything else, so such a packet is not parsed and no other health counter counts it, and it takes the mark off at `ingest`, so a buffer never carries the mark into its next use. The capture thread therefore waits at most one turn of the engine thread for its reserve, and the watchdog bounds that turn (section 10). Running out of buffers lets traffic through unimpaired; it never blocks it.
+- **Last spare.** The capture thread keeps one spare of each size in reserve. When the pool cannot supply another, because it is at its limit or memory is short, the thread receives into the reserved spare and marks the packet "pass only". The engine never holds, queues or drops such a packet: it passes it unmodified at once, `buffer_bypass` counts it, and the buffer returns with the next `poll`. The engine looks at the mark before anything else, so such a packet is not parsed and no other health counter counts it, and it takes the mark off at `ingest`. It reads the mark nowhere else and hands no packet back with the mark on, so a module that sets it changes nothing and a buffer never carries the mark from the engine into its next use. The capture thread therefore waits at most one turn of the engine thread for its reserve, and the watchdog bounds that turn (section 10). Running out of buffers lets traffic through unimpaired; it never blocks it.
 - A packet that does not fit a buffer of `MAX_PACKET_LEN` bytes cannot be a valid IP packet. The backend discards it and `oversize_dropped` counts it, before and after shutdown. So every receive loop and every drain loop ends.
 
 ### Large segments
