@@ -188,7 +188,11 @@ impl fmt::Debug for EngineConfig {
 ///   deadline holds it again, so that it leaves in its place among the
 ///   packets of that poll. A hold that would take
 ///   the held packets above [`EngineConfig::held_cap_bytes`] is refused,
-///   and the packet is dropped and counted as `held_cap_dropped`.
+///   and the packet is dropped and counted as `held_cap_dropped`, with one
+///   exception: the cap refuses no hold whose time has come. A packet that
+///   resumes during a late `poll` and is held again until a time that is
+///   not after `now` leaves in that same `poll`, whatever the cap
+///   (specification, section 10, "Held-packet memory cap reached").
 /// - `Emit(packets)`: as `Pass`, and each packet a module marked as
 ///   [forged](Packet::is_forged) leaves for the wire at once; each other
 ///   one is a duplicate and continues at the next module.
@@ -248,7 +252,10 @@ pub struct Engine {
     /// Held packets, earliest deadline first.
     held: BinaryHeap<Held>,
     /// The capacity of the buffers of the held packets, in bytes: what the
-    /// held-packet cap counts. Never above `cfg.held_cap_bytes`.
+    /// held-packet cap counts. Never above `cfg.held_cap_bytes` between
+    /// calls. During one late `poll` it can be above it, by the packets held
+    /// again until a time that is not after `now` (Q53); they leave in that
+    /// call, so it is within the cap again when the call returns.
     held_bytes: u64,
     /// Counts the holds begun, to order equal holds.
     next_hold: u64,

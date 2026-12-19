@@ -1402,7 +1402,7 @@ The engine's comparison is unchanged: at ingest a hold is compared with `now`, s
 - `a_duplicate_arrives_when_its_original_did`, `a_duplicate_made_after_a_hold_that_was_over_arrives_when_its_original_did`, `a_duplicate_made_in_a_late_poll_arrives_when_its_original_resumed`;
 - `the_clock_a_module_reads_is_the_time_of_the_call_in_a_late_poll_too`, and in `module.rs` `a_context_outside_an_engine_arrives_at_its_own_time_unless_told`.
 
-The property tests do not use the arrival. §2, Packet path, step 4 says what is proposed. This is an addition to the Engine contract made after the task's own reviews: **for the maintainer**.
+The property tests use it too: `props.rs` draws `Act::HoldFromArrival` among its acts, so the properties' deadline and order checks cover holds counted from the arrival. §2, Packet path, step 4 says what is proposed. This is an addition to the Engine contract made after the task's own reviews: **for the maintainer**.
 
 ### Q53. Does the held-packet cap refuse a hold whose time has already come?
 
