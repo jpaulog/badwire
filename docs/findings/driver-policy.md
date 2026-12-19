@@ -463,8 +463,10 @@ was changed here.
   that confirmed the interlock, and nothing that opens WinDivert runs in it: a load that the
   policy would block resets the counters to zero (Microsoft's support article, above).
 - It is never restored, and it gets no checkpoint until it enforces.
-- It needs at least three restarts since evaluation began. One was made on 19 December; whether
-  the boots before `clean` count is not known, so two more are owed.
+- It needs at least three restarts since evaluation began. Three were made on 19 December 2026,
+  at 09:38, 09:59 and 10:31 UTC, each a restart from inside the guest, and the mode read
+  `evaluation` before and after each. Whether restarts that close together count is not known;
+  a later one costs nothing.
 - The mode is read without changing anything, from an elevated PowerShell on the host, which
   asks for the test account's password:
 
