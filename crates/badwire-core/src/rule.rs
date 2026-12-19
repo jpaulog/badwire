@@ -159,7 +159,7 @@ impl Default for Rule {
 /// and target groups in M5 and `forwarded` in M8, as further fields and as
 /// types built around this one. The filter language, which also carries
 /// raw filter text, arrives in M2.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Predicate {
     /// The direction the packet travels: `up` is
     /// [`Direction::Outbound`], `down` is [`Direction::Inbound`].

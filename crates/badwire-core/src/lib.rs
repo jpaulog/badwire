@@ -9,8 +9,10 @@
 //! The crate is `no_std` and uses only `alloc`, so it cannot reach a clock,
 //! a thread, a socket or a file even by accident.
 //!
-//! What is here is the M0 draft of the engine's interfaces, with no
-//! behaviour beyond passing packets through:
+//! What is here are the engine's interfaces as M1 freezes them, and an
+//! engine that keeps the rules it is given and passes every packet
+//! through. The rule table, the scheduler, the PRNG streams and the modules
+//! are built behind these interfaces by the next tasks of M1.
 //!
 //! - [`Nanos`] is time on the engine clock.
 //! - [`Packet`] is one IP packet in a pooled buffer, with its
@@ -20,11 +22,14 @@
 //!   [`poll`](Engine::poll), [`apply`](Engine::apply) and
 //!   [`snapshot`](Engine::snapshot), with [`SideEvent`], [`Command`],
 //!   [`Reply`], [`Outbox`] and [`Stats`].
-//! - [`Module`] and [`Verdict`] are the impairment module interface.
+//! - [`Rule`] is what [`Command::RuleAdd`] carries: a [`Predicate`] that
+//!   picks packets and a chain of [`ModuleSettings`].
+//! - [`Module`] and [`Verdict`] are the impairment module interface, and
+//!   [`Ctx`] is what the engine lends a module for one call.
 //!
 //! The design choices behind these types are decided in
 //! `docs/findings/interface-questions.md`. A `TODO(interface-questions Qn)`
-//! marks a part of decision `Qn` that a later milestone builds.
+//! marks a part of decision `Qn` that a later task or milestone builds.
 //!
 //! Only the error enums and [`Value`] are `#[non_exhaustive]`. Every other
 //! enum must be matched completely, so that a new event or command fails to
