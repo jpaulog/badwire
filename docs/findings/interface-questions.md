@@ -1484,6 +1484,17 @@ Task M1-03 built the three modules of M1 behind the factory of Q43: `delay` with
 | --- | --- | --- | --- |
 | Q55 | No command reaches `Module::set_param` in M1 | A command arrives with the API's `rule.set_param` (M3); a change applies from the next packet, and held packets keep their deadlines | No |
 | Q56 | What does `correlation` do in random `loss`? | netem's mixing of each draw with the value before, which the code builds; it does not keep the rate, and the alternative keeps it | No |
+| Q57 | Which VM test covers `blackhole`? | None is assigned in §12's catalog; add one before the module can be done | No |
+
+No module is done. Section 4's definition of done has five items, and this task could meet three of them:
+
+| Item of §4 | `delay` | `loss` (random) | `blackhole` |
+| --- | --- | --- | --- |
+| Deterministic unit tests with the virtual clock | Met | Met | Met |
+| Statistical property test over at least 100,000 packets with a fixed seed | Met | Met, for the rate at `correlation` 0; with a correlation the tests check the formula, not a rate (Q56) | Met as an exact count: the module has no randomness |
+| Golden-trace test | Met | Met, at `correlation` 0.25, so it changes with Q56 | Met |
+| VM test with `badwire-probe` | Open: T-DELAY-1 | Open: T-LOSS-1 | Open: no test is assigned (Q57) |
+| Schema, CLI flag, Lua binding and reference page | Open | Open | Open |
 
 ### Q55. No command reaches `Module::set_param` in M1
 
@@ -1502,7 +1513,7 @@ Task M1-03 built the three modules of M1 behind the factory of Q43: `delay` with
 
 **Spec text.** §4, Behaviour common to all modules: "Every probability accepts `correlation`, with the meaning it has in Linux netem." §4: "Parameter names and model definitions follow tc-netem wherever netem has an equivalent, so existing netem settings carry over." §4, Loss, before this task: "`loss` (random) | Drops each packet independently | `rate`, `correlation`". §11: "Loss accuracy, random model | Observed rate within 4 standard errors of the configured rate over 100,000 packets". Task M1-03: "each packet is dropped with probability `rate`; `correlation` has the meaning it has in netem. State the formula".
 
-**Where the formula comes from.** The task allowed one web page, the tc-netem manual page (man7.org, iproute2, page dated 25 November 2011, fetched on 19 December 2026). It gives no formula. What it says: correlation "is set by specifying a percent of how much the previous delay will impact the current random value"; for loss, an "optional correlation may also be added. This causes the random number generator to be less random and can be used to emulate packet burst losses"; for `loss 0.3% 25%`, "This will cause 0.3% of packets to be lost, and each successive probability depends is biased by 25% of the previous one" (the page's wording); for the random model in its options, "Each packet loss is independent"; nothing on the page calls loss correlation deprecated or faulty; and "This isn't a true statistical correlation, but an approximation." The formula below is netem's correlated generator, `get_crandom` in the kernel's `net/sched/sch_netem.c`. The task wrote it down as recalled. It was then checked against the kernel's source (the `master` branch, fetched on 19 December 2026), which has these two lines: `answer = (value * ((1ull<<32) - rho) + state->last * rho) >> 32;` in `get_crandom`, and `return q->loss && q->loss >= get_crandom(&q->loss_cor, &q->prng);` for the random model in `loss_event`. With no correlation `get_crandom` returns a plain draw. The check did not read how `rho` and `last` are set up.
+**Where the formula comes from.** The task allowed one web page, the tc-netem manual page (man7.org, iproute2, page dated 25 November 2011, fetched on 19 December 2026). It gives no formula. What it says: correlation "is set by specifying a percent of how much the previous delay will impact the current random value"; for loss, an "optional correlation may also be added. This causes the random number generator to be less random and can be used to emulate packet burst losses"; for `loss 0.3% 25%`, "This will cause 0.3% of packets to be lost, and each successive probability depends is biased by 25% of the previous one" (the page's wording); for the random model in its options, "Each packet loss is independent"; nothing on the page calls loss correlation deprecated or faulty; and "This isn't a true statistical correlation, but an approximation." The formula below is netem's correlated generator, `get_crandom` in the kernel's `net/sched/sch_netem.c`. The task, which was allowed the manual page only, wrote it down as recalled. After the task, the session that coordinates these tasks had the kernel's source fetched (the `master` branch, 19 December 2026) and checked the formula against it. The source has these two lines: `answer = (value * ((1ull<<32) - rho) + state->last * rho) >> 32;` in `get_crandom`, and `return q->loss && q->loss >= get_crandom(&q->loss_cor, &q->prng);` for the random model in `loss_event`. With no correlation `get_crandom` returns a plain draw. The check did not read how `rho` and `last` are set up.
 
 ```text
 value = next random 32-bit number
@@ -1539,6 +1550,14 @@ So netem's own example, `loss 0.3% 25%`, drops almost nothing. The spec's three 
 
 **What the code does.** As proposed, in `crate::modules::loss`; its documentation and §4 (Randomness, and the Loss row) state the formula and the bias, and §11 (Loss accuracy) and the T-LOSS-1 row of §12 now say "at `correlation` 0". The golden trace of `loss` runs at correlation 0.25 and changes with any other answer. Tests: `the_decisions_follow_the_recurrence_over_the_same_draws` (against a floating-point reference over a twin stream), `with_correlation_successive_values_correlate_by_the_correlation` (the mixed values have lag-1 correlation `c` within 4 standard errors by Bartlett's formula), `with_correlation_successive_decisions_correlate`, `without_correlation_successive_decisions_are_uncorrelated`, `a_correlation_of_1_freezes_the_first_value`, and `with_correlation_the_share_dropped_is_not_the_rate`, which pins the bias so that this question stays visible. The rate test of 100,000 packets at 1%, 5% and 30% runs at `c` = 0.
 
+### Q57. Which VM test covers `blackhole`?
+
+**Spec text.** §4, Definition of done for a module: "A VM test with `badwire-probe`." §12's catalog has T-DELAY-1 for `delay` and T-LOSS-1 for `loss`. `blackhole` appears in T-SAFE-1 ("Service killed during a blackhole") and T-SAFE-2 ("Device-wide blackhole with `--all-traffic`"), which test the fail-open rules and the protected ports, not that the module drops what its rule claims and nothing else. M1's exit gate names T-PASS-1, T-DELAY-1, T-LOSS-1, T-SAFE-4 and T-SEND-1.
+
+**The problem.** The module cannot meet its definition of done: no test ID in the catalog is its own. `AGENTS.md` says to add an ID to the catalog before using it. The independent review of task M1-03 found this.
+
+**Proposed answer.** Add one row to §12's catalog, for example "T-BLACK-1 | `blackhole` on one port | No packet to that port arrives; traffic to another port is not affected", and say which milestone's gate it joins. The row is not added here: the catalog and the exit gates are the maintainer's. **Open for the maintainer.**
+
 ### Smaller choices of task M1-03
 
 | Point | What the code does | Belongs to |
@@ -1549,6 +1568,9 @@ So netem's own example, `loss 0.3% 25%`, drops almost nothing. The spec's three 
 | The values `set_param` takes | `time` a `Value::Duration`; `rate` and `correlation` a `Value::Number` from 0 to 1. A `Value::Integer` is `WrongType` for all three, also 0 and 1 for a probability; parsing a written value into a number is the caller's (`Value`'s documentation) | Q14, Q55 |
 | The form of a golden trace | `crates/badwire-divert/tests/golden_traces.rs`: a synthetic capture built by the test, read through `SimBackend::from_pcap`; one rule and a run seed; a test pump on the virtual clock. The snapshot is two files under `tests/golden/`: `<trace>.pcap`, the packets sent, as a classic pcap file with nanosecond timestamps and link type 101; and `<trace>.events`, one line for each event the engine put in its outbox, which in M1 is none, so each is empty. `BADWIRE_BLESS=1` rewrites them; a missing one fails | §12, Tier 1 |
 | The pcap writer | In the test file, not in `badwire_divert::sim`: no public item is added, and `TODO(interface-questions Q25)` in `sim/pcap.rs` still stands for the writer of M2 | Q25 |
+| A golden trace takes a rule, not a scenario | §12 defines a golden trace as "pcap in, scenario and seed, pcap and event log out". There is no scenario parser before M6, so each trace builds its rule in code. The traces move to scenario files when those exist | §12 |
+| Writing a snapshot | Only with `BADWIRE_BLESS=1`, and refused where `CI` is set, so no CI run can pass by writing what it should compare. Any other value compares | §12 |
+| `Packet::recycle` keeps its lint attribute | `expect(dead_code)` stays on it: nothing uses the method until the reserve of Q4 (M2). The attributes on the accessors of `LossSettings` are gone | Q4 |
 | Golden traces before M2 | §13 lists golden traces under M2. This task brings forward those of `delay`, `loss`, `blackhole` and an empty chain (the tier 1 form of T-PASS-1), and no milestone row changed | §13 |
 
 ### Not verified in task M1-03
@@ -1556,6 +1578,7 @@ So netem's own example, `loss 0.3% 25%`, drops almost nothing. The spec's three 
 - The formula of `correlation` was checked against two lines of netem's source after the task (Q56). How netem sets up its first value and scales the correlation was not read.
 - The statistical tests use one fixed seed each. Their tolerances are 4 standard errors, from the sample size by the formula each states. A correct module would fail one such two-sided check by chance with a probability of about 6 in 100,000; with a fixed seed the outcome is the same on every run.
 - No module ran on live traffic, and none may until the exemption list of Q41 exists. Nothing was run in the VM; T-DELAY-1 and T-LOSS-1 need the driver.
-- That no module allocates on the packet path is by construction (no module holds a collection), not measured: a counting allocator needs `unsafe` code, which `badwire-core` forbids. `the_packet_path_does_not_grow_once_warm` still uses the test module, not these three.
+- That no module allocates on the packet path is by construction: no module holds a collection. `the_real_modules_do_not_grow_the_packet_path_once_warm` runs the engine's footprint check over `delay` then `loss`, and over `blackhole`; it watches the engine's containers, so it sees neither an allocation made inside a module nor one freed within the same call. A counting allocator would, and needs `unsafe` code, which `badwire-core` forbids.
 - The golden traces pin the order in which the test pump ingests and polls. If Q54 is settled with the engine catching up at `ingest`, a trace whose chain holds before another module may change. The trace of `loss` runs at correlation 0.25, so it changes if Q56 is settled for the rate-keeping model or against correlation.
+- The test of the decisions' correlation above 0 (`with_correlation_successive_decisions_correlate`) checks only that it is positive and grows with `correlation`. No expected value is derived for it; the recurrence test and the test of the values' correlation carry the formula.
 - The commit gate ran on Windows only; CI runs the Linux build.

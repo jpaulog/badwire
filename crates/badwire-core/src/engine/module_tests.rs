@@ -52,13 +52,25 @@ fn a_blackhole_drops_every_packet_at_once_and_the_engine_counts_it() {
 
 #[test]
 fn a_blackhole_after_another_module_drops_what_reaches_it() {
-    // A rule with a port picks the packets; the blackhole drops only those.
+    // A rule with a port picks the packets. Its delay holds them for 10,
+    // and the blackhole after it drops them when the hold ends, not before.
     let mut rig = Rig::new();
-    let picky = Rule { predicate: port(53), chain: vec![ModuleSettings::Blackhole], ..rule(1, 0) };
+    let chain = vec![
+        ModuleSettings::Delay(DelaySettings::constant(Nanos::new(10))),
+        ModuleSettings::Blackhole,
+    ];
+    let picky = Rule { predicate: port(53), chain, ..rule(1, 0) };
     assert!(rig.apply(Command::RuleAdd(picky), 0).is_ok());
     rig.send(1, 0);
     rig.ingest(packet(&udp4(5_000, 80, 2), Direction::Outbound, 0), 0);
-    assert_eq!(rig.poll(0), (vec![2], vec![1]), "port 80 passes, port 53 is dropped");
+    assert_eq!(rig.poll(0), (vec![2], vec![]), "port 80 passes; port 53 is held");
+    assert_eq!(rig.poll(9), (vec![], vec![]));
+    assert_eq!(rig.poll(10), (vec![], vec![1]), "dropped when it reaches the blackhole");
+    let stats = rig.stats();
+    let modules = stats.modules(0);
+    assert_eq!((modules[0].up.held, modules[0].up.passed), (count(1, LEN), count(1, LEN)));
+    assert_eq!((modules[1].up.matched, modules[1].up.dropped), (count(1, LEN), count(1, LEN)));
+    assert_eq!(stats.rules()[0].up.dropped, count(1, LEN));
 }
 
 #[test]

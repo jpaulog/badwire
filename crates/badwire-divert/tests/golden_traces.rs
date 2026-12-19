@@ -232,12 +232,24 @@ fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden")
 }
 
+/// Whether this run writes the snapshots: only when `BADWIRE_BLESS` is
+/// exactly `1`, and never where `CI` is set, so that no run of CI can pass
+/// by writing what it should compare.
+fn blessing() -> bool {
+    let asked = std::env::var_os("BADWIRE_BLESS").is_some_and(|value| value == "1");
+    assert!(
+        !(asked && std::env::var_os("CI").is_some()),
+        "BADWIRE_BLESS=1 is refused where CI is set: snapshots are written by a person"
+    );
+    asked
+}
+
 /// Compares `actual` with the snapshot `file`, or writes it when
-/// `BADWIRE_BLESS` is set. A text snapshot is compared with Unix line
+/// `BADWIRE_BLESS` is `1`. A text snapshot is compared with Unix line
 /// ends, whatever the checkout made of them.
 fn check_snapshot(file: &str, actual: &[u8], text: bool, describe: fn(&[u8]) -> String) {
     let path = golden_dir().join(file);
-    if std::env::var_os("BADWIRE_BLESS").is_some() {
+    if blessing() {
         std::fs::create_dir_all(golden_dir()).unwrap();
         std::fs::write(&path, actual).unwrap();
         return;
@@ -337,6 +349,16 @@ fn golden_trace_of_loss() {
     }
     let lost = input.len() - trace.sent.len();
     assert!(lost > 0 && lost < input.len(), "{lost} of {} lost", input.len());
+    // The snapshot holds the exact pattern, and the recurrence test of
+    // `badwire-core` pins the formula. This bound keeps a snapshot written
+    // from a module that drops almost nothing or almost everything from
+    // being blessed: the count lies within 4 standard errors of 30% of an
+    // independent series, 4 * sqrt(n * 0.3 * 0.7). The correlation makes
+    // the share smaller than 30% (Q56), which the bound leaves room for.
+    let n = f64::from(u32::try_from(input.len()).unwrap());
+    let lost_count = f64::from(u32::try_from(lost).unwrap());
+    let spread = 4.0 * (n * 0.3 * 0.7).sqrt();
+    assert!((lost_count - 0.3 * n).abs() <= spread, "{lost} lost, 36 +- {spread:.1} expected");
     assert!(trace.events.is_empty());
     check_trace("loss", &trace);
 }

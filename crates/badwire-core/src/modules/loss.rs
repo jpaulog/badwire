@@ -39,7 +39,8 @@ const ONE: u128 = 1 << 64;
 ///
 /// The formula is that of netem's source (`get_crandom` and `loss_event`
 /// in the Linux kernel's `sch_netem.c`), not of the manual page, which
-/// gives none (Q56). Two details are this module's: the first packet uses its own draw, and the
+/// gives none. Q56 lists where this module differs from it; two of the
+/// differences are: the first packet uses its own draw, and the
 /// previous value is kept also while the correlation is 0, so that a live
 /// change of `correlation` is defined at every packet.
 ///
@@ -252,6 +253,25 @@ mod tests {
             decide(&mut module, &mut ModuleEnv::new(7), 1_000),
             decide(&mut changed, &mut ModuleEnv::new(7), 1_000)
         );
+    }
+
+    #[test]
+    fn the_value_before_is_kept_while_the_correlation_is_0() {
+        // Ten packets at correlation 0, then a change to correlation 1.
+        // The value freezes at that of the tenth packet, so every later
+        // decision is the tenth packet's: the change is defined at once,
+        // from a value the module kept although it did not use it.
+        let (mut all, mut none) = (0, 0);
+        for seed in 0..40 {
+            let mut module = loss(0.5, 0.0);
+            let mut env = ModuleEnv::new(seed);
+            let before = decide(&mut module, &mut env, 10);
+            assert_eq!(module.set_param("correlation", &Value::Number(1.0)), Ok(()));
+            let after = decide(&mut module, &mut env, 50);
+            assert!(after.iter().all(|&drop| drop == before[9]), "seed {seed}");
+            if before[9] { all += 1 } else { none += 1 }
+        }
+        assert!(all > 0 && none > 0, "{all} all, {none} none");
     }
 
     #[test]
