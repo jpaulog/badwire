@@ -145,7 +145,8 @@ impl Engine {
     /// Apply one control-plane change, atomically, between packets.
     pub fn apply(&mut self, cmd: Command, now: Nanos) -> Result<Reply, EngineError>;
 
-    /// Fill `out` with the current statistics. Allocates nothing.
+    /// Fill `out` with the current statistics, reusing its buffers. A
+    /// second snapshot of the same rules allocates nothing.
     pub fn snapshot(&self, now: Nanos, out: &mut Stats);
 }
 ```
@@ -904,9 +905,11 @@ Metrics exist per rule, per module and per direction, with roll-ups per group, p
 | `applied_delay` | Histogram | Delay the engine intended per packet |
 | `release_lateness` | Histogram | Actual release time minus scheduled time: the tool's own timing error |
 | `user_mode_latency` | Histogram | Capture to reinjection for packets that passed untouched |
-| `overload_bypass`, `unclassified_passed`, `unparsed_passed`, `oversize_dropped`, `buffer_bypass`, `send_refused`, `script_errors`, `tap_dropped` | Counters | Health; any non-zero value is flagged in reports |
+| `overload_bypass`, `overload_dropped`, `unclassified_passed`, `unparsed_passed`, `oversize_dropped`, `buffer_bypass`, `held_cap_dropped`, `send_refused`, `script_errors`, `tap_dropped` | Counters | Health; any non-zero value is flagged in reports |
 
 Histograms use log-linear buckets from 1 microsecond to 60 seconds.
+
+The engine counts `matched`, `passed`, `dropped`, `held` and `held_packets` itself, for each rule and for each module of its chain, from the verdicts and from what later happens to a held packet. Only the engine knows whether a packet that a module asked it to hold was released at its time, released early, dropped at the memory cap or discarded, so the counters do not depend on module code. A module reports through `stats` only what the engine cannot see, and the engine adds that to its own counts in a snapshot. For a rule, `matched` is the packets it claimed, `passed` those that left the chain for the wire, `dropped` those that were not sent, and `held` the holds its modules began; `held_packets` is what is held now. While no module adds packets of its own, `matched` equals `passed` plus `dropped` plus `held_packets`. `held_cap_dropped` counts the packets tail-dropped at the held-packet memory cap, and `overload_dropped` those dropped under `overload: drop` (section 10).
 
 ### Flow table
 

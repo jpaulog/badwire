@@ -5,7 +5,10 @@ use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::{Command, EngineError, Nanos, Outbox, Packet, Reply, Rule, RuleId, SideEvent};
+use crate::{
+    Command, Counters, EngineError, Health, ModuleStats, Nanos, Outbox, Packet, Reply, Rule,
+    RuleId, SideEvent, Stats,
+};
 
 /// What the engine does with packets while it is behind (specification,
 /// section 10, "Engine falls behind").
@@ -102,17 +105,6 @@ impl fmt::Debug for EngineConfig {
     }
 }
 
-/// The engine's statistics at one moment, filled by
-/// [`Engine::snapshot`]: counters and gauges for rules, modules and groups
-/// (specification, section 8).
-///
-/// It has no fields yet. The flow table is not part of it; it is read
-/// through a paged query of its own.
-// TODO(interface-questions Q27): decided; the fields arrive with the first
-// counters in M1, and the flow-table query with the flow table (M3, M4).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Stats {}
-
 /// The engine: every packet decision, with no I/O and no clock.
 ///
 /// The host feeds it packets, side-band events and the current time, and
@@ -183,6 +175,8 @@ pub struct Engine {
     /// rules of equal priority in the order they were added. No two have
     /// the same identity.
     rules: Vec<Rule>,
+    /// The health counters. Each saturates and never wraps.
+    health: Health,
 }
 
 impl Engine {
@@ -199,6 +193,7 @@ impl Engine {
             next_seq: 1,
             generation: 0,
             rules: Vec::new(),
+            health: Health::default(),
         }
     }
 
@@ -369,12 +364,19 @@ impl Engine {
         self.generation = self.generation.saturating_add(1);
     }
 
-    /// Fills `out` with the engine's statistics as they stand. It
-    /// allocates nothing: the host keeps two [`Stats`] values, lets the
+    /// Fills `out` with the engine's statistics as they stand, in place of
+    /// whatever it held. The host keeps two [`Stats`] values, lets the
     /// engine fill the spare one on the engine thread and swaps them, so
     /// readers never lock the data path (specification, section 2).
     ///
+    /// The call reuses the buffers of `out`. It allocates only when the
+    /// engine has more rules or modules than `out` has ever held, which a
+    /// second snapshot of the same rules never has.
+    ///
     /// The call does not change the engine, its time included.
+    ///
+    /// The engine of this change matches no packet against its rules, so
+    /// every rule and module counter is zero.
     ///
     /// ```
     /// use badwire_core::{Engine, EngineConfig, Nanos, Stats};
@@ -384,10 +386,15 @@ impl Engine {
     ///
     /// engine.snapshot(Nanos::from_secs(1), &mut spare);
     /// core::mem::swap(&mut published, &mut spare);
+    /// assert!(published.rules().is_empty());
     /// ```
     pub fn snapshot(&self, now: Nanos, out: &mut Stats) {
         let _ = now;
-        *out = Stats {};
+        out.begin(self.health);
+        for rule in &self.rules {
+            let modules = rule.chain.iter().map(|_| ModuleStats::default());
+            out.push_rule(rule.id, Counters::default(), Counters::default(), 0, modules);
+        }
     }
 }
 
@@ -397,8 +404,9 @@ mod tests {
 
     use super::{Engine, EngineConfig, OverloadPolicy};
     use crate::{
-        Command, Direction, Endpoint, EngineError, FlowOperation, ModuleSettings, Nanos, Outbox,
-        Packet, PacketMeta, ProcessKey, Reply, Rule, RuleId, SideEvent,
+        Command, DelaySettings, Direction, Endpoint, EngineError, FlowOperation, Health,
+        ModuleSettings, ModuleStats, Nanos, Outbox, Packet, PacketMeta, ProcessKey, Reply, Rule,
+        RuleId, SideEvent, Stats,
     };
 
     fn engine() -> Engine {
@@ -787,6 +795,87 @@ mod tests {
 
         assert_eq!(rule_ids(&engine), [1], "no command of a refused batch was applied");
         assert_eq!(engine.apply(Command::Pause, Nanos::ZERO), done(1));
+    }
+
+    #[test]
+    fn a_snapshot_of_an_engine_with_no_rules_is_empty() {
+        let engine = engine();
+        let mut stats = Stats::default();
+        engine.snapshot(Nanos::new(5), &mut stats);
+        assert_eq!(stats, Stats::default());
+        assert_eq!(*stats.health(), Health::default());
+    }
+
+    #[test]
+    fn a_snapshot_lists_the_rules_in_checking_order_with_their_modules() {
+        let mut engine = engine();
+        let delay = ModuleSettings::Delay(DelaySettings::constant(Nanos::from_millis(1)));
+        let rules = [
+            Rule { priority: 1, chain: vec![delay.clone()], ..rule(10) },
+            Rule { priority: 5, chain: vec![delay, ModuleSettings::Blackhole], ..rule(20) },
+            Rule { priority: 1, ..rule(30) },
+        ];
+        for rule in rules {
+            assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
+        }
+
+        let mut stats = Stats::default();
+        engine.snapshot(Nanos::ZERO, &mut stats);
+        let ids: Vec<u64> = stats.rules().iter().map(|rule| rule.id.0).collect();
+        assert_eq!(ids, [20, 10, 30]);
+        let chains: Vec<usize> = stats.rules().iter().map(|r| stats.modules(r).len()).collect();
+        assert_eq!(chains, [2, 1, 0], "one entry for each module of a chain");
+
+        // Nothing is matched yet, so every counter is zero.
+        for rule in stats.rules() {
+            assert_eq!((rule.up, rule.down, rule.held_packets), Default::default());
+            assert!(stats.modules(rule).iter().all(|module| *module == ModuleStats::default()));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_replaces_what_the_value_held_and_does_not_change_the_engine() {
+        let mut engine = engine();
+        let mut stats = Stats::default();
+        assert!(engine.apply(add(1), Nanos::ZERO).is_ok());
+        assert!(engine.apply(add(2), Nanos::ZERO).is_ok());
+        engine.snapshot(Nanos::ZERO, &mut stats);
+        assert_eq!(stats.rules().len(), 2);
+
+        assert!(engine.apply(remove(1), Nanos::ZERO).is_ok());
+        engine.snapshot(Nanos::ZERO, &mut stats);
+        assert_eq!(stats.rules().len(), 1, "the removed rule is gone from the snapshot");
+        assert_eq!(stats.rules()[0].id, RuleId(2));
+
+        // A snapshot does not move the engine's time, whatever `now` says.
+        engine.snapshot(Nanos::new(9_000), &mut stats);
+        ingest(&mut engine, 1, 100);
+        assert_eq!(engine.next_deadline(), Some(Nanos::new(100)));
+    }
+
+    #[test]
+    fn a_second_snapshot_of_the_same_rules_allocates_nothing() {
+        let mut engine = engine();
+        for id in 1..=8 {
+            let chain = vec![ModuleSettings::Blackhole; 3];
+            let rule = Rule { chain, ..rule(id) };
+            assert!(engine.apply(Command::RuleAdd(rule), Nanos::ZERO).is_ok());
+        }
+        // The host keeps two values and swaps them.
+        let (mut published, mut spare) = (Stats::default(), Stats::default());
+        engine.snapshot(Nanos::ZERO, &mut spare);
+        core::mem::swap(&mut published, &mut spare);
+        engine.snapshot(Nanos::ZERO, &mut spare);
+        let buffers =
+            |stats: &Stats| (stats.rules().as_ptr(), stats.modules(&stats.rules()[0]).as_ptr());
+        let before = (buffers(&published), buffers(&spare));
+
+        for _ in 0..4 {
+            core::mem::swap(&mut published, &mut spare);
+            engine.snapshot(Nanos::ZERO, &mut spare);
+            assert_eq!(spare, published);
+        }
+        assert_eq!((buffers(&published), buffers(&spare)), before, "the buffers are reused");
     }
 
     #[test]

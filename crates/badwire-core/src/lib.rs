@@ -45,12 +45,13 @@ mod module;
 mod outbox;
 mod packet;
 mod rule;
+mod stats;
 mod time;
 
 pub use command::{Command, EngineError, Reply};
-pub use engine::{Engine, EngineConfig, OverloadPolicy, Stats};
+pub use engine::{Engine, EngineConfig, OverloadPolicy};
 pub use event::{Endpoint, Event, EventKind, FlowOperation, ProcessInfo, ProcessKey, SideEvent};
-pub use module::{Ctx, Module, ModuleScope, ModuleStats, ParamError, Value, Verdict};
+pub use module::{Ctx, Module, ModuleScope, ParamError, Value, Verdict};
 pub use outbox::{OutPacket, Outbox, Request};
 pub use packet::{
     Checksums, Direction, MAX_PACKET_LEN, Packet, PacketError, PacketMeta, SMALL_PACKET_LEN,
@@ -59,4 +60,5 @@ pub use rule::{
     AddrRange, DelaySettings, LossSettings, ModuleSettings, PortRange, Predicate, PredicateError,
     Rule, RuleId,
 };
+pub use stats::{Count, Counters, Health, ModuleStats, RuleStats, Stats};
 pub use time::Nanos;

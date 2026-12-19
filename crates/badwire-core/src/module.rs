@@ -8,7 +8,7 @@ use core::fmt;
 
 use smallvec::SmallVec;
 
-use crate::{Nanos, Packet};
+use crate::{ModuleStats, Nanos, Packet};
 
 /// One impairment in a rule's chain: `delay`, `loss`, `bandwidth` and the
 /// rest of the specification's section 4.
@@ -51,7 +51,15 @@ pub trait Module: Send {
     /// the value. The module is then unchanged.
     fn set_param(&mut self, path: &str, value: &Value) -> Result<(), ParamError>;
 
-    /// The module's counters, for a statistics snapshot.
+    /// What the module itself counted, for a statistics snapshot.
+    ///
+    /// A module counts only what the engine cannot see, and leaves every
+    /// other field at its default. The engine counts `matched`, `passed`,
+    /// `dropped`, `held` and `held_packets` for every module from the
+    /// verdicts, so no module counts those, and the modules of M1 have
+    /// nothing to add: they return [`ModuleStats::default`]. In a snapshot
+    /// the engine adds what this returns to its own counts, field by
+    /// field.
     fn stats(&self) -> ModuleStats;
 }
 
@@ -91,9 +99,9 @@ pub enum Verdict {
 }
 
 /// What the engine keeps for one module instance in one scope instance,
-/// and lends to the module through [`Ctx`]: its PRNG stream, and from later
-/// changes its counters, its pending deadline, its per-scope state and its
-/// queue.
+/// and lends to the module through [`Ctx`]: its PRNG stream and its
+/// counters, and from later changes its pending deadline, its per-scope
+/// state and its queue.
 ///
 /// In M1 a module has one scope, the rule, so the engine keeps one of
 /// these for each module in a rule's chain. With `scope: process`, `host`
@@ -123,6 +131,9 @@ pub enum Verdict {
 /// ```
 pub struct ModuleScope {
     stream: Stream,
+    /// What the engine has counted for this module instance in this
+    /// scope instance.
+    stats: ModuleStats,
 }
 
 impl ModuleScope {
@@ -133,7 +144,7 @@ impl ModuleScope {
     /// its own scopes, from the run seed.
     #[must_use]
     pub fn new(seed: u64) -> Self {
-        Self { stream: Stream::new(seed) }
+        Self { stream: Stream::new(seed), stats: ModuleStats::default() }
     }
 }
 
@@ -172,8 +183,8 @@ impl Stream {
 }
 
 /// What the engine lends a module for one call: the time, the timer
-/// request and the module's PRNG stream, and later a spare buffer and the
-/// module's queue.
+/// request, the module's PRNG stream and its counters, and later a spare
+/// buffer and the module's queue.
 ///
 /// A context borrows the [`ModuleScope`] the engine keeps for this module
 /// instance and the scope instance the packet belongs to. The engine makes
@@ -212,6 +223,18 @@ impl<'a> Ctx<'a> {
     /// module makes for a packet is part of what a seed reproduces.
     pub fn random_u64(&mut self) -> u64 {
         self.scope.stream.next_u64()
+    }
+
+    /// This module's counters for the scope the call is for, as the engine
+    /// has counted them up to this call: the packets that reached the
+    /// module, and what became of them. In M1 the scope is the rule, so
+    /// these are the module's counters as a snapshot shows them.
+    ///
+    /// The counters are the engine's and a module only reads them. Outside
+    /// an engine nothing counts, and they stay at zero.
+    #[must_use]
+    pub fn stats(&self) -> &ModuleStats {
+        &self.scope.stats
     }
 
     /// Asks the engine to call this module's
@@ -280,23 +303,12 @@ impl fmt::Display for ParamError {
 
 impl core::error::Error for ParamError {}
 
-/// A module's counters at one moment.
-///
-/// It has no fields yet. The metrics of the specification's section 8
-/// (`matched`, `passed`, `dropped`, `held` and so on, in packets and bytes)
-/// are added with the first module in M1, as public fields: a module
-/// writes the ones it counts and `..ModuleStats::default()` for the rest.
-// TODO(interface-questions Q14): decided to be one fixed struct; its
-// fields arrive in M1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ModuleStats {}
-
 #[cfg(test)]
 mod tests {
     use smallvec::smallvec;
 
     use super::{Ctx, Module, ModuleScope, ModuleStats, ParamError, Value, Verdict};
-    use crate::{Nanos, Packet, PacketMeta};
+    use crate::{Count, Counters, Nanos, Packet, PacketMeta};
 
     /// A module that queues every packet and asks to be woken after a fixed
     /// time, to show that the drafted trait can be implemented and used as
@@ -474,6 +486,20 @@ mod tests {
         }
         assert_eq!(interleaved, alone);
         assert!(alone.contains(&true) && alone.contains(&false));
+    }
+
+    #[test]
+    fn a_context_shows_the_counters_of_its_scope() {
+        let mut scope = ModuleScope::new(0);
+        assert_eq!(*Ctx::new(Nanos::ZERO, &mut scope).stats(), ModuleStats::default());
+
+        // The engine counts into the scope; the module reads it there.
+        scope.stats.up.matched = Count { packets: 3, bytes: 180 };
+        scope.stats.held_packets = 2;
+        let ctx = Ctx::new(Nanos::ZERO, &mut scope);
+        assert_eq!(ctx.stats().up.matched, Count { packets: 3, bytes: 180 });
+        assert_eq!(ctx.stats().held_packets, 2);
+        assert_eq!(ctx.stats().down, Counters::default());
     }
 
     #[test]
